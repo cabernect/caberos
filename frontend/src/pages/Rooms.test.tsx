@@ -457,7 +457,9 @@ describe("Rooms composer", () => {
 
     fireEvent.keyDown(composer, { key: "ArrowDown" });
     fireEvent.keyDown(composer, { key: "Enter" });
+    fireEvent.keyUp(composer, { key: "Enter" });
     expect(composer).toHaveValue("@Researcher ");
+    expect(screen.queryByRole("listbox")).toBeNull();
     expect(screen.getByRole("button", { name: "@Researcher" })).toHaveAttribute(
       "aria-pressed",
       "true",
@@ -466,6 +468,7 @@ describe("Rooms composer", () => {
     fireEvent.change(composer, { target: { value: "@Researcher ping @" } });
     expect(screen.getByRole("listbox")).toBeTruthy();
     fireEvent.keyDown(composer, { key: "Escape" });
+    fireEvent.keyUp(composer, { key: "Escape" });
     expect(screen.queryByRole("listbox")).toBeNull();
   });
 

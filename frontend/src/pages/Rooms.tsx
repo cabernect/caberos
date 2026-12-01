@@ -103,6 +103,7 @@ export function Rooms() {
     query: string;
     index: number;
   } | null>(null);
+  const mentionSuppressRef = useRef<{ text: string; caret: number } | null>(null);
   const [skillsByAgent, setSkillsByAgent] = useState<Record<string, SkillInfo[]>>({});
   const [skillIndex, setSkillIndex] = useState(0);
   const [skillDismissed, setSkillDismissed] = useState(false);
@@ -781,6 +782,12 @@ export function Rooms() {
       return;
     }
     const caret = el.selectionStart ?? el.value.length;
+    const suppress = mentionSuppressRef.current;
+    if (suppress && el.value === suppress.text && caret === suppress.caret) {
+      setMention(null);
+      return;
+    }
+    mentionSuppressRef.current = null;
     const found = mentionQueryAt(el.value, caret);
     setMention((current) =>
       found
@@ -819,10 +826,12 @@ export function Rooms() {
     if (!activeMention) return;
     const after = text.slice(activeMention.end);
     const separator = after === "" || !/^\s/.test(after) ? " " : "";
-    const caret = activeMention.start + option.label.length + separator.length + 1;
     const token = option.kind === "everyone" ? "@Everyone" : `@${option.label}`;
-    draftText(`${text.slice(0, activeMention.start)}@${option.label}${separator}${after}`);
+    const next = `${text.slice(0, activeMention.start)}@${option.label}${separator}${after}`;
+    const caret = activeMention.start + option.label.length + separator.length + 1;
+    draftText(next);
     setMention(null);
+    mentionSuppressRef.current = { text: next, caret };
     if (option.kind === "everyone") {
       setRecipients(
         new Map(
@@ -1603,6 +1612,13 @@ export function Rooms() {
                                 }
                                 if (activeMention && e.key === "Escape") {
                                   e.preventDefault();
+                                  const el = composerRef.current;
+                                  mentionSuppressRef.current = el
+                                    ? {
+                                        text: el.value,
+                                        caret: el.selectionStart ?? el.value.length,
+                                      }
+                                    : null;
                                   setMention(null);
                                   return;
                                 }
