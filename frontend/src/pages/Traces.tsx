@@ -363,10 +363,14 @@ export function Traces() {
                   variant="outline"
                   size="sm"
                   onClick={() =>
-                    navigate(`/agents/${runDetail.agent_id}/chat?session=${runDetail.session_id}`)
+                    navigate(
+                      runDetail.room_id
+                        ? `/rooms/${runDetail.room_id}?message=${runDetail.room_message_id ?? ""}&run=${runDetail.id}`
+                        : `/agents/${runDetail.agent_id}/chat?session=${runDetail.session_id}`,
+                    )
                   }
                 >
-                  Open in chat
+                  {runDetail.room_id ? "Open in room" : "Open in chat"}
                 </Button>
               </>
             }

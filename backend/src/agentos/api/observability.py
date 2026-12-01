@@ -30,6 +30,7 @@ from ..models.execution_manifest import ExecutionManifest
 from ..models.model_call import ModelCall
 from ..models.operator import OperatorAuditLog
 from ..models.provider import Provider
+from ..models.room import RoomInvocation
 from ..models.run import Message, Run
 from ..redaction import (
     project_args,
@@ -64,6 +65,8 @@ class RunSummary(BaseModel):
     agent_id: str
     agent_name: str | None = None
     session_id: str
+    room_id: str | None = None
+    room_message_id: str | None = None
     status: str
     trigger: str
     tokens_in: int
@@ -164,6 +167,8 @@ class RunDetail(BaseModel):
     agent_id: str
     agent_name: str | None = None
     session_id: str
+    room_id: str | None = None
+    room_message_id: str | None = None
     status: str
     trigger: str
     tokens_in: int
@@ -391,6 +396,20 @@ def _utc(value: datetime | None) -> datetime | None:
     return value
 
 
+async def _room_run_links(db: AsyncSession, run_ids: list[str]) -> dict[str, dict[str, str]]:
+    if not run_ids:
+        return {}
+    rows = await db.execute(
+        select(RoomInvocation.run_id, RoomInvocation.room_id, RoomInvocation.room_message_id).where(
+            RoomInvocation.run_id.in_(run_ids)
+        )
+    )
+    return {
+        run_id: {"room_id": room_id, "room_message_id": message_id}
+        for run_id, room_id, message_id in rows
+    }
+
+
 @router.get("/runs")
 async def list_runs(
     agent_id: str | None = Query(None),
@@ -463,6 +482,7 @@ async def list_runs(
 
     result = await db.execute(stmt)
     runs = result.scalars().all()
+    room_links = await _room_run_links(db, [run.id for run in runs])
 
     # Batch-fetch agent names
     agent_ids = {r.agent_id for r in runs}
@@ -477,6 +497,7 @@ async def list_runs(
             agent_id=r.agent_id,
             agent_name=agent_names.get(r.agent_id),
             session_id=r.session_id,
+            **room_links.get(r.id, {}),
             status=r.status,
             trigger=r.trigger,
             tokens_in=r.tokens_in,
@@ -694,11 +715,13 @@ async def get_run_detail(
         [str(c)[:255] for c in raw_caps if isinstance(c, str)] if isinstance(raw_caps, list) else []
     )
 
+    room_links = await _room_run_links(db, [run.id])
     return RunDetail(
         id=run.id,
         agent_id=run.agent_id,
         agent_name=agent_name,
         session_id=run.session_id,
+        **room_links.get(run.id, {}),
         status=run.status,
         trigger=run.trigger,
         tokens_in=run.tokens_in,

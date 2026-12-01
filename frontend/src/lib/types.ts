@@ -927,6 +927,8 @@ export interface RunSummary {
   agent_id: string;
   agent_name: string | null;
   session_id: string;
+  room_id?: string | null;
+  room_message_id?: string | null;
   status: string;
   trigger: string;
   tokens_in: number;
@@ -1027,6 +1029,8 @@ export interface RunDetail {
   agent_id: string;
   agent_name: string | null;
   session_id: string;
+  room_id?: string | null;
+  room_message_id?: string | null;
   status: string;
   trigger: string;
   tokens_in: number;
