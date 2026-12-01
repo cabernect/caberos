@@ -1,6 +1,6 @@
 [project]
 name = "agentos"
-version = "0.2.5"
+version = "0.2.6"
 description = "CaberOS — local-first AI Agent Operating System"
 readme = "README.md"
 authors = [
@@ -98,4 +98,3 @@ testpaths = ["tests"]
 
 [tool.agentos]
 # src layout: the package is at src/agentos
-
