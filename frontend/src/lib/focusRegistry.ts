@@ -45,6 +45,8 @@ export function notificationKeys(n: Notification): string[] {
     if (focus) keys.push(`focus:${focus[1]}`);
     const skill = path.match(/\/skills\/([^/?#]+)/);
     if (skill) keys.push(`skill:${skill[1]}`);
+    const room = path.match(/\/rooms\/([^/?#]+)/);
+    if (room) keys.push(`room:${room[1]}`);
   }
   return keys;
 }

@@ -6,6 +6,26 @@ demonstrated outcomes.
 
 ## Language
 
+**Agent Room**:
+A persistent shared discussion where an operator brings existing agents
+together and explicitly addresses work to selected participants.
+_Avoid_: Shared agent identity, private direct chat, or autonomous group.
+
+**Room Member**:
+An existing configured agent participating in an Agent Room with its own
+identity and authority; membership alone grants no additional permissions.
+_Avoid_: Temporary sub-agent or pooled credentials.
+
+**Room Invocation**:
+One operator-addressed assignment to a room member, with attributable execution
+and an output or terminal outcome.
+_Avoid_: Workflow step or automatic response to another agent.
+
+**Operator-Directed Handoff**:
+A new assignment explicitly made by the operator using selected earlier
+room output as context, without transferring the source agent's authority.
+_Avoid_: Autonomous delegation or ownership transfer of a conversation.
+
 **Artifact**:
 A tracked deliverable with an enduring identity and an inspectable revision
 history, distinct from an ordinary untracked workspace file.
@@ -134,3 +154,21 @@ A recorded, potentially redacted representation of the input supplied for a
 particular model-call attempt, with its capture surface and completeness stated.
 _Avoid_: Presenting a reconstruction from current state as an original request,
 or equating transport input with proof of the provider's internal processing.
+
+## Room Lifecycle
+
+Rooms orchestrate ordinary agent runs; they do not own a second execution loop.
+Room sends and explicit retries retain client keys across uncertain transport
+outcomes, and reject key reuse with different input. RunEventPersister owns
+approval-wait projection under the existing per-run DB lock and checkpoints
+parent text into reusable Message rows. Room costs read model-call provenance:
+unpriced zeroes stay unknown. Run notifications resolve room destinations from
+the invocation or room session, including before dispatch linkage commits.
+Frontend room view state is per-room/per-tab; initial history hydration must
+not publish its cursor before the winning request finishes (StrictMode).
+
+Room avatars on dashboard cards and the room header open the same edit dialog
+for name, description and avatar. Details and avatar drafts save explicitly;
+partial saves stay visible for retry. Descriptions are display metadata, not
+agent instructions. Avatar URLs use the room update timestamp to bypass stale
+browser caches, including replacements that keep the same image format.

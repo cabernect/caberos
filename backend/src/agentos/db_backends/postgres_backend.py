@@ -56,6 +56,7 @@ class PostgresBackend(DatabaseBackend):
             operator_session,
             provider,
             request_capture,
+            room,
             run,
             session,
             source,
@@ -134,6 +135,9 @@ class PostgresBackend(DatabaseBackend):
             ("audit_records", "effects", "JSONB"),
             # v0.2.1 workspace pinning — NULL = legacy dynamic resolution.
             ("sessions", "workspace_path", "TEXT"),
+            ("room_messages", "retry_of_message_id", "VARCHAR(36)"),
+            ("rooms", "avatar_path", "VARCHAR(512)"),
+            ("rooms", "description", "TEXT"),
             ("runs", "workspace_path", "TEXT"),
             ("artifacts", "workspace_path", "TEXT"),
         ]
@@ -273,6 +277,7 @@ class PostgresBackend(DatabaseBackend):
             "VARCHAR(30) NOT NULL DEFAULT 'paragraph'",
             "VARCHAR(50)",
             "VARCHAR(255)",
+            "VARCHAR(512)",
             "VARCHAR(20) DEFAULT 'deny'",
             "VARCHAR(20) DEFAULT 'ok'",
             "VARCHAR(20) DEFAULT 'polling'",

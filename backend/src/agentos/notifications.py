@@ -18,6 +18,9 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models.notification import Notification, NotificationDelivery
+from .models.room import RoomInvocation
+from .models.run import Run
+from .models.session import Session
 
 log = logging.getLogger("agentos.notifications")
 
@@ -129,6 +132,17 @@ async def create_notification(
     badge survives renames/deletes.
     """
     agent_name: str | None = None
+    if entity_type == "run" and entity_id:
+        room_id = await db.scalar(
+            select(RoomInvocation.room_id).where(RoomInvocation.run_id == entity_id).limit(1)
+        )
+        room_scope = await db.scalar(
+            select(Session.external_user_id)
+            .join(Run, Run.session_id == Session.id)
+            .where(Run.id == entity_id, Session.channel == "room")
+        )
+        if room_id or room_scope:
+            action_path = f"/rooms/{room_id or room_scope.partition(':')[0]}#run-{entity_id}"
     if agent_id:
         from .models.agent import Agent
 

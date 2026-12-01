@@ -105,6 +105,31 @@ Approval là cấu hình riêng. Loading schema không cấp authority và khôn
 
 Một agent có thể có nhiều session. Các session khác nhau có thể chạy độc lập; trong một session, message vẫn theo đúng thứ tự conversation.
 
+## Chia sẻ tệp trong phòng (đang phát triển cho v0.2.6)
+
+Phòng đang được phát triển cho v0.2.6, chưa thuộc bản phát hành v0.2.5.
+
+Trong phòng, mở **Files** để tải tệp đầu vào lên. Để chia sẻ kết quả của agent,
+chọn **Share output** ở run đã kết thúc, nhập đường dẫn tương đối trong
+workspace và xem trước. Với artifact được theo dõi, chọn đúng revision rồi
+bấm **Share frozen copy**.
+
+Việc chia sẻ chỉ tạo ghi chú trên dòng thời gian, không chạy agent. Chọn tệp
+đã chia sẻ và thành viên nhận việc trong composer trước khi giao việc. Chỉ các
+thành viên đó nhận bản sao riêng qua công cụ attachment hiện có. Thành viên
+hiện tại và được thêm sau này đều có thể được giao đầu vào đã chia sẻ; tệp
+riêng không tự được công khai và quyền workspace/công cụ không thay đổi.
+
+Bản sao giữ nguyên byte khi nguồn bị sửa, artifact được khôi phục, thành viên
+bị xóa khỏi phòng hoặc phòng được lưu trữ. Tệp thường không tự thành artifact
+được theo dõi. Bản xem trước Office vẫn hiện giới hạn; định dạng không hỗ trợ
+chỉ cung cấp tải xuống. Nếu mất byte đã lưu, giao diện báo không khả dụng,
+không thay bằng nội dung mới hơn.
+
+Giới hạn: 20 MiB mỗi tệp, 15 MiB với ảnh, 8 tệp/40 MiB mỗi lần giao việc và
+100 tệp/100 MiB mỗi phòng. Bản sao được giữ vô thời hạn trong `room-files/`
+cạnh cơ sở dữ liệu; cần sao lưu cả thư mục này.
+
 ## Vòng đời cấu hình
 
 - **Save** tạo active configuration version mới.

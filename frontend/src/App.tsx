@@ -10,6 +10,7 @@ import { Login } from "./pages/Login";
 import { AgentList } from "./pages/AgentList";
 import { Conversation } from "./pages/Conversation";
 import { ProvidersSettings } from "./pages/ProvidersSettings";
+import { Rooms } from "./pages/Rooms";
 import { KnowledgeVault } from "./pages/KnowledgeVault";
 import { Skills } from "./pages/Skills";
 import { Scheduler } from "./pages/Scheduler";
@@ -124,6 +125,8 @@ function AppContent() {
         <Route path="/login" element={authed ? <Navigate to="/" /> : <Login />} />
         <Route path="/" element={authed ? <Today /> : <Navigate to="/login" />} />
         <Route path="/agents" element={authed ? <AgentList /> : <Navigate to="/login" />} />
+        <Route path="/rooms" element={authed ? <Rooms /> : <Navigate to="/login" />} />
+        <Route path="/rooms/:roomId" element={authed ? <Rooms /> : <Navigate to="/login" />} />
         <Route
           path="/agents/:id/chat"
           element={authed ? <Conversation /> : <Navigate to="/login" />}

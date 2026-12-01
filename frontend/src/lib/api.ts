@@ -29,6 +29,10 @@ import type {
   OperatorAuditOut,
   PreviewPayload,
   Provider,
+  Room,
+  RoomFile,
+  RoomMessage,
+  RoomMessagesPage,
   RunDetail,
   RuntimeDependency,
   RunFilters,
@@ -1011,6 +1015,82 @@ export const api = {
   getHistory: (agentId: string, limit = 50) =>
     request<Message[]>(`/api/chat/${agentId}/history?limit=${limit}`),
 
+  // Agent rooms (v0.2.6 W1)
+  listRooms: () => request<Room[]>("/api/rooms"),
+  createRoom: (name: string) =>
+    request<Room>("/api/rooms", { method: "POST", body: JSON.stringify({ name }) }),
+  getRoom: (roomId: string) => request<Room>(`/api/rooms/${roomId}`),
+  getRoomMessage: (roomId: string, messageId: string) =>
+    request<RoomMessage>(`/api/rooms/${roomId}/messages/${messageId}`),
+  getRoomRunMessage: (roomId: string, runId: string) =>
+    request<RoomMessagesPage>(`/api/rooms/${roomId}/messages?run_id=${encodeURIComponent(runId)}`),
+  updateRoom: (roomId: string, details: { name?: string; description?: string }) =>
+    request<Room>(`/api/rooms/${roomId}`, {
+      method: "PATCH",
+      body: JSON.stringify(details),
+    }),
+  uploadRoomAvatar: (roomId: string, file: Blob) =>
+    request<Room>(`/api/rooms/${roomId}/avatar`, {
+      method: "PUT",
+      headers: { "Content-Type": file.type || "application/octet-stream" },
+      body: file,
+    }),
+  deleteRoomAvatar: (roomId: string) =>
+    request<Room>(`/api/rooms/${roomId}/avatar`, { method: "DELETE" }),
+  fetchRoomAvatar: (roomId: string, version?: string) =>
+    fetchBlob(`/api/rooms/${roomId}/avatar${version ? `?v=${encodeURIComponent(version)}` : ""}`),
+  archiveRoom: (roomId: string) =>
+    request<Room>(`/api/rooms/${roomId}/archive`, { method: "POST" }),
+  addRoomMember: (roomId: string, agentId: string) =>
+    request<Room>(`/api/rooms/${roomId}/members`, {
+      method: "POST",
+      body: JSON.stringify({ agent_id: agentId }),
+    }),
+  removeRoomMember: (roomId: string, agentId: string) =>
+    request<Room>(`/api/rooms/${roomId}/members/${agentId}`, { method: "DELETE" }),
+  listRoomMessages: (roomId: string, limit = 50, beforeId?: string) =>
+    request<RoomMessagesPage>(
+      `/api/rooms/${roomId}/messages?limit=${limit}` +
+        (beforeId ? `&before_id=${encodeURIComponent(beforeId)}` : ""),
+    ),
+  retryRoomInvocation: (roomId: string, invocationId: string, clientMessageId?: string) =>
+    request<RoomMessage>(`/api/rooms/${roomId}/invocations/${invocationId}/retry`, {
+      method: "POST",
+      body: JSON.stringify({ client_message_id: clientMessageId }),
+    }),
+  postRoomMessage: (
+    roomId: string,
+    content: string,
+    recipientIds: string[] = [],
+    clientMessageId?: string,
+    replyToMessageId?: string,
+    fileIds?: string[],
+  ) =>
+    request<RoomMessage>(`/api/rooms/${roomId}/messages`, {
+      method: "POST",
+      body: JSON.stringify({
+        content,
+        recipient_ids: recipientIds,
+        client_message_id: clientMessageId,
+        reply_to_message_id: replyToMessageId ?? null,
+        ...(fileIds?.length ? { file_ids: fileIds } : {}),
+      }),
+    }),
+  listRoomFiles: (roomId: string) =>
+    request<RoomFile[]>(`/api/rooms/${roomId}/files`),
+  uploadRoomFile: (roomId: string, file: File) =>
+    request<RoomFile>(`/api/rooms/${roomId}/files/upload?filename=${encodeURIComponent(file.name)}`, {
+      method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file,
+    }),
+  shareRoomOutput: (roomId: string, source: {
+    invocation_id: string; path?: string; artifact_id?: string;
+    revision_id?: string; expected_sha256?: string;
+  }) => request<RoomFile>(`/api/rooms/${roomId}/files/from-output`, {
+    method: "POST", body: JSON.stringify(source),
+  }),
+  downloadRoomFile: (roomId: string, file: RoomFile) =>
+    downloadFile(`/api/rooms/${roomId}/files/${file.id}/raw`, file.name),
+
   // Sessions
   listSessions: (agentId: string) =>
     request<SessionInfo[]>(`/api/chat/${agentId}/sessions`),
@@ -1873,6 +1953,26 @@ export const api = {
 };
 
 /** PreviewBackend implementations — one per content root. */
+export function roomFileBackend(roomId: string, fileId: string): PreviewBackend {
+  const root = `/api/rooms/${roomId}/files/${fileId}`;
+  return {
+    preview: () => request<PreviewPayload>(`${root}/preview`),
+    blob: () => fetchBlob(`${root}/raw`),
+    pdfPage: (page) => fetchBlob(`${root}/pdf-page/${page}`),
+    exportDeckPptx: (_source, filename, sha256) =>
+      downloadFile(`${root}/deck-export.pptx?expected_sha256=${encodeURIComponent(sha256)}`, filename),
+    deckExportPlan: (_source, sha256) =>
+      request(`${root}/deck-export-plan?expected_sha256=${encodeURIComponent(sha256)}`),
+    exportDeckWithFallback: (_source, filename, sha256, planHash) =>
+      downloadFile(
+        `${root}/deck-export.pptx?expected_sha256=${encodeURIComponent(sha256)}&allow_fallback=true&expected_plan=${encodeURIComponent(planHash)}`,
+        filename,
+      ),
+    exportDeckPdf: (_source, filename, sha256) =>
+      downloadFile(`${root}/deck-export.pdf?expected_sha256=${encodeURIComponent(sha256)}`, filename),
+  };
+}
+
 export function workspaceBackend(
   agentId: string,
   sessionId?: string,

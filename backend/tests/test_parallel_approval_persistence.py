@@ -48,8 +48,15 @@ async def test_parallel_approvals_serialize_run_persistence(tmp_path, monkeypatc
 
     existing_tasks = asyncio.all_tasks()
     pending_calls = []
+    resumed_calls = []
 
     async def approve(event_type, payload):
+        if (
+            event_type == "tool_call"
+            and payload.get("status") == "running"
+            and payload["id"] in pending_calls
+        ):
+            resumed_calls.append(payload["id"])
         if event_type == "tool_call" and payload.get("status") == "pending_approval":
             pending_calls.append(payload["id"])
             approval_registry.resolve(payload["approval_id"], "approved", "test-operator")
@@ -94,6 +101,7 @@ async def test_parallel_approvals_serialize_run_persistence(tmp_path, monkeypatc
             )
             assert run.status == "completed"
             assert sorted(pending_calls) == ["call-0", "call-1"]
+            assert sorted(resumed_calls) == ["call-0", "call-1"]
             messages = (
                 await db.scalars(
                     select(Message).where(Message.run_id == run.id, Message.role == "tool_call")

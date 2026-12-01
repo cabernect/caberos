@@ -175,6 +175,7 @@ async def start_run(
     skill: str | None = None,
     trigger: str = "user_message",
     channel: str = "dashboard_chat",
+    external_user_id: str | None = None,
 ) -> dict[str, str]:
     """Start a run in a managed task. Returns {run_id, session_id}.
 
@@ -187,9 +188,13 @@ async def start_run(
 
     def _deliver(rid: str, event_type: str, payload: dict) -> None:
         ctx = _active_runs[rid]
+        if event_type == "tool_call" and payload.get("run_status") in (
+            "running",
+            "awaiting_approval",
+        ):
+            ctx.status = payload["run_status"]
         if event_type == "tool_call" and payload.get("status") == "pending_approval":
-            ctx.status = "awaiting_approval"
-            asyncio.create_task(_update_run_status(rid, "awaiting_approval"))
+            ctx.status = payload.get("run_status", "awaiting_approval")
             asyncio.create_task(
                 _notify_run_event(
                     notification_type="approval_required",
@@ -230,6 +235,9 @@ async def start_run(
                         excerpt_reply=True,
                     )
                 )
+                from .room_files import auto_share_run_outputs
+
+                asyncio.create_task(auto_share_run_outputs(rid))
         ctx.append_event(event_type, payload)
 
     async def event_callback(event_type: str, payload: dict) -> None:
@@ -267,6 +275,7 @@ async def start_run(
                 skill=skill,
                 trigger=trigger,
                 channel=channel,
+                external_user_id=external_user_id,
             )
         except asyncio.CancelledError:
             rid = run_id_future.result() if run_id_future.done() else None

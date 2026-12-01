@@ -87,6 +87,25 @@ Personal agents are a new attack surface — they hold credentials, act autonomo
 
 ## Roadmap
 
+### Current Release Direction
+
+| Release | Status | Scope |
+|---|---|---|
+| v0.2.5 | Released at `bd92744` | Cleanup, stability and compatible dependency security fixes; unresolved upstream findings remain documented. |
+| v0.2.6 | In development; W1-W4 implemented locally, W5 integration open | Agent Rooms & Collaboration: existing-agent rooms, operator-controlled mentions/manual handoffs, independent execution and explicit sharing. See the [release plan](plans/v0.2.6-release-plan.md) and [implementation evidence](plans/v0.2.6/README.md). Not released. |
+| v0.2.7 | Workflow planning candidate | Consider reusable, operator-approved workflows with proper execution/recovery semantics. No committed feature list or delivery date; no sequence runner is part of v0.2.6. |
+
+Rooms are the discussion surface; the operator chooses who acts next.
+The existing scheduler determines when a single-agent task starts. It does not
+coordinate persistent agents. Workflow execution would be a separate feature,
+not a second scheduler or another name for skills.
+
+### Earlier Roadmap Baseline
+
+The entries below preserve earlier planning status and longer-term ideas;
+they are not the current release-status ledger. The active release plan
+defines the next release boundary.
+
 | Release | Theme | In one line |
 |---|---|---|
 | v0.1.x (shipped) | Prove the OS | Chat, tools, approvals, memory, skills, MCP, channels, scheduler, observability, desktop. |
@@ -94,7 +113,7 @@ Personal agents are a new attack surface — they hold credentials, act autonomo
 | **v0.2.1** (implemented on release branch) | **Honest Vault, Workspace & Tools** | Existing-folder workspaces, pinned sessions, chunk inspection, exact CSV/XLSX queries, global Tools bindings, search services, image generation/editing, batch dictation, Read Aloud, and local terminal selection. |
 | **v0.2.2** (proposed) | **Artifact Craft & Preview** | Enhanced PPTX/DOCX/XLSX creation/editing, real Excel formulas, HTML presentations, scoped Office templates, revision-bound previews, and agent visual inspection/revision; see [release plan](plans/v0.2.2-release-plan.md). |
 | Later (uncommitted) | Connected Knowledge & Automation | Cloud-drive ingestion, external retrieval, durable tasks/events, and channel approvals; not committed to v0.2.2. |
-| Later | Missions & marketplace | Multi-agent missions, plugin SDK, more platforms — shipped only when verified. |
+| Later | Missions & marketplace | Broader autonomous multi-agent missions, plugin SDK, more platforms — shipped only when verified; distinct from operator-controlled rooms. |
 
 ## v0.2.1 boundary
 

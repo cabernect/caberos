@@ -69,6 +69,7 @@ class SQLiteBackend(DatabaseBackend):
             operator_session,
             provider,
             request_capture,
+            room,
             run,
             session,
             source,
@@ -273,6 +274,10 @@ class SQLiteBackend(DatabaseBackend):
             # v0.2.1 workspace pinning — sessions/artifacts/runs record the
             # root their files live under; NULL = legacy dynamic resolution.
             ("sessions", "workspace_path", "TEXT"),
+            ("room_messages", "retry_of_message_id", "VARCHAR(36)"),
+            ("room_invocations", "operator_id", "VARCHAR(36)"),
+            ("rooms", "avatar_path", "VARCHAR(512)"),
+            ("rooms", "description", "TEXT"),
             ("runs", "workspace_path", "TEXT"),
             ("artifacts", "workspace_path", "TEXT"),
         ]
@@ -485,6 +490,7 @@ class SQLiteBackend(DatabaseBackend):
             "VARCHAR(30) NOT NULL DEFAULT 'paragraph'",
             "VARCHAR(50)",
             "VARCHAR(255)",
+            "VARCHAR(512)",
             "VARCHAR(20) DEFAULT 'polling'",
             "BOOLEAN DEFAULT 0",
             "BOOLEAN DEFAULT 1",

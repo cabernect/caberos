@@ -41,6 +41,7 @@ from .api import (  # noqa: E402
     notifications,
     observability,
     providers,
+    rooms,
     scheduler,
     schedules,
     settings,
@@ -174,7 +175,6 @@ async def _retry_pending_reflections() -> None:
     from .agent_service import get_active_config
     from .db import async_session_factory
     from .memory.episodic import TERMINAL_RUN_STATUSES, terminal_run_ids
-    from .models.contact import Contact
     from .models.run import Run
     from .models.session import Session
     from .reflection import reflect_session
@@ -185,10 +185,8 @@ async def _retry_pending_reflections() -> None:
             (s.id, s.agent_id, s.contact_id)
             for s in await db.scalars(
                 select(Session)
-                .join(Contact, Contact.id == Session.contact_id)
                 .where(
                     Session.closed.is_(True),
-                    Contact.channel == "dashboard_chat",
                     Session.last_activity_at >= cutoff,
                 )
                 .order_by(Session.last_activity_at.desc())
@@ -298,6 +296,49 @@ async def reconcile_pending_approvals(db) -> int:
     return len(stale)
 
 
+async def reconcile_pending_elicitations(db) -> int:
+    """Cancel questions whose process-local input waits were lost on restart."""
+    import json
+
+    from sqlalchemy import func, select
+
+    from .models.elicitation import ElicitationRequest
+    from .models.run import Message
+
+    stale = (
+        (await db.execute(select(ElicitationRequest).where(ElicitationRequest.status == "pending")))
+        .scalars()
+        .all()
+    )
+    for question in stale:
+        last_seq = await db.scalar(
+            select(func.max(Message.seq)).where(Message.run_id == question.run_id)
+        )
+        db.add(
+            Message(
+                run_id=question.run_id,
+                role="tool_call",
+                subagent_id=question.sub_agent_id,
+                seq=(last_seq if last_seq is not None else -1) + 1,
+                content=json.dumps(
+                    {
+                        "id": question.call_id or f"interrupted-{question.id}",
+                        "capability": "agent_ask_user",
+                        "args": {"question": question.question},
+                        "status": "interrupted",
+                        "result": "Gateway restarted while awaiting input",
+                        "elicitation_id": question.id,
+                    }
+                ),
+            )
+        )
+        question.status = "cancelled"
+        question.responded_by = "system_restart"
+        question.responded_at = datetime.now(UTC)
+        await db.flush()
+    return len(stale)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown."""
@@ -344,48 +385,63 @@ async def lifespan(app: FastAPI):
             # in-memory asyncio.Event (B42), so every pending row is stale at
             # boot even if its run row already carries a terminal status.
             marked = await reconcile_pending_approvals(db)
-            if marked:
+            cancelled = await reconcile_pending_elicitations(db)
+            if marked or cancelled:
                 # Commit here — the run-reconcile below early-returns without
                 # committing when no orphaned runs exist.
                 await db.commit()
                 logging.getLogger("agentos.main").info(
-                    "[startup] Marked %d pending approval(s) interrupted", marked
+                    "[startup] Interrupted %d approval(s) and cancelled %d question(s)",
+                    marked,
+                    cancelled,
                 )
 
             orphaned_rows = orphaned.all()
-            if not orphaned_rows:
-                return
+            if orphaned_rows:
+                orphaned_ids = [row.id for row in orphaned_rows]
 
-            orphaned_ids = [row.id for row in orphaned_rows]
-
-            # Mark them as interrupted
-            await db.execute(
-                update(Run)
-                .where(Run.id.in_(orphaned_ids))
-                .values(
-                    status="interrupted",
-                    error="Gateway restarted — run was interrupted",
+                # Mark them as interrupted
+                await db.execute(
+                    update(Run)
+                    .where(Run.id.in_(orphaned_ids))
+                    .values(
+                        status="interrupted",
+                        error="Gateway restarted — run was interrupted",
+                    )
                 )
-            )
-            logging.getLogger("agentos.main").info(
-                "[startup] Marked %d interrupted run(s) from previous crash",
-                len(orphaned_ids),
-            )
+                logging.getLogger("agentos.main").info(
+                    "[startup] Marked %d interrupted run(s) from previous crash",
+                    len(orphaned_ids),
+                )
 
-            # Notify the operator about interrupted runs
-            from .notifications import create_notification
+                # Notify the operator about interrupted runs
+                from .notifications import create_notification
 
-            for row in orphaned_rows:
-                await create_notification(
-                    db,
-                    notification_type="run_interrupted",
-                    severity="warning",
-                    title="Run interrupted",
-                    message="A background run was interrupted by a gateway restart.",
-                    action_path=f"/agents/{row.agent_id}/chat?session={row.session_id}",
-                    entity_id=row.id,
-                    entity_type="run",
-                    agent_id=row.agent_id,
+                for row in orphaned_rows:
+                    await create_notification(
+                        db,
+                        notification_type="run_interrupted",
+                        severity="warning",
+                        title="Run interrupted",
+                        message="A background run was interrupted by a gateway restart.",
+                        action_path=f"/agents/{row.agent_id}/chat?session={row.session_id}",
+                        entity_id=row.id,
+                        entity_type="run",
+                        agent_id=row.agent_id,
+                    )
+                await db.commit()
+
+            # Room invocations admitted but never dispatched (or whose runs
+            # died with the process) must not stay busy forever. Sync from the
+            # authoritative Run row first so a completed room run is not
+            # mislabeled interrupted just because the invocation row was never
+            # updated after dispatch.
+            from .rooms import reconcile_invocations
+
+            reconciled = await reconcile_invocations(db)
+            if reconciled:
+                logging.getLogger("agentos.main").info(
+                    "[startup] Reconciled %d room invocation(s)", reconciled
                 )
             await db.commit()
 
@@ -649,6 +705,7 @@ app.include_router(browser.router)
 app.include_router(dependencies.router)
 app.include_router(fs.router)
 app.include_router(speech.router)
+app.include_router(rooms.router)
 
 
 @app.exception_handler(SpeechError)

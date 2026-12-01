@@ -450,9 +450,10 @@ export interface PreviewPayload {
   /** Preview implementation version — bumped when extraction semantics change. */
   preview_version?: string;
   /** Identity + hash of the exact bytes rendered: "revision" is pinned
-   *  managed-revision bytes, "live_file" is a fresh workspace-file read. */
+   *  managed-revision bytes, "live_file" is a fresh workspace-file read,
+   *  "room_file" is a frozen shared-room copy. */
   source?: {
-    kind: "revision" | "live_file";
+    kind: "revision" | "live_file" | "room_file";
     artifact_id: string | null;
     revision_id: string | null;
     sha256: string;
@@ -1339,4 +1340,88 @@ export interface ToolBindingInfo {
     revision: number;
     updated_at: string | null;
   } | null;
+}
+
+// --- Agent rooms (v0.2.6 W1) ---
+
+export interface RoomMember {
+  id: string;
+  agent_id: string;
+  agent_name: string;
+  added_at: string;
+  active: boolean;
+}
+
+export interface Room {
+  id: string;
+  name: string;
+  description?: string;
+  status: "active" | "archived" | string;
+  created_at: string;
+  updated_at: string;
+  archived_at: string | null;
+  members: RoomMember[];
+  member_count: number;
+  has_avatar?: boolean;
+  active_invocations?: RoomInvocation[];
+  active_messages?: RoomMessage[];
+}
+
+export interface RoomInvocation {
+  id: string;
+  agent_id: string;
+  agent_name: string;
+  position: number;
+  run_id: string | null;
+  session_id: string | null;
+  status: string;
+  error: string | null;
+  answer: string | null;
+  messages?: Message[];
+  cost?: number | null;
+  cost_source?: string;
+  tokens_in?: number | null;
+  tokens_out?: number | null;
+  latency_ms?: number | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface RoomMessage {
+  id: string;
+  room_id: string;
+  seq: number;
+  kind: string;
+  content: string;
+  reply_to_message_id: string | null;
+  retry_of_message_id?: string | null;
+  recipients: { agent_id: string; agent_name: string }[];
+  client_message_id: string | null;
+  created_at: string;
+  invocations: RoomInvocation[];
+  files?: RoomFile[];
+}
+
+export interface RoomFile {
+  id: string;
+  room_id: string;
+  name: string;
+  mime_type: string;
+  byte_size: number;
+  sha256: string;
+  source_kind: "upload" | "workspace_snapshot" | "artifact_revision";
+  source_agent_id: string | null;
+  source_agent_name: string | null;
+  source_run_id: string | null;
+  source_path: string | null;
+  artifact_id: string | null;
+  revision_id: string | null;
+  published_by: string;
+  created_at: string;
+  available: boolean;
+}
+
+export interface RoomMessagesPage {
+  messages: RoomMessage[];
+  has_more: boolean;
 }
