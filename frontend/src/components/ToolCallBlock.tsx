@@ -292,12 +292,40 @@ function TerminalResult({ result }: { result: Record<string, unknown> }) {
   );
 }
 
+type RememberScopeChoice = "exact" | "same_verb" | "pattern" | "capability";
+
+const rememberScopeKey = (capability: string) => `approval-remember-scope:${capability}`;
+const rememberPatternKey = (capability: string) => `approval-remember-pattern:${capability}`;
+
+function readRememberScope(capability: string): RememberScopeChoice {
+  try {
+    const saved = localStorage.getItem(rememberScopeKey(capability));
+    return saved === "same_verb" || saved === "pattern" || saved === "capability"
+      ? saved
+      : "exact";
+  } catch {
+    return "exact";
+  }
+}
+
+function readRememberPattern(capability: string): string {
+  try {
+    return localStorage.getItem(rememberPatternKey(capability)) ?? "";
+  } catch {
+    return "";
+  }
+}
+
 export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlockProps) {
   const [expanded, setExpanded] = useState(false);
   const [subExpanded, setSubExpanded] = useState(false);
   const [remember, setRemember] = useState(false);
-  const [rememberScope, setRememberScope] = useState<"exact" | "same_verb" | "pattern" | "capability">("exact");
-  const [rememberPattern, setRememberPattern] = useState("");
+  const [rememberScope, setRememberScope] = useState<RememberScopeChoice>(() =>
+    readRememberScope(call.capability),
+  );
+  const [rememberPattern, setRememberPattern] = useState(() =>
+    readRememberPattern(call.capability),
+  );
   const [approvalState, setApprovalState] = useState<
     "pending" | "approved" | "rejected" | "error"
   >(call.status === "pending_approval" ? "pending" : "pending");
@@ -328,6 +356,12 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
   const approve = async (rememberFlag: boolean) => {
     if (!call.approval_id) return;
     try {
+      if (rememberFlag) {
+        try {
+          localStorage.setItem(rememberScopeKey(call.capability), rememberScope);
+          localStorage.setItem(rememberPatternKey(call.capability), rememberPattern);
+        } catch { /* storage unavailable — scope just won't persist */ }
+      }
       await api.approveCall(call.approval_id, rememberFlag, rememberScope, rememberPattern || undefined);
       setApprovalState("approved");
     } catch {

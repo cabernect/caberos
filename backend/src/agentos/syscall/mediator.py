@@ -901,7 +901,17 @@ class SyscallHandler:
             )
 
         # Register the asyncio.Event so the API can resolve it
-        pending = approval_registry.register(approval_id)
+        pending = approval_registry.register(
+            approval_id,
+            session_id=session_id,
+            capability=call.name,
+            args=call.args,
+        )
+        # A "remember" grant may have landed while this approval row was
+        # being persisted — the sibling sweep already ran, so re-check the
+        # allowlist and self-resolve instead of parking on a stale prompt.
+        if approval_registry.is_session_approved(session_id, call.name, call.args):
+            approval_registry.resolve(approval_id, "approved", "session_allowlist")
 
         # Emit pending_approval event so the frontend shows approve/deny buttons
         if event_emitter:
@@ -987,6 +997,9 @@ class SyscallHandler:
                 scope=pending.remember_scope,
                 pattern=pending.remember_pattern,
             )
+            # Sibling prompts already parked in this session (e.g. parallel
+            # web_fetch calls) now match the allowlist — approve them too.
+            approval_registry.auto_approve_matching(session_id, pending.decided_by or "system")
 
         # Update the ApprovalRequest row in a separate session
         # (the approval was created in a separate session above, so we

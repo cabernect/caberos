@@ -4,13 +4,10 @@ import { ModelPicker, type SelectedModel } from "@/components/ModelPicker";
 import { ThinkingToggle } from "@/components/ThinkingToggle";
 import { AttachmentCard } from "@/components/AttachmentCard";
 import { Markdown } from "@/components/Markdown";
-import { api, getSpeechStatus, transcribeAudio } from "@/lib/api";
+import { api } from "@/lib/api";
 import { fileHash, formatAttachmentSize, moveItem } from "@/lib/attachmentUtils";
+import { useDictation } from "@/lib/useDictation";
 import type { SkillInfo } from "@/lib/types";
-
-// Dictation level meter — trailing window of mic amplitudes shown as a
-// waveform strip while recording. ~2.4s of history at the 80ms tick.
-const DICTATION_LEVEL_BARS = 30;
 
 export interface Attachment {
   type: "image" | "url" | "file";
@@ -121,23 +118,6 @@ export const ChatInputBar = forwardRef<ChatInputBarHandle, ChatInputBarProps>(fu
   const [pendingFiles, setPendingFiles] = useState(0);
   // Transient tray note — e.g. "duplicate skipped". Auto-clears.
   const [trayNote, setTrayNote] = useState<string | null>(null);
-  // Dictation (W10) — operator voice input, never an agent tool. The
-  // transcript lands in the editable draft; nothing auto-sends.
-  const [dictation, setDictation] = useState<"idle" | "recording" | "transcribing">("idle");
-  const [sttReady, setSttReady] = useState(false);
-  const [recordSecs, setRecordSecs] = useState(0);
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
-  const discardRef = useRef(false);
-  const dictTimerRef = useRef<number | null>(null);
-  const dictTimeoutRef = useRef<number | null>(null);
-  // Live level meter — trailing window of recent mic amplitudes for the
-  // recording bars. Visual only; never affects what's recorded.
-  const audioCtxRef = useRef<AudioContext | null>(null);
-  const vuTimerRef = useRef<number | null>(null);
-  const levelsRef = useRef<number[]>(Array(DICTATION_LEVEL_BARS).fill(0));
-  const [levels, setLevels] = useState<number[]>(() => Array(DICTATION_LEVEL_BARS).fill(0));
   const [showContextMenu, setShowContextMenu] = useState(false);
   const [showUrlInput, setShowUrlInput] = useState(false);
   const [urlValue, setUrlValue] = useState("");
@@ -228,35 +208,6 @@ export const ChatInputBar = forwardRef<ChatInputBarHandle, ChatInputBarProps>(fu
     return () => clearTimeout(t);
   }, [trayNote]);
 
-  // Dictation availability — the mic only appears when STT is actually
-  // configured (Tools → Speech to Text); no dead controls.
-  useEffect(() => {
-    getSpeechStatus()
-      .then((s) => setSttReady(s.stt.ready))
-      .catch(() => setSttReady(false));
-  }, []);
-
-  const stopDictationStream = useCallback(() => {
-    streamRef.current?.getTracks().forEach((t) => t.stop());
-    streamRef.current = null;
-    if (dictTimerRef.current) {
-      window.clearInterval(dictTimerRef.current);
-      dictTimerRef.current = null;
-    }
-    if (dictTimeoutRef.current) {
-      window.clearTimeout(dictTimeoutRef.current);
-      dictTimeoutRef.current = null;
-    }
-    if (vuTimerRef.current) {
-      window.clearInterval(vuTimerRef.current);
-      vuTimerRef.current = null;
-    }
-    void audioCtxRef.current?.close().catch(() => {});
-    audioCtxRef.current = null;
-    levelsRef.current = Array(DICTATION_LEVEL_BARS).fill(0);
-    setLevels(levelsRef.current);
-  }, []);
-
   // Insert the transcript at the caret — never clobbers an existing draft.
   const insertTranscript = useCallback((transcript: string) => {
     const ta = textareaRef.current;
@@ -281,127 +232,15 @@ export const ChatInputBar = forwardRef<ChatInputBarHandle, ChatInputBarProps>(fu
     });
   }, []);
 
-  const finishDictation = useCallback(
-    async (blob: Blob, mime: string) => {
-      if (blob.size === 0) {
-        setDictation("idle");
-        setTrayNote("Nothing was recorded.");
-        return;
-      }
-      setDictation("transcribing");
-      try {
-        const ext = mime.includes("webm") ? "webm" : mime.includes("mp4") ? "m4a" : "ogg";
-        const out = await transcribeAudio(blob, `dictation.${ext}`);
-        const t = out.transcript.trim();
-        if (t) insertTranscript(t);
-        else setTrayNote("No speech detected in the recording.");
-      } catch (err) {
-        setTrayNote(err instanceof Error ? err.message : "Transcription failed.");
-      } finally {
-        setDictation("idle");
-      }
-    },
-    [insertTranscript],
-  );
-
-  const stopDictation = useCallback(() => {
-    const rec = recorderRef.current;
-    if (rec && rec.state !== "inactive") rec.stop();
-  }, []);
-
-  const cancelDictation = useCallback(() => {
-    discardRef.current = true;
-    stopDictation();
-  }, [stopDictation]);
-
-  const startDictation = useCallback(async () => {
-    if (typeof MediaRecorder === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-      setTrayNote("Voice recording isn't supported in this browser.");
-      return;
-    }
-    const mime = ["audio/webm", "audio/mp4", "audio/ogg"].find((m) =>
-      MediaRecorder.isTypeSupported(m),
-    );
-    if (!mime) {
-      setTrayNote("No supported recording format in this browser.");
-      return;
-    }
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch (err) {
-      setTrayNote(
-        err instanceof DOMException && err.name === "NotAllowedError"
-          ? "Microphone access denied — enable it in browser settings."
-          : "Microphone unavailable.",
-      );
-      return;
-    }
-    streamRef.current = stream;
-    chunksRef.current = [];
-    discardRef.current = false;
-    const rec = new MediaRecorder(stream, { mimeType: mime });
-    recorderRef.current = rec;
-    rec.ondataavailable = (e) => {
-      if (e.data.size > 0) chunksRef.current.push(e.data);
-    };
-    rec.onstop = () => {
-      const blob = new Blob(chunksRef.current, { type: mime });
-      chunksRef.current = [];
-      stopDictationStream();
-      if (discardRef.current) {
-        setDictation("idle");
-        return;
-      }
-      void finishDictation(blob, mime);
-    };
-    rec.start(250);
-    setRecordSecs(0);
-    setDictation("recording");
-    dictTimerRef.current = window.setInterval(() => setRecordSecs((s) => s + 1), 1000);
-    // Audio-reactive level bars: RMS energy of the mic stream drives the
-    // trailing bars. Visual feedback only — VAD/auto-stop stays out.
-    try {
-      const ctx = new AudioContext();
-      audioCtxRef.current = ctx;
-      void ctx.resume().catch(() => {});
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 1024;
-      analyser.smoothingTimeConstant = 0.5;
-      ctx.createMediaStreamSource(stream).connect(analyser);
-      const buf = new Uint8Array(analyser.fftSize);
-      vuTimerRef.current = window.setInterval(() => {
-        analyser.getByteTimeDomainData(buf);
-        let sum = 0;
-        for (let i = 0; i < buf.length; i += 4) {
-          const s = (buf[i] - 128) / 128;
-          sum += s * s;
-        }
-        const rms = Math.sqrt(sum / (buf.length / 4));
-        const next = [...levelsRef.current.slice(1), Math.min(1, rms * 5)];
-        levelsRef.current = next;
-        setLevels(next);
-      }, 80);
-    } catch (err) {
-      // Level meter unavailable — recording still works, bars stay flat.
-      console.warn("dictation level meter unavailable", err);
-    }
-    // Hard cap — a forgotten mic shouldn't run up unbounded audio.
-    dictTimeoutRef.current = window.setTimeout(() => {
-      setTrayNote("Recording stopped at the 60s limit.");
-      stopDictation();
-    }, 60_000);
-  }, [finishDictation, stopDictation, stopDictationStream]);
-
-  // Unmount — release the mic and discard any in-flight recording.
-  useEffect(() => {
-    return () => {
-      discardRef.current = true;
-      recorderRef.current?.stop?.();
-      stopDictationStream();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const {
+    dictation,
+    sttReady,
+    recordSecs,
+    levels,
+    startDictation,
+    stopDictation,
+    cancelDictation,
+  } = useDictation({ insertTranscript, onNote: setTrayNote });
 
   // Object URLs outlive their cards only while the attachment exists —
   // revoked on remove and after a successful send.

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from agentos import notifications as notif
+from agentos.api.notifications import DeliveryReport, report_delivery
 from agentos.auth import require_operator
 from agentos.db import get_db
 from agentos.main import app
@@ -195,6 +196,54 @@ async def test_delivery_report_upserts_attempts(client, db):
     assert row.state == "delivered"
     assert row.attempts == 2
     assert row.error is None
+
+
+@pytest.mark.asyncio
+async def test_parallel_delivery_reports_do_not_race_the_unique_key(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/delivery.db")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    barrier = asyncio.Barrier(2)
+
+    class GatedSession(AsyncSession):
+        async def scalar(self, statement, *args, **kwargs):
+            result = await super().scalar(statement, *args, **kwargs)
+            if "FROM notification_deliveries" in str(statement):
+                await barrier.wait()
+            return result
+
+    factory = async_sessionmaker(engine, class_=GatedSession, expire_on_commit=False)
+    async with factory() as db:
+        db.add(
+            Notification(
+                id="parallel-delivery",
+                notification_type="run_completed",
+                severity="info",
+                title="Done",
+                message="Done",
+            )
+        )
+        await db.commit()
+
+    async def report():
+        async with factory() as db:
+            return await report_delivery(
+                "parallel-delivery",
+                DeliveryReport(adapter="browser", state="delivered"),
+                db=db,
+            )
+
+    try:
+        assert await asyncio.wait_for(asyncio.gather(report(), report()), 5) == [
+            {"recorded": True},
+            {"recorded": True},
+        ]
+        async with async_sessionmaker(engine)() as db:
+            rows = list((await db.scalars(select(NotificationDelivery))).all())
+            assert len(rows) == 1
+            assert rows[0].attempts == 2
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio

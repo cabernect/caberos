@@ -86,6 +86,11 @@ class PendingApproval:
     remember: bool = False  # if True, add to session allowlist on approve
     remember_scope: RememberScope = RememberScope.EXACT
     remember_pattern: str | None = None  # wildcard pattern for PATTERN scope (e.g. "cd *")
+    # Context needed to match this approval against session allowlists when a
+    # "remember" decision is added — populated at register time.
+    session_id: str | None = None
+    capability: str | None = None
+    args: dict[str, Any] | None = None
 
 
 class ApprovalEventRegistry:
@@ -100,9 +105,20 @@ class ApprovalEventRegistry:
         #   "cap:{cap}"          — entire capability
         self._session_allowlist: dict[str, set[str]] = {}
 
-    def register(self, approval_id: str) -> PendingApproval:
+    def register(
+        self,
+        approval_id: str,
+        session_id: str | None = None,
+        capability: str | None = None,
+        args: dict[str, Any] | None = None,
+    ) -> PendingApproval:
         """Register a new pending approval. Returns the tracker."""
-        pa = PendingApproval(event=asyncio.Event())
+        pa = PendingApproval(
+            event=asyncio.Event(),
+            session_id=session_id,
+            capability=capability,
+            args=args,
+        )
         self._pending[approval_id] = pa
         return pa
 
@@ -205,6 +221,27 @@ class ApprovalEventRegistry:
                 self._session_allowlist[session_id].add(_args_hash(capability, args))
         else:  # EXACT
             self._session_allowlist[session_id].add(_args_hash(capability, args))
+
+    def auto_approve_matching(self, session_id: str, decided_by: str) -> list[str]:
+        """Approve pending approvals in this session that the allowlist now covers.
+
+        Called right after a "remember" decision is added, so sibling prompts
+        for the same capability (e.g. three queued web_fetch calls) resolve
+        themselves instead of requiring one click each. Returns resolved ids.
+        """
+        resolved: list[str] = []
+        for approval_id, pa in self._pending.items():
+            if pa.decision is not None or pa.session_id != session_id:
+                continue
+            if pa.capability is None or pa.args is None:
+                continue
+            if not self.is_session_approved(session_id, pa.capability, pa.args):
+                continue
+            pa.decision = "approved"
+            pa.decided_by = decided_by
+            pa.event.set()
+            resolved.append(approval_id)
+        return resolved
 
     def clear_session(self, session_id: str) -> None:
         """Clear the allowlist for a session (e.g. on session end)."""
