@@ -35,8 +35,8 @@ candidate and remain uncommitted in the main worktree.
   production build pass (`evidence/backend-full.log`, `frontend-test.log`,
   `frontend-lint.log`, `frontend-build.log`, `cargo-test.log`).
 - `react-router` patched to 7.18.5 for the GitHub advisory plus two newer
-  router advisories found on re-audit; manifests/lockfiles carry 0.2.6 in the
-  working tree (commit pending, see Limitations).
+  router advisories found on re-audit; manifests/lockfiles carry 0.2.6,
+  committed as `20e5874`.
 
 ## A19 - Integrated room UX: local pass
 
@@ -86,9 +86,9 @@ Real-browser pass on the candidate dev stack (`evidence/browser-*.json`,
   guides validated — see [documentation record](2026-12-01-documentation.md).
 - Windows runtime: **not run** — no Windows host available; remains blocked,
   not a pass.
-- Version/lockfile commit: manifests are bumped to 0.2.6 in the working tree
-  but uncommitted; the same worktree carries unrelated memory/post-run changes
-  so the bump needs a scoped commit before merge.
+- Version/lockfile commit: manifests bumped to 0.2.6 and `react-router`
+  patched to 7.18.5, committed as `20e5874` after verifying the manifest diffs
+  contained only version/dependency changes.
 - CI on the pushed branch: not yet run for `a53a8f6`/`8498c15` (branch was
   pushed at `5e43e37`).
 
@@ -98,6 +98,6 @@ Real-browser pass on the candidate dev stack (`evidence/browser-*.json`,
   GUI smoke requires the installed app to be quit or a port override.
 - Windows packaged/runtime acceptance remains open.
 - The 0.2.6 version bump and `react-router` 7.18.5 lockfile changes are
-  verified in the candidate but not yet committed on `feat/v0.2.6`.
+  committed (`20e5874`) but not yet pushed; CI has not run on them.
 - Memory-layer refactor and Traces post-run output remain uncommitted by
   design and are outside this record.

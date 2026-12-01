@@ -36,7 +36,7 @@ integrated set against the final candidate; a W0 fixture is not a product pass.
 | A17 | Notes, replies and delivery/run links hydrate in stable order after app/gateway restart; status and cost reflect durable records. | W3/W4 | Restart/hydration/provenance/ledger tests | [W3 local pass](results/2026-11-26-w3-complete-local.md); [W4 file hydration local pass](results/2026-11-27-w4-local.md) |
 | A18 | Old databases initialize additively/idempotently; direct-chat histories, browsers, attachments, approvals, scheduler and sub-agents retain behavior. | W5 | Legacy fixture upgrade; full regression suite | [local pass](results/2026-12-01-w5-integrated-acceptance.md) (SQLite + Postgres) |
 | A19 | Desktop/mobile-width layouts, keyboard/IME mentions, scrolling during streams and accessible member/status controls pass real-browser checks. | W5 | Frontend regression suite; real-browser evidence | [local pass](results/2026-12-01-w5-integrated-acceptance.md) |
-| A20 | Packaged macOS/Windows smoke evidence, English/Vietnamese docs, full CI and version/lockfile/release-note checks are recorded. | W5 | Platform results, docs/build/CI/version checks | [partial](results/2026-12-01-w5-integrated-acceptance.md): macOS packaged backend + docs pass; Windows runtime blocked; version commit and CI pending |
+| A20 | Packaged macOS/Windows smoke evidence, English/Vietnamese docs, full CI and version/lockfile/release-note checks are recorded. | W5 | Platform results, docs/build/CI/version checks | [partial](results/2026-12-01-w5-integrated-acceptance.md): macOS packaged backend + docs pass; Windows runtime blocked; version committed (`20e5874`), CI pending |
 
 ## Evidence Record
 
