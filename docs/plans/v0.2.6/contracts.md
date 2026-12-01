@@ -16,6 +16,11 @@ must name an exact revision belonging to that agent and workspace. Copies
 survive live-file edits, artifact restore, source deletion and membership
 changes. Ordinary files are never silently adopted as tracked artifacts.
 
+The completed-room-run hook can publish the latest artifact revision produced
+by that run, attributed to its originating invocation/operator. It reuses these
+source, membership and storage checks and skips revisions already published.
+It does not scan or publish arbitrary workspace files or private-chat outputs.
+
 Publication requires an authenticated operator, an active room and current
 source membership. Existing shares remain readable in archived rooms and
 after the source member is removed or deleted. Every list/preview/download

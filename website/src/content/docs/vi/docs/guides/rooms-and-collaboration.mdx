@@ -1,0 +1,122 @@
+---
+title: Phòng và cộng tác
+description: Tạo phòng agent, chọn người nhận, bàn giao kết quả và chia sẻ bản sao tệp.
+sidebar:
+  order: 2
+---
+
+Phòng đã được triển khai trên nhánh phát triển v0.2.6, chưa thuộc bản phát hành
+v0.2.5. Kiểm thử chấp nhận tích hợp và xác minh bản đóng gói/nền tảng vẫn còn mở.
+
+Phòng là một channel khác cho run agent thông thường, không phải agent chung
+hay workflow tự trị. Bạn quyết định ai làm việc tiếp.
+
+## Tạo và sửa phòng
+
+1. Mở **Rooms** ở thanh bên và chọn **New room**.
+2. Đặt tên phòng. Phòng trống có thể lưu ghi chú mà không gọi model.
+3. Mở **Members** để thêm agent hiện có. Cấu hình model/provider của agent
+   trước khi giao việc. Thêm thành viên không tự khởi chạy run.
+4. Bấm avatar trên thẻ phòng hoặc header để sửa tên, mô tả hoặc ảnh.
+   **Save changes** lưu bản nháp; **Cancel** bỏ thay đổi. Nếu thông tin phòng
+   được lưu nhưng avatar lỗi, hộp thoại báo rõ và cho phép thử lại avatar.
+
+Mô tả chỉ là metadata hiển thị, không phải chỉ dẫn cho agent. Đưa yêu cầu
+công việc vào lần giao việc.
+
+Thay đổi thành viên, tên/mô tả và lưu trữ yêu cầu phòng không còn agent đang
+làm việc. **Archive room** giữ lịch sử chỉ đọc, không xóa tệp đã chia sẻ.
+Xóa thành viên vẫn giữ thông tin tác giả trước đó; thêm lại agent sẽ tạo
+session tham gia mới.
+
+## Ghi chú, giao việc và bàn giao thủ công
+
+- **Note:** gửi khi không chọn người nhận để lưu ghi chú mà không gọi model.
+- **Assign:** chọn agent qua điều khiển người nhận hoặc menu `@`, rồi gửi.
+  Các chip người nhận cho biết agent nào sẽ chạy.
+- **Bàn giao:** trả lời kết quả đã chia sẻ, mô tả việc tiếp theo và chọn người
+  nhận. Trả lời mà không chọn người nhận vẫn chỉ là ghi chú.
+
+`@Everyone` trong menu chọn các thành viên hiện tại cho lần giao việc do
+operator tạo. Đây không phải broadcast tự trị hay cách agent gọi lẫn nhau.
+Nhiều người nhận được giao việc độc lập, không phải các bước tuần tự. Người
+nhận đang bận hoặc không khả dụng có thể khiến yêu cầu bị từ chối; không có
+hàng đợi công việc tự động.
+
+## Ngữ cảnh, provider và quyền hạn
+
+Run được giao việc có thể nhận lịch sử phòng gần đây có giới hạn và tệp chia
+sẻ đã chọn rõ ràng. Thêm thành viên có thể đưa nội dung chung sẵn có tới model
+provider được cấu hình cho agent đó. Đọc thông báo chia sẻ trước khi xác nhận;
+thành viên thêm sau cũng có thể nhận đầu vào chung đã lưu.
+
+Mỗi agent giữ cấu hình, model, capability, workspace và session thực thi riêng.
+Tham gia phòng không gộp credential, cấp thêm công cụ, nhập transcript chat
+riêng hay chuyển approval của agent khác. Xóa thành viên không thu hồi được
+dữ liệu đã gửi tới provider hoặc đã được agent ghi lại.
+
+## Tiến độ, phê duyệt và khôi phục
+
+Mỗi agent được giao việc có run, đầu ra streaming và điều khiển riêng. Duyệt
+tool call hoặc trả lời câu hỏi ở đúng invocation. **Stop** yêu cầu dừng run
+đó, không dừng mọi agent trong phòng.
+
+**Retry** tạo lần thử mới có liên kết với công việc thất bại/đã dừng. Nó có
+thể lặp lại tác động đã hoàn tất; xem đầu ra cũ và thông báo xác nhận trước
+khi tiếp tục. Kết nối lại khôi phục lịch sử đã lưu và công việc đang chạy.
+Khởi động lại gateway đối soát run và yêu cầu approval/input bị mất, không
+âm thầm tiếp tục thực thi công cụ.
+
+Quyền công cụ được ghi nhớ chỉ áp dụng trong session và phạm vi đã duyệt.
+Prompt đang chờ phù hợp có thể được giải quyết bằng quyền đó. Lựa chọn
+dropdown được nhớ chỉ là tùy chọn giao diện, không cấp quyền cho session sau.
+
+Phòng dùng vòng đời session thông thường: message được lưu sau run; đóng khi
+idle tạo summary và học bộ nhớ tăng dần, còn reflection chỉ chạy khi đủ điều
+kiện. Học không phải một lượt bổ sung sau mọi câu trả lời. Message được giao
+việc tiếp theo có thể mở lại session.
+
+## Đầu vào và kết quả được chia sẻ
+
+Mở **Files** để tải đầu vào lên. Công khai tệp tạo ghi chú trên dòng thời gian,
+không chạy agent. Chọn tệp trong composer trước khi **Assign**; chỉ agent
+nhận việc nhận bản sao đầu vào được staging riêng.
+
+Có hai đường chia sẻ kết quả:
+
+- Artifact được theo dõi do run trong phòng hoàn tất tạo ra được lên lịch
+  công khai tự động nếu đáp ứng giới hạn thành viên và dung lượng. Kiểm tra
+  **Files** để xác nhận tệp nào đã được công khai.
+- Với tệp workspace thông thường, chọn **Share output** ở run đã hoàn tất,
+  nhập đường dẫn tương đối trong workspace rồi xem trước. Với artifact được
+  theo dõi, chọn đúng revision trước khi **Share frozen copy**.
+
+Tệp workspace không liên quan và kết quả chat riêng không tự được công khai.
+Đầu vào chung không tạo workspace chung; tệp thường không tự thành artifact
+được theo dõi.
+
+Bản xem trước dùng lại renderer hiện có. Preview Office vẫn hiện giới hạn;
+định dạng không hỗ trợ chỉ cung cấp tải xuống. Bản sao giữ nguyên byte khi
+nguồn bị sửa, artifact được khôi phục, thành viên bị xóa hoặc phòng được lưu
+trữ. Bản sao mất hoặc hỏng được báo không khả dụng, không thay bằng nguồn mới.
+
+## Giới hạn và lưu giữ
+
+| Mục | Giới hạn |
+| --- | --- |
+| Thành viên | 12 agent mỗi phòng |
+| Mô tả | 2.000 ký tự |
+| Avatar | PNG, JPEG, WebP hoặc GIF, tối đa 5 MiB |
+| Tệp chia sẻ | 20 MiB; ảnh tối đa 15 MiB |
+| Đầu vào mỗi lần giao việc | 8 tệp, tổng 40 MiB |
+| Tệp giữ lại trong phòng | 100 tệp, tổng 100 MiB |
+
+Bản sao được giữ vô thời hạn trong `room-files/` cạnh cơ sở dữ liệu. Sao lưu
+cả thư mục đó và `room-avatars/`; chỉ sao chép DB sẽ không giữ các byte này.
+
+## Phòng không phải tự động hóa workflow
+
+Bàn giao thủ công cần một lần giao việc mới của operator. Không có tự động
+chọn agent tiếp theo, đồ thị phụ thuộc hay bộ chạy tuần tự.
+[Schedule](/vi/docs/guides/scheduler/) vẫn là tác vụ có lịch cho một agent,
+không phải công việc định kỳ cho phòng.

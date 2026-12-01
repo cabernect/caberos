@@ -25,7 +25,10 @@ operator/source/room authority; never treat a caller-supplied host path as a gra
 
 1. **Explicit publication.** Add room upload and "share selected output" actions.
    Disclose that room members, including later additions, can receive shared
-   inputs. Agent final text is shared; workspace files are not auto-published.
+   inputs. Agent final text is shared; ordinary workspace files are not
+   auto-published. Eligible tracked artifact revisions produced by a completed
+   room run are published idempotently under the same source/membership and
+   storage checks. Unrelated workspace/private-chat outputs are excluded.
 2. **Freeze and attribute.** Capture selected authorized bytes or an immutable
    artifact revision under D03. Record source, producing run, type/name and
    revision/hash where available. Ordinary files stay ordinary attachments.

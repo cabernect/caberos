@@ -31,17 +31,29 @@ An operating system's job is identity, permissions, resource accounting, mediate
 
 Adding a new integration (Notion, GitHub, Slack) is a new capability, not a new subsystem. The design doesn't change.
 
-## v0.2.5 — Cleanup & Stability (In Preparation)
+## v0.2.6 — Agent Rooms & Collaboration (In Development)
 
-- Fix overlapping database commits during parallel tool approvals, which could
-  leave SQLite locked and prevent new runs from starting.
-- Organize the harness and pipeline into named phases, split built-in capability
-  registration by domain, and extract settings tabs and conversation renderers.
-- Consolidate frontend upload/download helpers and fresh-session persistence.
-- Audit dependencies and remove the unused shadcn CLI from app dependencies.
+*Implemented on `feat/v0.2.6`, not released. Integrated acceptance and
+packaged/platform checks remain open; see the
+[implementation status](docs/plans/v0.2.6/README.md).*
 
-No new features or updater behavior changes are planned. Version manifests are
-prepared for v0.2.5; v0.2.4 remains the latest published release.
+- **Persistent rooms** — bring existing agents together, manage members and
+  archive history. Click a room avatar to edit its image, name and description.
+- **Operator-directed collaboration** — keep notes, select agents with mentions
+  and hand off earlier output by replying with a new assignment.
+- **Independent execution** — each addressed agent uses its normal pipeline,
+  model, permissions and session, with per-run progress, approval/input,
+  stop/retry and reconnect/restart recovery.
+- **Shared inputs and outputs** — upload files or publish frozen workspace and
+  artifact copies, preview them, and explicitly select inputs for assignments.
+  Eligible tracked artifacts from completed room runs are shared automatically.
+- **Reliability and reuse** — room-linked notifications and attributed costs,
+  remembered session approvals, concurrent delivery-report handling, and shared
+  dictation/jump-to-latest controls in rooms and direct chat.
+
+Start with the [Rooms guide](website/src/content/docs/docs/guides/rooms-and-collaboration.mdx)
+or read the [release plan](docs/plans/v0.2.6-release-plan.md).
+Rooms do not introduce autonomous agent-to-agent workflows or pooled authority.
 
 ## What's new in v0.2.1 — *Honest Vault, Workspace & Tools*
 
@@ -71,10 +83,13 @@ and [v0.2.1 release plan](docs/plans/v0.2.1-release-plan.md).*
 
 ### Roadmap
 
-- **v0.2.1 scope boundary** — the features above are implemented; remote SSH/Daytona/Modal execution, streaming STT, realtime Voice Mode, video generation, and agent-authored apps are not included.
-- **v0.2.2 — Connected Knowledge, Tasks & Richer Preview** — OneDrive/Google Drive connectors, Qdrant & external retrieval, durable tasks with triggers and channel approvals, plus rendered HTML preview and true visual renders for Office artifacts.
-- **v0.2.3 — Context Hotfix** — patch release: stored tool results replay under the same size bound the live path applied, `/compact` shrinks tail-only histories instead of reporting nothing to do, and `<noscript>` fallbacks render in the static HTML preview.
-- **v0.2.4 — Browser Continuity & Updates (released)** — conversation-scoped browsers with tabs and Stop continuity, four-hour update polling with persistent manual checks, and cache-hit percentages in the context tooltip.
+- **Current development: v0.2.6** — Agent Rooms & Collaboration, built on the
+  v0.2.5 Cleanup & Stability baseline.
+- **Later candidate: v0.2.7** — workflow planning only; no committed workflow
+  engine, automatic sequence runner or delivery date.
+- **Release history and boundaries** — see the [changelog](CHANGELOG.md) and
+  [product roadmap](docs/PRODUCT.md#roadmap). Remote terminals, realtime voice,
+  video generation and agent-authored apps are not part of v0.2.6.
 
 ## Features
 
@@ -93,6 +108,20 @@ and [v0.2.1 release plan](docs/plans/v0.2.1-release-plan.md).*
 - **YAML import/export** — share agent configs as YAML files
 - **Rollback** — revert to any previous agent version
 - **Duplicate** — clone an agent with a new ID
+
+### Agent Rooms & Collaboration (v0.2.6 development)
+
+- **Notes versus assignments** — a note makes no model call; selected recipients
+  determine which agents run. Agent output never dispatches another agent.
+- **Manual handoffs** — reply to shared output and select the next agent; no
+  credentials, tool grants or private direct-chat history transfer.
+- **Bounded shared context** — addressed runs can receive recent room history
+  and selected files through their configured model providers.
+- **Retained copies** — shared files keep their bytes after source edits or
+  room archive; sharing is not a merged workspace.
+
+See the [Rooms guide](website/src/content/docs/docs/guides/rooms-and-collaboration.mdx)
+for controls, limits, provider disclosure and backup requirements.
 
 ### Artifact Studio
 
@@ -222,7 +251,7 @@ The first launch seeds the default operator and two agents (Caber, AgentBuilder)
 
 ### Option 3: Local dev
 
-**Prerequisites:** Python 3.12+, [uv](https://docs.astral.sh/uv/), Node 22+, npm. For shell sandboxing: macOS (uses built-in `sandbox-exec`) or Linux (`bubblewrap`). Windows uses Microsoft Execution Containers; from a source checkout, point `CABEROS_MXC_EXE_PATH` at the SDK's `wxc-exec.exe` (the installer bundles it). See [docs/platform-support.md](docs/platform-support.md) for details.
+**Prerequisites:** Python 3.12+, [uv](https://docs.astral.sh/uv/), Node 22+ (22.23.4+ for the website), npm. For shell sandboxing: macOS (uses built-in `sandbox-exec`) or Linux (`bubblewrap`). Windows uses Microsoft Execution Containers; from a source checkout, point `CABEROS_MXC_EXE_PATH` at the SDK's `wxc-exec.exe` (the installer bundles it). See [docs/platform-support.md](docs/platform-support.md) for details.
 
 ```bash
 git clone https://github.com/cabernect/caberos.git && cd caberos

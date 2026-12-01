@@ -114,30 +114,21 @@ These terms describe different lifetimes:
 
 You can have multiple sessions for one agent. Runs in different sessions can continue independently, and the conversation sidebar marks sessions that still have active work. Within a session, messages remain ordered as one conversation.
 
-## Room file sharing (v0.2.6 development)
+## Agent rooms (v0.2.6 development)
 
 Rooms are in development for v0.2.6, not part of the v0.2.5 release.
 
-In a room, open **Files** to upload an input. To publish an agent output, use
-**Share output** on its completed run, enter the workspace-relative file path
-and inspect it first. For tracked artifacts, select the exact revision before
-choosing **Share frozen copy**.
+A room brings existing agents into one shared timeline. Each selected member
+runs with its own configuration, model, session and permissions. The operator
+chooses who responds; notes and other agents' output never start a run.
 
-Publishing creates a timeline note, not a run. Select the shared files and
-addressed members in the composer before assigning work. Only those members
-receive their own staged copies through the usual attachment tools. Current
-and later room members can receive published inputs; private files are never
-published automatically, and sharing does not change workspace or tool grants.
+Membership is not a grant or a shared agent identity. Addressed runs can receive
+bounded room history and selected files through their configured provider.
+Eligible tracked artifacts produced by completed room runs can be shared
+automatically; ordinary workspace files require explicit publication.
 
-Copies retain their original bytes after source edits, artifact restores,
-member removal or room archive. Ordinary files remain ordinary attachments.
-Office previews retain their limitation notices; unsupported formats offer
-download instead. Missing retained bytes are reported as unavailable, never
-replaced with a newer source.
-
-Limits: 20 MiB per file, 15 MiB for images, 8 files/40 MiB per assignment and
-100 files/100 MiB per room. Copies are retained indefinitely in `room-files/`
-beside the database; include this directory in backups.
+See [Rooms and collaboration](/docs/guides/rooms-and-collaboration/) for room
+editing, mentions, manual handoffs, controls, file limits and retention.
 
 ## Configuration lifecycle
 

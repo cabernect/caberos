@@ -6,6 +6,12 @@ The expanded W3 mention/composer UI is implemented and verified locally;
 [mention evidence](results/2026-11-27-w3-mentions-local.md).
 W4 is implemented with [local evidence](results/2026-11-27-w4-local.md).
 W5 integration remains open.
+The [Rooms-only staged validation](results/2026-12-01-rooms-staged-validation.md)
+and [collaboration follow-up](results/2026-12-01-collaboration-followup.md)
+record source checks without the unrelated memory changes.
+The [documentation validation](results/2026-12-01-documentation.md) records the
+README/changelog/technical updates, bilingual Rooms guide and passing website
+build on Node 22.23.4. These do not complete packaged/platform or A18-A20 gates.
 Baseline: v0.2.5 at `bd92744`.
 Product scope: [release plan](../v0.2.6-release-plan.md).
 

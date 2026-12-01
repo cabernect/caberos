@@ -11,6 +11,40 @@ versions.
 
 ## [Unreleased]
 
+Target: **v0.2.6 — Agent Rooms & Collaboration**. Implemented in development;
+integrated acceptance and packaged/platform verification remain open.
+
+### Added
+
+- Persistent rooms with existing-agent membership, attributed shared history,
+  notes, operator-selected mentions and reply-based manual handoffs.
+- Per-invocation streaming, approval/input, stop/retry and reconnect/restart
+  recovery through the normal agent execution pipeline.
+- Immutable room file uploads and workspace/artifact publication with previews,
+  pinned revisions and explicit input selection. Eligible tracked artifacts
+  produced by completed room runs are published automatically.
+- Room avatar upload/removal and a shared avatar-triggered editor for the name
+  and description; descriptions appear on dashboard cards and room headers.
+- Room-linked run notifications, provenance-aware cost display, regression
+  fixtures, and English/Vietnamese Rooms documentation.
+
+### Changed
+
+- Room sessions use the ordinary idle-close learning and eligible reflection
+  lifecycle. Membership does not merge agent identities or expand permissions.
+- Direct chat reuses the dictation hook and jump-to-latest control used by rooms.
+- Approval UI remembers scope choices, not permission grants.
+
+### Fixed
+
+- Preserve streamed partial output and per-run approval status across
+  interrupted or concurrent room work.
+- Apply remembered session grants to matching pending approvals, including
+  approvals registered while a remembered decision is being processed.
+- Record concurrent notification-delivery reports without duplicate-key races.
+- Render uploaded avatars on room dashboard cards and invalidate cached images
+  when a replacement keeps the same file format.
+
 ## [0.2.5] — 2026-11-25 "Cleanup & Stability"
 
 ### Changed

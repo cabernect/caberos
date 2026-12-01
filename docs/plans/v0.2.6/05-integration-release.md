@@ -1,6 +1,7 @@
 # W5 - Integration, Acceptance And Release
 
-Status: planned. Dependencies: required exits of W0-W4.
+Status: in progress; local source and documentation checks recorded below.
+Integrated/platform acceptance remains open. Dependencies: required exits of W0-W4.
 Acceptance: all A01-A20 integrated; primary owner of A18-A20.
 No commit, push, paid provider QA or release is authorized by this document.
 
@@ -12,9 +13,14 @@ No commit, push, paid provider QA or release is authorized by this document.
 - [Expanded W3 UI](results/2026-11-27-w3-mentions-local.md): `@` member
   picker, `@Everyone` fan-out, composer auto-grow and Jump-to-latest pass
   locally; include them in the integrated room UX pass.
-- Website build is blocked on this host: `npm run build` passes the 29-page
-  locale check, then Astro rejects Node v22.22.3 and requires >=22.23.4.
-  Re-run on a compatible approved runtime; do not waive the build gate.
+- [Rooms-only source checks](results/2026-12-01-rooms-staged-validation.md)
+  and [collaboration follow-up](results/2026-12-01-collaboration-followup.md)
+  pass against isolated staged snapshots.
+- [Documentation validation](results/2026-12-01-documentation.md): README,
+  changelog, technical reference and bilingual Rooms guide updated. The website
+  passes locale coverage (30 pages per locale), Astro diagnostics and the
+  65-page static build on an existing Node 22.23.4 runtime. Node v22.22.3 on the
+  default PATH remains too old; select the compatible runtime explicitly.
 - These inputs are not complete A18-A20 evidence or packaged/platform approval.
 
 ## Operator Outcome
