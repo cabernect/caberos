@@ -1,6 +1,10 @@
 # W0 - Contracts And Synthetic Fixtures
 
-Status: planned. Dependencies: [release scope](../v0.2.6-release-plan.md).
+Status: contracts selected during implementation; D03 and the file portion of
+D05 are recorded in [contracts.md](contracts.md), and the remaining decisions
+were exercised through the W1-W4 workstream results below. This file remains
+the fixture catalogue; it does not claim every W0 exit checkbox was re-audited.
+Dependencies: [release scope](../v0.2.6-release-plan.md).
 Blocks: W1-W4 implementation at the affected contract boundaries.
 
 ## Goal

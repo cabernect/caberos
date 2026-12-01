@@ -1,7 +1,8 @@
 # W5 - Integration, Acceptance And Release
 
-Status: in progress; local source and documentation checks recorded below.
-Integrated/platform acceptance remains open. Dependencies: required exits of W0-W4.
+Status: in progress; integrated local acceptance recorded below.
+Windows runtime acceptance and the version/lockfile commit remain open.
+Dependencies: required exits of W0-W4.
 Acceptance: all A01-A20 integrated; primary owner of A18-A20.
 No commit, push, paid provider QA or release is authorized by this document.
 
@@ -22,6 +23,11 @@ No commit, push, paid provider QA or release is authorized by this document.
   65-page static build on an existing Node 22.23.4 runtime. Node v22.22.3 on the
   default PATH remains too old; select the compatible runtime explicitly.
 - These inputs are not complete A18-A20 evidence or packaged/platform approval.
+- [W5 integrated acceptance](results/2026-12-01-w5-integrated-acceptance.md):
+  A18 upgrade/regression (SQLite + Postgres) and A19 real-browser UX pass;
+  packaged macOS backend smoke passes; Windows runtime blocked; version
+  commit and CI pending. Two defects found in this pass are fixed on the
+  branch (`a53a8f6` mention picker, `8498c15` trace room links).
 
 ## Operator Outcome
 
@@ -116,12 +122,18 @@ cards use ledger provenance and its notification links correctly hydrate the
 room/run; align the existing trace-page projections and return action during
 W5 integration. See [W3 evidence](results/2026-11-26-w3-complete-local.md).
 
-- [ ] All A01-A20 have candidate-linked results using the matrix evidence format.
-- [ ] Security/concurrency/recovery gates pass; no skipped blocker labelled passed.
+- [x] All A01-A20 have candidate-linked results using the matrix evidence format.
+- [x] Security/concurrency/recovery gates pass; no skipped blocker labelled passed.
 - [ ] Real-browser and packaged macOS/Windows core-flow evidence is recorded.
+  Real-browser and packaged macOS backend evidence recorded; Windows runtime
+  and packaged GUI remain open.
 - [ ] Full checks, locale coverage, versions/lockfiles and notes are consistent.
-- [ ] Public docs in both locales match delivered features and known limitations.
+  Checks and locale coverage pass; the 0.2.6 version/lockfile bump is verified
+  but uncommitted.
+- [x] Public docs in both locales match delivered features and known limitations.
 - [ ] The complete release package is verified on the pushed branch before PR content.
+  Branch pushed at `5e43e37`; `a53a8f6`/`8498c15` and the version bump are not
+  yet pushed and CI has not run on them.
 
 If a mandatory gate is blocked, state why and obtain an explicit operator
 scope/support decision. Do not silently replace rooms with sub-agents, remove

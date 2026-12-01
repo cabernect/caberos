@@ -5,7 +5,10 @@ locally; [W3 completion](results/2026-11-26-w3-complete-local.md).
 The expanded W3 mention/composer UI is implemented and verified locally;
 [mention evidence](results/2026-11-27-w3-mentions-local.md).
 W4 is implemented with [local evidence](results/2026-11-27-w4-local.md).
-W5 integration remains open.
+W5 integrated acceptance is recorded in
+[the W5 result](results/2026-12-01-w5-integrated-acceptance.md): A18-A19 pass
+locally and the packaged macOS backend smoke passes; Windows runtime, the
+version/lockfile commit and CI on the latest commits remain open.
 The [Rooms-only staged validation](results/2026-12-01-rooms-staged-validation.md)
 and [collaboration follow-up](results/2026-12-01-collaboration-followup.md)
 record source checks without the unrelated memory changes.
