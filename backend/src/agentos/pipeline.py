@@ -5,6 +5,8 @@ scheduler (plan 12) call pipeline.handle_inbound() to trigger a run.
 The pipeline is channel-agnostic.
 """
 
+import asyncio
+import hashlib
 import json
 import logging
 import uuid
@@ -289,6 +291,8 @@ class Attachment:
     mime_type: str  # e.g. "image/png", "text/plain", "application/pdf"
     data: str  # transport data; not persisted or sent to the model directly
     filename: str = ""  # original filename (for display + audit)
+    base64_encoded: bool = False
+    room_file_id: str | None = None
 
 
 def _dedupe_attachment_target(workspace_path: str, filename: str, index: int) -> str:
@@ -331,12 +335,13 @@ async def _prepare_attachment_context(
             records.append(record)
             continue
 
-        file_path = Path(workspace_path) / _dedupe_attachment_target(
-            workspace_path, attachment.filename or "", index
-        )
-
-        if attachment.type == "file" and (
-            attachment.mime_type.startswith("text/") or attachment.mime_type == "application/json"
+        if (
+            not attachment.base64_encoded
+            and attachment.type == "file"
+            and (
+                attachment.mime_type.startswith("text/")
+                or attachment.mime_type == "application/json"
+            )
         ):
             raw = attachment.data.encode("utf-8")
         else:
@@ -352,8 +357,23 @@ async def _prepare_attachment_context(
             path.write_bytes(content)
 
         try:
-            await asyncio.to_thread(_save, file_path, raw)
+            if attachment.room_file_id:
+                from .room_files import stage
+
+                relative = await asyncio.to_thread(
+                    stage, workspace_path, attachment.room_file_id, attachment.filename, raw
+                )
+                file_path = Path(workspace_path) / relative
+                record["room_file_id"] = attachment.room_file_id
+                record["sha256"] = hashlib.sha256(raw).hexdigest()
+            else:
+                file_path = Path(workspace_path) / _dedupe_attachment_target(
+                    workspace_path, attachment.filename or "", index
+                )
+                await asyncio.to_thread(_save, file_path, raw)
         except OSError as exc:
+            if attachment.room_file_id:
+                raise ValueError("Shared file could not be staged safely") from exc
             record["error"] = f"Could not save attachment: {exc}"
         else:
             record["path"] = str(file_path.relative_to(Path(workspace_path)))
@@ -717,6 +737,8 @@ class Pipeline:
                                     "url",
                                     "path",
                                     "size",
+                                    "room_file_id",
+                                    "sha256",
                                 )
                                 if k in r
                             }
@@ -766,21 +788,27 @@ class Pipeline:
                 await self.db.commit()
 
                 # Steps 8-11: Run the harness (with guardrailed user message + attachments)
-                result: RunResult = await self.harness.run(
-                    agent_config=agent_config,
-                    session=session,
-                    message=guardrailed_text,
-                    syscall_handler=syscall_handler,
-                    run_id=run.id,
-                    conversation=conversation,
-                    current_message_id=user_msg.id,
-                    core_snapshot=core_snapshot,
-                    trigger=trigger,
-                    event_emitter=persister.emit,
-                    attachments=attachment_context,
-                    skill=message.skill,
-                    resolved_skills=resolved_skills,
-                )
+                try:
+                    result: RunResult = await self.harness.run(
+                        agent_config=agent_config,
+                        session=session,
+                        message=guardrailed_text,
+                        syscall_handler=syscall_handler,
+                        run_id=run.id,
+                        conversation=conversation,
+                        current_message_id=user_msg.id,
+                        core_snapshot=core_snapshot,
+                        trigger=trigger,
+                        event_emitter=persister.emit,
+                        attachments=attachment_context,
+                        skill=message.skill,
+                        resolved_skills=resolved_skills,
+                    )
+                except (asyncio.CancelledError, Exception):
+                    await persister.flush_partial()
+                    raise
+                if result.status != "completed":
+                    await persister.flush_partial()
 
                 # Step 13: Record — persist the outcome and close the Run
                 await self._record_result(run, session, agent_config, result, persister)
@@ -807,13 +835,7 @@ class Pipeline:
         """Step 13: persist the assistant reply, close the Run, schedule
         the deferred session title, and commit."""
         # Store the assistant's response
-        assistant_msg = Message(
-            id=str(uuid.uuid4()),
-            run_id=run.id,
-            role="assistant",
-            content=result.final_answer,
-            seq=persister.next_seq,
-        )
+        assistant_msg = persister.final_message(result.final_answer)
         self.db.add(assistant_msg)
         await self.db.flush()
         from .models.source import RunSource

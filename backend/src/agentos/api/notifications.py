@@ -2,12 +2,13 @@
 
 import asyncio
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import notifications as notif
@@ -175,18 +176,24 @@ async def report_delivery(
     notif_row = await db.get(Notification, notification_id)
     if notif_row is None:
         raise HTTPException(status_code=404, detail="Notification not found")
-    row = await db.scalar(
-        select(NotificationDelivery).where(
-            NotificationDelivery.notification_id == notification_id,
-            NotificationDelivery.adapter == report.adapter,
+    insert = sqlite_insert(NotificationDelivery).values(
+        notification_id=notification_id,
+        adapter=report.adapter,
+        state=report.state,
+        attempts=1,
+        error=report.error,
+    )
+    await db.execute(
+        insert.on_conflict_do_update(
+            index_elements=["notification_id", "adapter"],
+            set_={
+                "state": report.state,
+                "attempts": NotificationDelivery.attempts + 1,
+                "error": report.error,
+                "updated_at": datetime.now(UTC),
+            },
         )
     )
-    if row is None:
-        row = NotificationDelivery(notification_id=notification_id, adapter=report.adapter)
-        db.add(row)
-    row.state = report.state
-    row.attempts = (row.attempts or 0) + 1
-    row.error = report.error
     await db.commit()
     return {"recorded": True}
 

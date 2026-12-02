@@ -269,14 +269,19 @@ class SyscallHandler:
         if needs_approval and not (settings.yolo_mode or getattr(agent_config, "yolo_mode", False)):
             # External channel sessions use a configurable approval policy
             # (v0.1.3: replaces the hardcoded channel bypass).
-            if session.channel:
+            if getattr(session, "channel", None):
                 policy = getattr(self, "_channel_approval_policy", None)
                 if policy is None:
                     # Look up the policy from the channel config in the DB
                     policy = await self._resolve_channel_policy(session, agent_config)
 
-                if policy == "auto_approve":
-                    pass  # Execute without waiting
+                if policy == "auto_approve" or (
+                    policy == "operator"
+                    and approval_registry.is_session_approved(session.id, call.name, call.args)
+                ):
+                    # auto_approve policy, or the operator's session
+                    # allowlist covers this call — skip the prompt.
+                    pass
                 elif policy == "deny":
                     await _arrive(False)
                     return await self._deny(
@@ -820,8 +825,14 @@ class SyscallHandler:
         Returns one of: auto_approve, operator, deny.
         Defaults to deny if no channel config is found.
         """
-        if not session.channel:
+        channel = getattr(session, "channel", None)
+        if not channel:
             return "operator"  # Dashboard sessions use normal approval
+        if channel == "room":
+            # Rooms are operator-facing surfaces — approval-required tools
+            # wait for the same dashboard operator, never auto-approve or
+            # silently deny like an unconfigured external channel.
+            return "operator"
 
         from ..models.channel_config import ChannelConfig
 
@@ -829,7 +840,7 @@ class SyscallHandler:
             async with self._db_lock:
                 result = await self.db.execute(
                     select(ChannelConfig).where(
-                        ChannelConfig.platform == session.channel,
+                        ChannelConfig.platform == channel,
                         ChannelConfig.agent_id == agent_config.id,
                     )
                 )
@@ -890,7 +901,17 @@ class SyscallHandler:
             )
 
         # Register the asyncio.Event so the API can resolve it
-        pending = approval_registry.register(approval_id)
+        pending = approval_registry.register(
+            approval_id,
+            session_id=session_id,
+            capability=call.name,
+            args=call.args,
+        )
+        # A "remember" grant may have landed while this approval row was
+        # being persisted — the sibling sweep already ran, so re-check the
+        # allowlist and self-resolve instead of parking on a stale prompt.
+        if approval_registry.is_session_approved(session_id, call.name, call.args):
+            approval_registry.resolve(approval_id, "approved", "session_allowlist")
 
         # Emit pending_approval event so the frontend shows approve/deny buttons
         if event_emitter:
@@ -949,6 +970,7 @@ class SyscallHandler:
                             ),
                             action_path=f"/agents/{agent_config.id}/chat?session={session_id}",
                             entity_id=run_id,
+                            entity_type="run",
                         )
                         await notify_session.commit()
 
@@ -975,6 +997,9 @@ class SyscallHandler:
                 scope=pending.remember_scope,
                 pattern=pending.remember_pattern,
             )
+            # Sibling prompts already parked in this session (e.g. parallel
+            # web_fetch calls) now match the allowlist — approve them too.
+            approval_registry.auto_approve_matching(session_id, pending.decided_by or "system")
 
         # Update the ApprovalRequest row in a separate session
         # (the approval was created in a separate session above, so we
@@ -1002,6 +1027,20 @@ class SyscallHandler:
                 upd_session,
                 f"persist_approval_decision:{approval_id}",
             )
+
+        if decision == "approved" and event_emitter:
+            result_emit = event_emitter(
+                "tool_call",
+                {
+                    "id": call.id,
+                    "capability": call.name,
+                    "args": call.args,
+                    "status": "running",
+                    "approval_id": approval_id,
+                },
+            )
+            if hasattr(result_emit, "__await__"):
+                await result_emit
 
         return decision == "approved"
 

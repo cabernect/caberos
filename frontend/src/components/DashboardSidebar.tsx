@@ -14,6 +14,7 @@ import {
   Database,
   GitBranch,
   House,
+  MessagesSquare,
 } from "lucide-react";
 import { LogoMark } from "@/components/LogoMark";
 import { MacTitlebarSpacer } from "@/components/MacTitlebarSpacer";
@@ -24,6 +25,7 @@ import { getStoredSidebarCollapsed, setStoredSidebarCollapsed } from "@/lib/side
 export type NavKey =
   | "today"
   | "agents"
+  | "rooms"
   | "scheduler"
   | "mcps"
   | "skills"
@@ -38,6 +40,7 @@ export type NavKey =
 export const NAV_ROUTES: Record<NavKey, string> = {
   today: "/",
   agents: "/agents",
+  rooms: "/rooms",
   scheduler: "/scheduler",
   mcps: "/mcps",
   skills: "/skills",
@@ -134,6 +137,7 @@ export function DashboardSidebar({
       items: [
         { key: "today", label: "Today", icon: House },
         { key: "agents", label: "Agents", icon: Bot, badge: agentBadge },
+        { key: "rooms", label: "Rooms", icon: MessagesSquare },
         { key: "scheduler", label: "Scheduler", icon: CalendarClock },
       ],
     },

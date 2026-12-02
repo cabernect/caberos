@@ -202,6 +202,7 @@ async def run_agent(
     skill: str | None = None,
     trigger: str = "user_message",
     channel: str = "dashboard_chat",
+    external_user_id: str | None = None,
     schedule_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run a single agent turn. The universal entry point.
@@ -246,7 +247,7 @@ async def run_agent(
         inbound = InboundMessage(
             channel=channel,
             bot_id=agent_id,
-            external_user_id=user_id,
+            external_user_id=external_user_id or user_id,
             text=text,
             message_id=str(_uuid.uuid4()),
             is_test=is_test,

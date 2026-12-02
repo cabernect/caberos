@@ -207,6 +207,65 @@ class TestChannelApprovalPolicy:
 
         assert result.allowed is True
 
+    async def test_operator_policy_respects_session_allowlist(self, db, workspace):
+        """A session allowlist entry skips the operator prompt on channel sessions."""
+        from agentos.syscall.approval_registry import RememberScope, approval_registry
+
+        approval_registry._session_allowlist.clear()
+        approval_registry.remember_approval(
+            "test-session-id",
+            "terminal",
+            {"command": "echo hi"},
+            scope=RememberScope.CAPABILITY,
+        )
+        try:
+            agent_config = _make_agent_config(["terminal"], approval_caps=["terminal"])
+            session = _make_channel_session("telegram")
+
+            handler = SyscallHandler(db=db, workspace_path=workspace)
+            handler._channel_approval_policy = "operator"
+
+            result = await handler.mediate(
+                call=ToolCall(id="1", name="terminal", args={"command": "echo hi"}),
+                session=session,
+                agent_config=agent_config,
+                run_id="run-1",
+            )
+
+            assert result.allowed is True
+            assert result.denied_reason is None
+        finally:
+            approval_registry._session_allowlist.clear()
+
+    async def test_deny_policy_overrides_session_allowlist(self, db, workspace):
+        """An explicit channel deny still wins over a session allowlist."""
+        from agentos.syscall.approval_registry import RememberScope, approval_registry
+
+        approval_registry._session_allowlist.clear()
+        approval_registry.remember_approval(
+            "test-session-id",
+            "terminal",
+            {"command": "echo hi"},
+            scope=RememberScope.CAPABILITY,
+        )
+        try:
+            agent_config = _make_agent_config(["terminal"], approval_caps=["terminal"])
+            session = _make_channel_session("telegram")
+
+            handler = SyscallHandler(db=db, workspace_path=workspace)
+            handler._channel_approval_policy = "deny"
+
+            result = await handler.mediate(
+                call=ToolCall(id="1", name="terminal", args={"command": "echo hi"}),
+                session=session,
+                agent_config=agent_config,
+                run_id="run-1",
+            )
+
+            assert result.allowed is False
+        finally:
+            approval_registry._session_allowlist.clear()
+
     async def test_missing_policy_defaults_to_deny(self, db, workspace):
         """A missing policy defaults to deny for newly configured channels."""
         agent_config = _make_agent_config(["terminal"], approval_caps=["terminal"])

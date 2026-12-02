@@ -114,6 +114,22 @@ These terms describe different lifetimes:
 
 You can have multiple sessions for one agent. Runs in different sessions can continue independently, and the conversation sidebar marks sessions that still have active work. Within a session, messages remain ordered as one conversation.
 
+## Agent rooms (v0.2.6 development)
+
+Rooms are in development for v0.2.6, not part of the v0.2.5 release.
+
+A room brings existing agents into one shared timeline. Each selected member
+runs with its own configuration, model, session and permissions. The operator
+chooses who responds; notes and other agents' output never start a run.
+
+Membership is not a grant or a shared agent identity. Addressed runs can receive
+bounded room history and selected files through their configured provider.
+Eligible tracked artifacts produced by completed room runs can be shared
+automatically; ordinary workspace files require explicit publication.
+
+See [Rooms and collaboration](/docs/guides/rooms-and-collaboration/) for room
+editing, mentions, manual handoffs, controls, file limits and retention.
+
 ## Configuration lifecycle
 
 The agent card’s settings provide the main lifecycle actions:

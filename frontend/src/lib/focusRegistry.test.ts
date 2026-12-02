@@ -56,6 +56,17 @@ describe("notificationKeys", () => {
     expect(keys).toContain("agent:a1");
     expect(keys).toContain("session:s9");
   });
+
+  it("derives the room key from a room deep link", () => {
+    const n = notif({
+      action_path: "/rooms/room-9#run-r7",
+      entity_type: "run",
+      entity_id: "r7",
+    });
+    const keys = notificationKeys(n);
+    expect(keys).toContain("room:room-9");
+    expect(keys).toContain("run:r7");
+  });
 });
 
 describe("isSuppressed", () => {
@@ -71,6 +82,16 @@ describe("isSuppressed", () => {
       entity_type: "run",
       entity_id: "r1",
       action_path: "/agents/a1/chat?session=s9",
+    });
+    expect(isSuppressed(n)).toBe(true);
+  });
+
+  it("a room notification suppresses while that room is focused", () => {
+    setFocusedEntities(["room:room-9"]);
+    const n = notif({
+      entity_type: "run",
+      entity_id: "r7",
+      action_path: "/rooms/room-9#run-r7",
     });
     expect(isSuppressed(n)).toBe(true);
   });

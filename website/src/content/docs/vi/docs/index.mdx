@@ -18,6 +18,16 @@ Model đề xuất hành động. CaberOS quyết định hành động nào đ�
 
 ## Tính năng sản phẩm
 
+### Phòng agent và cộng tác (đang phát triển cho v0.2.6)
+
+Đưa các agent hiện có vào phòng bền vững, lưu ghi chú, chọn ai trả lời và giao
+tiếp kết quả bằng một yêu cầu mới. Mỗi thành viên giữ ngữ cảnh thực thi và
+quyền riêng. Phòng hỗ trợ sửa avatar/mô tả, duyệt công cụ/trả lời câu hỏi,
+dừng/thử lại từng run và chia sẻ bản sao tệp được lưu giữ.
+Tính năng đang phát triển, chưa thuộc bản phát hành v0.2.5.
+
+[Dùng phòng và cộng tác →](/vi/docs/guides/rooms-and-collaboration/)
+
 ### Today — trang chủ của operator
 
 Trang Today là màn hình làm việc chính. Dải **Needs you** gom các approval đang chờ, câu hỏi của agent, run thất bại và notification chưa đọc — mỗi mục deep link tới đúng chat, trace hoặc setting để xử lý. Phía dưới là bản tổng hợp những gì agent đã làm từ lần cuối bạn xem, một cột liệt kê những gì có thể rời khỏi máy, và một ô nhập để giao task cho bất kỳ agent nào.
@@ -141,7 +151,10 @@ Dữ liệu có thể rời máy khi bạn cấu hình cloud model, gọi remote
 
 ## Phạm vi hiện tại
 
-Bản desktop release dành cho **macOS ARM64 (Apple Silicon)**. Docker deployment và phát triển local có sẵn trên macOS, Linux, và Windows (qua WSL2). macOS Intel và Windows desktop build cần cross-compilation và chưa được thiết lập.
+Artifact desktop nhắm tới **macOS ARM64 (Apple Silicon)** và **Windows x64**.
+Vẫn có cách triển khai Docker và phát triển từ source; xem
+[cài đặt](/vi/docs/getting-started/installation/) để biết yêu cầu nền tảng.
+Kiểm thử chấp nhận bản đóng gói/nền tảng cho v0.2.6 vẫn còn mở.
 
 CaberOS hiện chưa có product CLI/TUI, distributed job queue, hay trigger theo sự kiện cho schedule.
 

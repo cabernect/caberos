@@ -105,6 +105,22 @@ Approval là cấu hình riêng. Loading schema không cấp authority và khôn
 
 Một agent có thể có nhiều session. Các session khác nhau có thể chạy độc lập; trong một session, message vẫn theo đúng thứ tự conversation.
 
+## Phòng agent (đang phát triển cho v0.2.6)
+
+Phòng đang được phát triển cho v0.2.6, chưa thuộc bản phát hành v0.2.5.
+
+Phòng đưa các agent hiện có vào cùng một dòng thời gian. Mỗi thành viên được
+chọn vẫn dùng cấu hình, model, session và quyền riêng. Operator chọn ai trả
+lời; ghi chú và kết quả của agent khác không tự khởi chạy agent.
+
+Tham gia phòng không cấp thêm quyền hay tạo identity chung. Run được giao việc
+có thể nhận lịch sử phòng có giới hạn và tệp đã chọn qua provider được cấu
+hình. Artifact được theo dõi do run trong phòng hoàn tất tạo ra có thể được
+chia sẻ tự động; tệp workspace thông thường vẫn cần được công khai rõ ràng.
+
+Xem [Phòng và cộng tác](/vi/docs/guides/rooms-and-collaboration/) để biết cách
+sửa phòng, dùng mention, bàn giao thủ công, điều khiển run, giới hạn và lưu tệp.
+
 ## Vòng đời cấu hình
 
 - **Save** tạo active configuration version mới.

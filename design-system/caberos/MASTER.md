@@ -182,6 +182,7 @@ Spec scale (`@theme`): **sm 6 / md 10 / lg 16** / xl 20 / 2xl 24 / 3xl 28 / 4xl 
 | `/` | Today | `pages/today.md` |
 | `/agents` | Agents | `pages/agent-list.md` |
 | `/agents/:id/chat` | Conversation | `pages/conversation.md` |
+| `/rooms`, `/rooms/:roomId` | Rooms | `pages/rooms.md` |
 | `/scheduler` | Scheduler | `pages/scheduler.md` |
 | `/mcps` | MCP servers | `pages/mcps.md` |
 | `/skills` | Skills | `pages/skills.md` |

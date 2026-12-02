@@ -118,7 +118,6 @@ async def reflect_session(db, agent_config, session, contact_id, source_run_ids)
         or not fresh.closed
         or (fresh.agent_id, fresh.contact_id) != (agent_config.id, contact_id)
         or contact is None
-        or contact.channel != "dashboard_chat"
         or contact.bot_id != agent_config.id
     ):
         return None

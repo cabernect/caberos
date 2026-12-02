@@ -9,6 +9,34 @@ from ..models.model_call import ModelCall
 from ..models.run import Run
 
 
+async def run_spend(db: AsyncSession, run_id: str) -> dict | None:
+    """Project one run's call receipts, preserving unpriced calls and real zeroes."""
+    calls = (
+        await db.execute(select(ModelCall.cost, ModelCall.detail).where(ModelCall.run_id == run_id))
+    ).all()
+    if not calls:
+        return None
+    sources = []
+    for cost, detail in calls:
+        source = (detail or {}).get("cost_source")
+        if source == "unknown" or (
+            source not in ("provider", "litellm", "models_dev", "user_rate", "provider_rate")
+            and cost <= 0
+        ):
+            return {"cost": None, "cost_source": "unknown"}
+        sources.append(source)
+    source = (
+        "reported"
+        if all(item == "provider" for item in sources)
+        else (
+            "estimated"
+            if all(item in ("models_dev", "user_rate", "provider_rate") for item in sources)
+            else "recorded"
+        )
+    )
+    return {"cost": sum(cost for cost, _ in calls), "cost_source": source}
+
+
 async def platform_spend(
     db: AsyncSession,
     *,

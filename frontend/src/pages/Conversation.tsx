@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { ArrowDown, PanelLeft, PanelRight, Plus, Search, Globe, FileText, CalendarClock, Sparkles, AlertCircle, Paperclip, Loader2, MessageSquare } from "lucide-react";
+import { PanelLeft, PanelRight, Plus, Search, Globe, FileText, CalendarClock, Sparkles, AlertCircle, Paperclip, Loader2, MessageSquare } from "lucide-react";
 import { api, type PreviewSource } from "@/lib/api";
 import type { Agent, Citation, Provider, SessionInfo } from "@/lib/types";
 import { WorkspacePanel } from "@/components/WorkspacePanel";
@@ -12,6 +12,7 @@ import { ProcessSteps } from "@/components/ProcessSteps";
 import { ChatSidebar } from "@/components/ChatSidebar";
 import { MacTitlebarSpacer } from "@/components/MacTitlebarSpacer";
 import { StatusWord } from "@/components/ui/status-word";
+import { JumpToLatestButton } from "@/components/ui/jump-to-latest";
 import { ChatInputBar, type Attachment, type ChatInputBarHandle, type ContextItem } from "@/components/ChatInputBar";
 import { SettingsOverlay } from "@/components/SettingsOverlay";
 import { useDesktopFileDrop } from "@/lib/desktopFileDrop";
@@ -2093,19 +2094,7 @@ export function Conversation() {
           <div className="pointer-events-auto relative mt-12 px-4 pb-3">
         {/* Anchor to the composer so wrapping controls cannot cover the jump button. */}
         {showJumpToLatest && (
-          <button
-            onClick={handleJumpToLatest}
-            className="absolute -top-10 left-1/2 -translate-x-1/2 rounded-full px-3 py-1.5 text-[12px] font-medium shadow-lg transition-shadow focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
-            style={{
-              background: "var(--white)",
-              border: "1px solid var(--border)",
-              color: "var(--ink-2)",
-              cursor: "pointer",
-            }}
-          >
-            <ArrowDown className="mr-1 inline h-3 w-3" />
-            Jump to latest
-          </button>
+          <JumpToLatestButton onClick={handleJumpToLatest} className="-top-10" />
         )}
         {/* /compact outcome — composer-adjacent so it stays visible no
             matter where the message list is scrolled. */}

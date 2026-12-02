@@ -4,13 +4,30 @@ This folder contains the original CaberOS v0.1 implementation plans, derived fro
 
 ## Active release plan
 
-The v0.2.1 follow-up scope is a draft for review in
+The next planned release is **v0.2.6 - Agent Rooms & Collaboration**.
+Its approved product direction, proposed implementation defaults, workstreams
+and acceptance gates are in
+[`v0.2.6-release-plan.md`](v0.2.6-release-plan.md).
+Detailed [workstream specs](v0.2.6/README.md) and the
+[acceptance matrix](v0.2.6/acceptance-matrix.md) define delivery and evidence.
+Rooms use existing agents with operator-controlled mentions and manual
+handoffs. Workflow engines and even simple automatic sequences are excluded;
+v0.2.7 is a separate workflow planning candidate.
+
+The latest published release is **v0.2.5 - Cleanup & Stability** at `bd92744`.
+Its [refactor record](v0.2.5-refactor.md) and
+[dependency audit](v0.2.5-dependency-audit.md) remain references.
+Planning v0.2.6 does not change product versions or publish a release.
+
+## Earlier release plans
+
+The v0.2.1 follow-up scope was recorded in
 [`v0.2.1-release-plan.md`](v0.2.1-release-plan.md): existing Vault & Media
 commitments plus Agent Workspace Selection and compaction UX.
 Detailed implementation workstreams and acceptance scenarios live under
 [`v0.2.1/`](v0.2.1/README.md).
 
-The next major release is **v0.2.0 — Agent Workbench**. Its product promise, release boundary, invariants, workstream status, integrated acceptance stories, migration strategy, and release gate are documented in [`v0.2-release-plan.md`](v0.2-release-plan.md). Detailed pillar plans live under [`v0.2/`](v0.2/).
+The **v0.2.0 — Agent Workbench** product promise, release boundary, invariants, workstream status, integrated acceptance stories, migration strategy, and release gate are documented in [`v0.2-release-plan.md`](v0.2-release-plan.md). Detailed pillar plans live under [`v0.2/`](v0.2/).
 
 ## Build order
 

@@ -25,6 +25,7 @@ async def db_engine():
         operator,
         operator_session,
         provider,
+        room,
         run,
         session,
         skill,

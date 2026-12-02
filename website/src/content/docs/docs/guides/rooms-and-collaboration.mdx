@@ -1,0 +1,126 @@
+---
+title: Rooms and collaboration
+description: Create agent rooms, choose recipients, hand off results and share retained files.
+sidebar:
+  order: 2
+---
+
+Rooms are implemented in the v0.2.6 development branch, not the v0.2.5 release.
+Integrated acceptance and packaged/platform verification remain open.
+
+A room is another channel for ordinary agent runs, not a shared agent or an
+autonomous workflow. You decide who acts next.
+
+## Create and edit a room
+
+1. Open **Rooms** in the sidebar and choose **New room**.
+2. Name the room. An empty room can hold notes without making model calls.
+3. Open **Members** to add existing agents. Configure their model/provider
+   before assigning work. Adding a member does not start a run.
+4. Click the room avatar on its dashboard card or header to edit the name,
+   description or image. **Save changes** saves drafts; **Cancel** discards
+   them. If details save but the avatar fails, the editor says so and permits
+   retrying the avatar.
+
+Descriptions are display metadata, not instructions to agents. Put work
+instructions in an assignment.
+
+Membership changes, name/description updates and archive require no active
+agent work. **Archive room** preserves read-only history; it does not delete
+shared files. Removing a member preserves earlier attribution; re-adding that
+agent starts a fresh participation session.
+
+## Notes, assignments and manual handoffs
+
+- **Note:** submit without recipients to record a message with no model call.
+- **Assign:** select agents using the recipient controls or `@` picker, then
+  submit. Recipient chips identify who will run.
+- **Handoff:** reply to earlier shared output, explain the next task and select
+  its recipients. A reply without recipients remains a note.
+
+`@Everyone` in the picker selects current members for that operator-authored
+assignment. It is not an autonomous broadcast or a way for agents to invoke
+one another. Multiple recipients receive independent assignments, not ordered
+steps. Busy or unavailable recipients can prevent admission; there is no
+automatic work queue.
+
+## Context, providers and permissions
+
+Addressed runs can receive bounded recent room history and explicitly selected
+shared files. Adding a member can therefore expose existing shared material
+through that agent's configured model provider. Review the membership disclosure
+before confirming; later members can also receive retained shared inputs.
+
+Each agent keeps its own configuration, model, capabilities, workspace and
+execution session. Membership does not pool credentials, grant tools, merge
+private direct-chat transcripts or transfer another agent's approvals.
+Removing a member cannot retract data already sent to a provider or written
+by that agent.
+
+## Progress, approval and recovery
+
+Each addressed agent has its own run, streamed output and controls. Approve
+tool calls or answer questions on the relevant invocation. **Stop** requests
+cancellation of that run, not every agent in the room.
+
+**Retry** creates an explicit new attempt linked to the failed/stopped work.
+It can repeat side effects already completed; inspect the earlier output and
+confirmation before proceeding. Reconnecting restores durable history and
+active work. A gateway restart reconciles lost runs and approval/input waits;
+it does not silently resume tool execution.
+
+Remembered tool permissions apply only within their approved session and scope.
+Matching pending prompts can resolve under that grant. Remembered dropdown
+choices are UI preferences, not permission grants for later sessions.
+
+Rooms use the ordinary session lifecycle: messages persist after a run; idle
+close produces the session summary and incremental memory learning, with
+reflection only when eligible. Learning is not an extra pass after every reply.
+The next addressed message can reopen the session.
+
+## Shared inputs and outputs
+
+Open **Files** to upload an input. Publishing a file creates a timeline note,
+not a run. Select files in the composer before **Assign**; only the addressed
+agents receive their own staged input copies.
+
+There are two output paths:
+
+- Eligible tracked artifacts produced by a completed room run are scheduled
+  for automatic publication, subject to membership and storage limits. Check
+  **Files** to confirm what was published.
+- For ordinary workspace files, choose **Share output** on the completed run,
+  enter the workspace-relative path and inspect it. For tracked artifacts,
+  select the exact revision before **Share frozen copy**.
+
+Unrelated workspace files and private-chat outputs are not published
+automatically. Shared inputs do not become one shared workspace, and ordinary
+files do not automatically become tracked artifacts.
+
+Previews reuse the existing renderers. Office previews retain limitation
+notices; unsupported formats offer download instead. Retained copies keep
+their original bytes after source edits, artifact restores, member removal or
+room archive. Missing or corrupt copies are unavailable, never replaced with
+a newer source.
+
+## Limits and retention
+
+| Item | Limit |
+| --- | --- |
+| Members | 12 agents per room |
+| Description | 2,000 characters |
+| Avatar | PNG, JPEG, WebP or GIF, up to 5 MiB |
+| Shared file | 20 MiB; images up to 15 MiB |
+| Assignment inputs | 8 files, 40 MiB total |
+| Retained room files | 100 files, 100 MiB total |
+
+Shared copies are retained indefinitely under `room-files/` beside the
+database. Include that directory and `room-avatars/` in backups; a DB-only copy
+does not retain those bytes.
+
+## Rooms are not workflow automation
+
+A manual handoff requires a new operator assignment. There is no automatic
+next-agent selection, dependency graph or sequence runner.
+[Schedules](/docs/guides/scheduler/) remain single-agent scheduled tasks,
+not recurring room jobs.

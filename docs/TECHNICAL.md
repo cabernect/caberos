@@ -1,6 +1,7 @@
 # CaberOS — Technical Reference
 
-Deep reference for the v0.2.1 code line. For conventions and workflow see
+Deep reference for the current code line, including v0.2.6 development.
+For conventions and workflow see
 `../AGENTS.md`; for product framing see `PRODUCT.md`; for rationale see
 `spec-v0.1.md` (D1–D40) and `plans/`. Implementation is distinct from release
 publication and platform-specific verification.
@@ -36,6 +37,8 @@ All entry points converge on `run_agent()` → `Pipeline.handle_inbound()` → `
 | `main.py` | FastAPI app: API routers, CORS, lifespan (startup reconcile, sweeper, scheduler, channel boot) |
 | `runner.py` | `run_agent()` — DB session, model selection, harness+pipeline wiring, event emission |
 | `run_manager.py` | `RunContext` registry, start/stop/get, in-memory window over durable rows |
+| `rooms.py` | Room admission, membership, bounded shared context, ordinary run dispatch and invocation recovery |
+| `room_files.py` | Retained shared copies, explicit input staging, preview sources and completed-room-run artifact publication |
 | `pipeline.py` | Inbound pipeline: session resolution, manifest assembly, run record, attachment persistence, sweeper pokes |
 | `config.py` / `config_schema.py` | Env settings (`AGENTOS_*`); Pydantic `AgentConfig`/`Limits`/`ModelConfig` |
 | `agent_service.py` | Agent CRUD, version snapshots, YAML import/export |
@@ -91,6 +94,40 @@ before `RunContext` registration, preserving terminal status for instant failure
 
 **Reflection (RSI)** — post-close: `snapshot_agent_local_drift` pins untracked live-dir skill edits; `reflect_session` may run one bounded pass (real `Run` row, `trigger="reflection"`) with inspect/edit authority over frozen evidence + staged agent-local edits only. Restricted runs bound *concurrency* (≤4 simultaneous mediated calls), not count — oversized tool-call batches drain through bounded slots rather than failing. Dedupes by evidence fingerprint; skipped-while-busy stays unclaimed and retries within a 7-day lookback. Never reopens the session, never rolls back learning, invisible to chat history and activation counts.
 
+### Agent Rooms (v0.2.6 development)
+
+`rooms.py` orchestrates normal `run_manager.start_run()` calls with
+`channel="room"` and `trigger="room_mention"`; it does not own another model
+loop. A participation ID binds each member to a separate execution session.
+Removing/re-adding a member starts a fresh participation boundary while
+preserving historical attribution. Room notes do not dispatch work.
+
+Operator-selected recipient IDs, not agent output or arbitrary mention text,
+control dispatch. A per-room admission lock validates recipients and records
+pending invocations before spawning independent runs. Room tools retain normal
+capability grants, workspace pins and operator approval policy.
+
+The attributed recent timeline uses a 30-message window and 12,000-character
+budget, with each operator/agent text clipped to 2,000 characters. A same-room
+reply source is appended separately before the current assignment; the normal
+model-input budget still applies. Per-agent session compaction remains
+separate. There is no rolling archive digest, automatic
+next-agent handoff, shared credential pool or merged workspace.
+
+`RunEventPersister` checkpoints partial assistant output and projects approval
+wait/resume state under the existing DB lock. Invocation recovery reads durable
+Run status; lost approval/input waits are reconciled on restart. Notifications
+resolve room destinations, and room cost projections preserve unknown pricing.
+Sessions use ordinary idle-close learning and eligible reflection.
+
+`room_files.py` retains immutable input/output bytes under `room-files/` beside
+the database. Selected files become separately staged attachments with IDs and
+hashes; publication never grants arbitrary path access. Eligible artifact
+revisions from completed room runs are published idempotently, subject to
+membership and storage limits. Ordinary workspace files require explicit
+publication. Missing/corrupt retained bytes return 410, not a live substitute.
+Include `room-files/` and `room-avatars/`, as well as the DB, in backups.
+
 ## 4. Data model (`models/`)
 
 Tables, grouped:
@@ -103,6 +140,9 @@ Tables, grouped:
 - **Skills:** `Skill`, `SkillRevision`, `SkillAssignment`, `SkillActivation` (activations), `SkillReflection` (pass records + fingerprints)
 - **Knowledge:** `Document`, `DocumentChunk`, `DocumentSheet`, `DocumentRow`, `EmbeddingResource`, `RetrievalProfile`, `IndexGeneration` (one `active`), `ChunkEmbedding`
 - **Artifacts:** `Artifact`, `ArtifactRevision`
+- **Rooms:** `Room` (name, description, avatar, archive state), `RoomMember`,
+  `RoomMessage`, `RoomInvocation` (normal run/session linkage), `RoomFile`
+  (retained bytes and provenance), `RoomMessageFile` (timeline/assignment links)
 - **Tool configuration and speech:** `ToolBinding`, `SpeechAudioCache`; dedicated search/speech services reuse encrypted `Provider` storage
 - **Scheduling:** `Schedule`, `ScheduleRevision`, `ScheduleOccurrence` (`retry_of` chains, `next_fire_at` truth)
 - **Comms/ops:** `ChannelConfig`, `Notification` (dedupe key type+entity+unread), `Operator`/`OperatorSession`, `BrowserProfile`, `WebSource` (references), `Contact`
@@ -114,6 +154,11 @@ Routers under `/api` (route counts in `api/*.py`):
 `auth` · `providers` (CRUD, model discovery, 1-token validation) · `agents` · `agent_files` (MEMORY.md, workspace, memory mgmt, previews) · `chat` (message, SSE events, run control) · `approvals` · `elicitation` · `knowledge` (documents, sources, index generations, embed spend) · `skills` (scoped views, effective, validate, publish/promote, drafts, import) · `scheduler` (heartbeat facade — legacy shape) · `schedules` (CRUD, pause/resume, run-now, occurrences) · `mcp` (servers, credentials, OAuth, catalog, bindings) · `notifications` · `channels` (CRUD, webhooks, test) · `observability` (runs, timeline, audit, spend, health) · `settings` · `data` (lifecycle/backup) · `browser` (profiles/settings) · `dependencies` (optional tools/runtimes)
 
 Notable reads: `GET /api/home` → aggregated Today payload (agents + live-run state, needs-you items, recent activity); `GET /api/runs/{id}` → projected `timeline`; `GET /api/spend?scope=platform` → ledger totals (`priced_calls`/`unpriced_calls`/`thinking_reported_calls`); `GET /api/model-calls/{id}/context` → re-projected capture.
+
+Room routes under `/api/rooms` require operator authentication: list/create,
+get/update, archive, member changes, paged messages, invocation retry, avatar
+PUT/GET/DELETE and shared-file upload/publication/preview/download/export.
+Run stop, event streams, approval and elicitation use existing gateway APIs.
 
 Runtime endpoints: `GET /api/dependencies` + `POST /api/dependencies/recheck` probe Node.js, uv, Git, and Chromium — Ollama is a convenience link, not a probe. Sandbox health is a separate surface under `GET /api/health`; the managed browser runtime has its own settings API under `api/browser`.
 
@@ -353,7 +398,13 @@ Docker does not enable a terminal fallback.
 
 ## 13. Frontend map (`frontend/src/`)
 
-Pages: `Today` (`/` — needs-you approvals/elicitations, recent activity, ask-an-agent), `AgentList` (`/agents`), `Conversation`, `Skills`, `KnowledgeVault`, `Scheduler`, `Mcps`, `Channels`, `Observability`, `Traces`, `Notifications`, `ProvidersSettings`, `Login`.
+Pages: `Today` (`/` — needs-you approvals/elicitations, recent activity, ask-an-agent), `AgentList` (`/agents`), `Conversation`, `Rooms` (`/rooms`, `/rooms/:roomId`), `Skills`, `KnowledgeVault`, `Scheduler`, `Mcps`, `Channels`, `Observability`, `Traces`, `Notifications`, `ProvidersSettings`, `Login`.
+
+`pages/rooms/` owns room view state, mentions, stream projection, shared-file
+controls, avatars and the name/description/avatar editor. State is per-room and
+per-tab; initial history hydration publishes its cursor only after the winning
+request finishes. Direct chat and rooms reuse `useDictation` and
+`JumpToLatestButton`; preview adapters reuse the existing renderers.
 
 Key libs: `api.ts` (single fetch layer), `notificationStore.ts` (+`notificationPrefs`, `notifAdapters`, `notificationLinks`), `sessionActivity.ts`, `focusRegistry.ts`, `crossTab.ts`, `theme.tsx`, `confirm*`, `attachmentUtils.ts`, `traceFormat.ts`, `desktopFileDrop.ts`, `openUrl.ts`, `sidebarState.ts`.
 

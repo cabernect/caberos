@@ -27,6 +27,16 @@ local terminal backend selection.
 
 ## Product features
 
+### Agent Rooms & Collaboration (v0.2.6 development)
+
+Bring existing agents into a persistent room, keep notes, select who responds,
+and hand off shared results with a new assignment. Each member retains its own
+execution context and permissions. Room controls include avatar/description
+editing, per-run approval/input and stop/retry, and retained file sharing.
+This work is in development, not part of the v0.2.5 release.
+
+[Use Rooms and collaboration →](/docs/guides/rooms-and-collaboration/)
+
 ### Today — the operator home
 
 The Today page is the working home screen. A **Needs you** strip collects pending approvals, agent questions, failed runs, and unread notifications with links that land on the exact chat, trace, or setting that resolves them. A rollup shows what your agents did since you last looked, a rail lists what can leave the machine, and a composer sends a task to any agent.
@@ -142,7 +152,10 @@ Data can leave the machine when you configure a hosted model, call a remote MCP 
 
 ## Current platform scope
 
-The desktop release is distributed for **macOS ARM64 (Apple Silicon)**. Docker deployment and local development are available on macOS, Linux, and Windows (via WSL2). macOS Intel and Windows desktop builds require cross-compilation and are not yet set up.
+Desktop release artifacts target **macOS ARM64 (Apple Silicon)** and
+**Windows x64**. Docker and source-development workflows remain available;
+see [installation](/docs/getting-started/installation/) for platform requirements.
+The v0.2.6 packaged/platform acceptance checks remain open.
 
 CaberOS does not currently provide a product CLI/TUI, a distributed job queue, or event-triggered schedules.
 

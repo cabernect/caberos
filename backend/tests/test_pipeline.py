@@ -1,5 +1,6 @@
 """Test the pipeline end-to-end with a scripted model."""
 
+import asyncio
 import uuid
 
 import pytest
@@ -14,6 +15,43 @@ from agentos.models.audit import AuditRecord
 from agentos.models.run import Message, Run
 from agentos.pipeline import Attachment, InboundMessage, Pipeline
 from agentos.runner import run_agent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [asyncio.CancelledError, RuntimeError])
+@pytest.mark.parametrize("channel", ["room", "dashboard_chat"])
+async def test_interrupted_pipeline_preserves_streamed_partial_output(db, error_type, channel):
+    class InterruptedHarness:
+        async def run(self, **kwargs):
+            await kwargs["event_emitter"]("thinking", {"content": "Planning"})
+            await kwargs["event_emitter"](
+                "token", {"content": "Partial answer before interruption"}
+            )
+            raise error_type()
+
+    await create_agent(
+        db,
+        AgentConfig(
+            id="partial-test",
+            name="Partial Test",
+            model=ModelConfig(provider_id="test", name="scripted"),
+        ),
+    )
+    pipeline = Pipeline(db=db, harness=InterruptedHarness())
+    with pytest.raises(error_type):
+        await pipeline.handle_inbound(
+            InboundMessage(
+                channel=channel,
+                bot_id="partial-test",
+                external_user_id="room:member",
+                text="Keep any partial output",
+                message_id=str(uuid.uuid4()),
+            ),
+            trigger="room_mention",
+        )
+
+    messages = list((await db.scalars(select(Message).where(Message.role == "assistant"))).all())
+    assert [message.content for message in messages] == ["Partial answer before interruption"]
 
 
 @pytest.mark.asyncio
