@@ -9,10 +9,7 @@ Each GitHub release attaches the same desktop artifacts: a macOS Apple Silicon
 and `latest.json` — the manifest the in-app updater polls to discover new
 versions.
 
-## [Unreleased]
-
-Target: **v0.2.6 — Agent Rooms & Collaboration**. Implemented in development;
-integrated acceptance and packaged/platform verification remain open.
+## [0.2.6] — 2026-12-02 "Agent Rooms & Collaboration"
 
 ### Added
 
