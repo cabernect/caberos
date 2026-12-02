@@ -9,7 +9,7 @@ CaberOS is an open-source, local-first AI Agent Operating System. It hosts perso
 **Repo structure:** Monorepo — `/backend`, `/frontend`, `/website`, `/docs`, `/skills`, `/sandbox`, `/scripts`, `/design-system`
 **Desktop shell:** Tauri 2 (Rust) — `frontend/src-tauri/`
 **Container:** Docker + docker-compose — `backend/Dockerfile`, `frontend/Dockerfile`, `docker-compose.yml`
-**Current line:** v0.2.5 "Cleanup & Stability" is released at `bd92744`. v0.2.6 "Agent Rooms & Collaboration" is in development, not released; local implementation/evidence is tracked in `docs/plans/v0.2.6/README.md`: existing-agent rooms, operator mentions, manual handoffs, isolated execution and explicit sharing. Workflows/sequence execution are excluded; v0.2.7 is a separate workflow planning candidate, not a delivery commitment.
+**Current line:** v0.2.6 "Agent Rooms & Collaboration" is released at `ee1fc2d`. v0.2.7 "Agent Interaction & Continuity" is the approved planning direction: useful human decisions, honest waiting/continuation, delegated autonomy within mandatory gates, conversational scheduling through the existing scheduler, and review of the existing uncommitted memory refactor. Schedule activation requires exact-proposal confirmation, not blanket permission for future tool actions. See `docs/plans/v0.2.7-release-plan.md` and its source audit; proposed defaults are not implemented behavior. Workflows/sequence execution remain excluded.
 See `docs/plans/v0.2.2-release-plan.md` and `docs/plans/v0.2.2/README.md`.
 PPTX/DOCX/XLSX creation/editing, HTML presentations, revision-bound rendering,
 and visual quality are planned requirements, not shipped capabilities. PPTX
@@ -32,7 +32,9 @@ proposal-review/approval pipeline are removed/deferred, not current W2 gates.
 - `docs/plans/` — v0.1 plans (00–15); `docs/plans/v0.2/` — v0.2 workstream specs (00–15) with `test_plan/` and `test_result/` records.
 - `docs/plans/v0.2-release-plan.md` — release boundary, invariants, and deferred items.
 - `docs/plans/v0.2.1-release-plan.md` — v0.2.1 scope; workstreams and evidence live under `docs/plans/v0.2.1/`.
-- `docs/plans/v0.2.6-release-plan.md` — next release direction, proposed room behavior, workstreams and acceptance gates; do not treat it as shipped behavior.
+- `docs/plans/v0.2.7-release-plan.md` — next release direction, proposed interaction defaults, workstreams and acceptance gates; source audit distinguishes current behavior from proposals.
+- `docs/plans/v0.2.7/README.md` — detailed W0-W6 specs, shared decision/policy/scheduling contracts and acceptance matrix. Agent creation and workflows are deferred; reuse existing mediation rather than a new proposal engine.
+- `docs/plans/v0.2.6-release-plan.md` — historical room scope; use code and acceptance records for shipped behavior.
 - `docs/plans/v0.2.6/README.md` — W0-W5 implementation specs, dependencies and canonical acceptance/evidence index.
 - `website/src/content/docs/` — official English/Vietnamese docs; update both locales when changing user-facing behavior.
 - `docs/TECHNICAL.md` — deep technical reference (module map, data model, API surface, subsystem internals).
