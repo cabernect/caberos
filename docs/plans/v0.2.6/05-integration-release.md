@@ -1,7 +1,7 @@
 # W5 - Integration, Acceptance And Release
 
 Status: in progress; integrated local acceptance recorded below.
-Windows runtime acceptance remains open; the version/lockfile bump is committed.
+Windows runtime acceptance remains open; packaged GUI interaction was descoped by the operator; the version/lockfile bump is committed.
 Dependencies: required exits of W0-W4.
 Acceptance: all A01-A20 integrated; primary owner of A18-A20.
 No commit, push, paid provider QA or release is authorized by this document.
@@ -125,8 +125,8 @@ W5 integration. See [W3 evidence](results/2026-11-26-w3-complete-local.md).
 - [x] All A01-A20 have candidate-linked results using the matrix evidence format.
 - [x] Security/concurrency/recovery gates pass; no skipped blocker labelled passed.
 - [ ] Real-browser and packaged macOS/Windows core-flow evidence is recorded.
-  Real-browser and packaged macOS backend evidence recorded; Windows runtime
-  and packaged GUI remain open.
+  Real-browser and packaged macOS backend evidence recorded; packaged GUI
+  interaction descoped by the operator; Windows runtime remains open.
 - [ ] Full checks, locale coverage, versions/lockfiles and notes are consistent.
   Checks and locale coverage pass; the 0.2.6 version/lockfile bump is committed (`20e5874`).
 - [x] Public docs in both locales match delivered features and known limitations.

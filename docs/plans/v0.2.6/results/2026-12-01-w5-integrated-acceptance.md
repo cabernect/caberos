@@ -74,14 +74,18 @@ Real-browser pass on the candidate dev stack (`evidence/browser-*.json`,
 ## A20 - Packaged, docs and release gates: partial
 
 - Packaged macOS backend smoke (`native_smoke.py` adapted to port 51999,
-  `evidence/native-before-restart.json`, `native-after-restart.json`):
+  `evidence/native-before-restart.json`, `native-after-restart.json`;
+  `CaberOS QA.app` gateway bound the fixed port 51718 once the installed app
+  was quit, serving the `com.caberos.qa.v026` data dir):
   admin login, agent reconfiguration, room create, description edit, avatar
   upload, member add, file upload with byte-identical preview/raw, note post
   with zero model calls (provider counters unchanged), dual-recipient
   assignment completed (researcher held then released, writer independent),
   SIGKILL restart with room/files/messages state identical, archive to
-  `status=archived`. Pass for the packaged gateway; the app GUI was not
-  exercised because the installed app holds port 51718.
+  `status=archived`. Pass for the packaged gateway. The app GUI was opened
+  and rendered the login screen, but full GUI interaction was descoped by the
+  operator: real-browser evidence is accepted as sufficient for the UI and
+  the packaged backend is covered by the smoke above.
 - Docs: README, changelog, technical reference and English/Vietnamese Rooms
   guides validated — see [documentation record](2026-12-01-documentation.md).
 - Windows runtime: **not run** — no Windows host available; remains blocked,
@@ -94,8 +98,9 @@ Real-browser pass on the candidate dev stack (`evidence/browser-*.json`,
 
 ## Limitations
 
-- Packaged evidence covers the bundled gateway binary, not the Tauri window;
-  GUI smoke requires the installed app to be quit or a port override.
+- Packaged evidence covers the bundled gateway binary; the Tauri window was
+  verified to launch and render, and GUI interaction was descoped by the
+  operator in favour of the real-browser evidence.
 - Windows packaged/runtime acceptance remains open.
 - The 0.2.6 version bump and `react-router` 7.18.5 lockfile changes are
   committed (`20e5874`) but not yet pushed; CI has not run on them.
