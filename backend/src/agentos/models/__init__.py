@@ -32,7 +32,7 @@ from .request_capture import ModelRequestCapture
 from .revision import RevisionedEntityMixin, RevisionMixin
 from .room import Room, RoomFile, RoomInvocation, RoomMember, RoomMessage, RoomMessageFile
 from .run import Message, Run
-from .schedule import Schedule, ScheduleOccurrence, ScheduleRevision
+from .schedule import Schedule, ScheduleMutation, ScheduleOccurrence, ScheduleRevision
 from .session import Session
 from .skill import Skill, SkillAssignment, SkillRevision
 from .skill_reflection import SkillReflection
@@ -94,6 +94,7 @@ __all__ = [
     "RoomFile",
     "RoomMessageFile",
     "Schedule",
+    "ScheduleMutation",
     "ScheduleRevision",
     "ScheduleOccurrence",
     "RunSource",

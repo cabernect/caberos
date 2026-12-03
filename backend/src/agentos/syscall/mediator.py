@@ -52,8 +52,19 @@ from .protocol import ExecutionRestrictions, SyscallResult, ToolCall
 # W3/D04: under delegated autonomy these effect classes always require an
 # explicit operator decision. Egress is itself the risk for read-only
 # calls, so any egress capability gates too — local_execute alone
-# (e.g. close_terminal) and workspace writes stay routine.
-_DELEGATED_MANDATORY_EFFECTS = frozenset({"external_write", "destructive"})
+# (e.g. close_terminal) and workspace writes stay routine. authority_grant
+# (W5 schedules) delegates future unattended action, so it can never be
+# skipped by delegated discretion either.
+_DELEGATED_MANDATORY_EFFECTS = frozenset({"external_write", "destructive", "authority_grant"})
+
+# W5: schedule mutations are operator-initiated conversation only — a
+# scheduled, heartbeat, reflection or sub-agent run can inspect schedules
+# but can never create, edit, pause or resume them (no recursive
+# authority, no impersonated confirmation).
+_SCHEDULE_MUTATION_CAPS = frozenset(
+    {"schedule_create", "schedule_update", "schedule_pause", "schedule_resume"}
+)
+_SCHEDULE_DENIED_TRIGGERS = frozenset({"schedule", "heartbeat", "reflection"})
 
 
 def _requires_mandatory_review(cap: Any) -> bool:
@@ -215,6 +226,27 @@ class SyscallHandler:
         if not is_capability_granted(agent_config, call.name, server_id=server_id):
             await _arrive(False)
             return await self._deny(run_id, call, agent_config, "not granted", start, sub_agent_id)
+
+        # W5: schedule mutations require an operator-initiated conversation.
+        # Scheduled/heartbeat/reflection runs and sub-agents may inspect
+        # schedules but can never mutate them — no recursive authority and
+        # no impersonated human confirmation. Pause is denied too: a
+        # recurring run silently disarming future work is still a mutation
+        # the operator did not ask for in this conversation.
+        if call.name in _SCHEDULE_MUTATION_CAPS and (
+            is_sub_agent or trigger in _SCHEDULE_DENIED_TRIGGERS
+        ):
+            await _arrive(False)
+            return await self._deny(
+                run_id,
+                call,
+                agent_config,
+                "schedule changes require an operator conversation, "
+                "not a scheduled or delegated run",
+                start,
+                sub_agent_id,
+                gate_reason="schedule_scope_guard",
+            )
 
         # 2b. Tool binding (W5) — resolved once at admission, before any
         # approval wait, so the approved destination is the one executed.
@@ -601,6 +633,19 @@ class SyscallHandler:
             extra_kwargs["agent_id"] = agent_config.id
             extra_kwargs["run_id"] = run_id
             extra_kwargs["session_id"] = getattr(session, "id", None)
+
+        # Schedule tools (W5): DB + agent scope + run provenance. Mutations
+        # additionally carry the trigger so scheduled/delegated contexts are
+        # already denied upstream; the tool re-verifies agent ownership.
+        if call.name.startswith("schedule_"):
+            extra_kwargs["db"] = self.db
+            extra_kwargs["agent_id"] = agent_config.id
+            extra_kwargs["agent_config"] = agent_config
+            extra_kwargs["run_id"] = run_id
+            extra_kwargs["session_id"] = getattr(session, "id", None)
+            extra_kwargs["db_lock"] = getattr(self, "_db_lock", None)
+            extra_kwargs["session_channel"] = getattr(session, "channel", None)
+            extra_kwargs["trigger"] = trigger
 
         # Artifact tools: DB + provenance (run/message linkage on revisions).
         if call.name.startswith(("artifact_", "media_", "image_")):

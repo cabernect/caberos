@@ -77,16 +77,18 @@ class ScheduleConfigRequest(BaseModel):
 
 
 def _cfg_dict(req: ScheduleConfigRequest) -> dict:
-    return {
-        "trigger": req.trigger.model_dump(exclude_none=True),
-        "task_prompt": req.task_prompt,
-        "policies": req.policies.model_dump(),
-        "auto_approve": req.auto_approve,
-        "limits": {"max_cost": req.max_cost},
-        "plan_revision_id": req.plan_revision_id,
-        "model_override": req.model_override,
-        "skill": req.skill,
-    }
+    # W5.1: the same normalizer the mediated schedule tools use — one
+    # canonical revision shape for operator UI and conversation proposals.
+    return svc.build_revision_config(
+        trigger=req.trigger.model_dump(exclude_none=True),
+        task_prompt=req.task_prompt,
+        policies=req.policies.model_dump(),
+        auto_approve=req.auto_approve,
+        max_cost=req.max_cost,
+        plan_revision_id=req.plan_revision_id,
+        model_override=req.model_override,
+        skill=req.skill,
+    )
 
 
 def _schedule_out(sched: Schedule, rev: ScheduleRevision | None, agent_name: str) -> dict:

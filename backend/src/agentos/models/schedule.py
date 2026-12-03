@@ -19,7 +19,16 @@ the revision it was launched with (captured on the Execution Manifest via
 
 from datetime import UTC, datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 from sqlalchemy.types import TypeDecorator
 
@@ -124,6 +133,37 @@ class ScheduleOccurrence(Base, IdMixin):
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(), default=lambda: datetime.now(UTC), nullable=False
+    )
+
+
+class ScheduleMutation(Base, IdMixin):
+    """Durable dedup/receipt for conversational schedule mutations (W5).
+
+    One row per (agent, idempotency_key): the normalized payload hash and
+    the stored tool result commit in the same transaction as the mutation
+    itself, so a retry after transport loss returns the original outcome
+    instead of double-applying. Reusing a key with a different payload is
+    a conflict, never a silent overwrite.
+    """
+
+    __tablename__ = "schedule_mutations"
+    __table_args__ = (
+        UniqueConstraint("agent_id", "idempotency_key", name="uq_schedule_mutation_key"),
+    )
+
+    agent_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    op: Mapped[str] = mapped_column(String(20), nullable=False)  # create|update|pause|resume
+    idempotency_key: Mapped[str] = mapped_column(String(128), nullable=False)
+    # sha256 over op + normalized proposal — detects key reuse with drift.
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    schedule_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # JSON tool result returned to the caller — the receipt.
+    result: Mapped[str] = mapped_column(Text, nullable=False)
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), default=lambda: datetime.now(UTC), nullable=False
     )

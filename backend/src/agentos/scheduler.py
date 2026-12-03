@@ -35,7 +35,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from . import db as _db_module
 from .agent_service import get_active_config, get_agent
 from .models.schedule import Schedule, ScheduleOccurrence, ScheduleRevision
-from .runner import run_agent
+
+
+# runner is resolved lazily: capabilities.tools.schedule (loaded via
+# pipeline → builtin) reuses this module, and an eager runner import here
+# would close an import cycle back into pipeline. The module-level wrapper
+# keeps ``scheduler.run_agent`` patchable in tests.
+async def run_agent(*args, **kwargs):
+    from .runner import run_agent as _impl
+
+    return await _impl(*args, **kwargs)
+
 
 log = logging.getLogger("agentos.scheduler")
 
@@ -74,6 +84,41 @@ def default_policies() -> dict:
         "missed": "run_once",
         "overlap": "skip",
         "failure": {"mode": "no_retry", "max_attempts": 0, "backoff_seconds": 60},
+    }
+
+
+def build_revision_config(
+    *,
+    trigger: dict,
+    task_prompt: str,
+    policies: dict | None = None,
+    auto_approve: list[str] | None = None,
+    max_cost: float | None = None,
+    plan_revision_id: str | None = None,
+    model_override: dict | None = None,
+    skill: str | None = None,
+) -> dict:
+    """Normalize a schedule spec into the canonical revision config.
+
+    Shared by the operator API and the mediated schedule tools (W5) so a
+    proposal approved through conversation persists byte-identical config —
+    no HTTP hop, no duplicated shape logic.
+    """
+    merged_policies = default_policies()
+    if policies:
+        merged_policies.update({k: v for k, v in policies.items() if v is not None})
+        if isinstance(merged_policies.get("failure"), dict):
+            merged_failure = {**default_policies()["failure"], **merged_policies["failure"]}
+            merged_policies["failure"] = merged_failure
+    return {
+        "trigger": {k: v for k, v in dict(trigger).items() if v is not None},
+        "task_prompt": task_prompt,
+        "policies": merged_policies,
+        "auto_approve": list(auto_approve or []),
+        "limits": {"max_cost": max_cost},
+        "plan_revision_id": plan_revision_id,
+        "model_override": model_override,
+        "skill": skill,
     }
 
 
