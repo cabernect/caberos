@@ -26,7 +26,28 @@ export interface ToolCallData {
   approval_batch_id?: string;
   approval_batch_size?: number;
   deadline_at?: string | null;
+  gate_reason?: string | null;
   elicitation_id?: string;
+}
+
+/** Human-readable reason a decision is being requested (W3.7). */
+function gateReasonLabel(reason: string | null | undefined): string | null {
+  switch (reason) {
+    case "delegated_mandatory":
+      return "Mandatory review — delegated autonomy never skips this gate";
+    case "agent_review":
+      return "The agent asked for your review";
+    case "channel_auto_approve":
+    case "channel_deny":
+      return "Channel approval policy";
+    case "session_allowlist":
+    case "schedule_auto_approve":
+    case "test_run":
+    case "yolo_bypass":
+      return null; // bypass paths never reach this card
+    default:
+      return reason ? "Approval required by policy" : null;
+  }
 }
 
 export interface SubAgentStreamData {
@@ -482,6 +503,11 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
               </div>
               <div className="mt-0.5 text-[12px] text-ink-muted">
                 The run is paused until you decide.
+                {gateReasonLabel(call.gate_reason) && (
+                  <span className="ml-1 font-medium text-ink-2">
+                    {gateReasonLabel(call.gate_reason)}.
+                  </span>
+                )}
                 {call.deadline_at && approvalState === "pending" && (
                   <>
                     {" "}

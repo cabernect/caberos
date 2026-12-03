@@ -28,4 +28,8 @@ class ApprovalRequest(Base, IdMixin):
     #  "source": str}. NULL on legacy rows — never backfilled.
     wait_policy: Mapped[str | None] = mapped_column(Text, nullable=True)
     deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Which policy path demanded this decision (v0.2.7/W3.7):
+    # operator_review, agent_review, delegated_mandatory, channel policy.
+    # NULL on legacy rows.
+    gate_reason: Mapped[str | None] = mapped_column(String(50), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

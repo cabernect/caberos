@@ -377,6 +377,8 @@ export function Conversation() {
               result: data.result,
               approval_batch_id: data.approval_batch_id,
               approval_batch_size: data.approval_batch_size,
+              deadline_at: data.deadline_at ?? null,
+              gate_reason: data.gate_reason ?? null,
             };
             newToolCalls.set(data.id, toolData);
             const exists = items.some(i => i.type === "tool" && i.id === data.id);
@@ -540,6 +542,7 @@ export function Conversation() {
             approval_batch_id: data.approval_batch_id,
             approval_batch_size: data.approval_batch_size,
             deadline_at: data.deadline_at ?? null,
+            gate_reason: data.gate_reason ?? null,
             elicitation_id: existing?.elicitation_id,
           };
           newToolCalls.set(data.id, toolData);

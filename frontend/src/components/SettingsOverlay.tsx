@@ -606,10 +606,20 @@ function CapabilitiesTab({
   // every agent bypasses approvals and this toggle is advisory.
   const [yoloMode, setYoloMode] = useState(agent?.yolo_mode ?? false);
   const [globalYolo, setGlobalYolo] = useState(false);
+  // Delegated autonomy — routine gated calls proceed without prompts while
+  // mandatory-review calls (external writes, destructive effects, any
+  // egress) still require an explicit operator decision. Opt-in only.
+  const [autonomyMode, setAutonomyMode] = useState<
+    "standard" | "delegated"
+  >(agent?.autonomy_mode ?? "standard");
 
   useEffect(() => {
     setYoloMode(agent?.yolo_mode ?? false);
   }, [agent?.yolo_mode]);
+
+  useEffect(() => {
+    setAutonomyMode(agent?.autonomy_mode ?? "standard");
+  }, [agent?.autonomy_mode]);
 
   useEffect(() => {
     api.getYoloMode().then((r) => setGlobalYolo(r.yolo_mode)).catch(() => {});
@@ -629,6 +639,22 @@ function CapabilitiesTab({
       );
     } catch {
       setYoloMode(!next); // revert on error
+    }
+  };
+
+  const setAutonomy = async (mode: "standard" | "delegated") => {
+    if (!agent || mode === autonomyMode) return;
+    const prev = autonomyMode;
+    setAutonomyMode(mode);
+    try {
+      await api.updateAgent(agent.id, { autonomy_mode: mode });
+      showSaved(
+        mode === "delegated"
+          ? "Delegated autonomy ON — routine actions proceed, mandatory gates remain"
+          : "Standard approvals restored",
+      );
+    } catch {
+      setAutonomyMode(prev); // revert on error
     }
   };
 
@@ -904,6 +930,45 @@ function CapabilitiesTab({
         >
           {yoloMode ? "Disable" : "Enable"}
         </button>
+      </div>
+
+      {/* Delegated autonomy — opt-in scoped autonomy with mandatory gates */}
+      <div className="rounded-lg border border-line px-4 py-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="text-[13px] font-semibold text-ink">
+                Autonomy Mode
+              </span>
+              {autonomyMode === "delegated" && (
+                <span className="rounded-full bg-accent px-2 py-0.5 text-[9px] font-mono uppercase text-white">
+                  Delegated
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 text-[11px] text-ink-3">
+              {autonomyMode === "delegated"
+                ? "Routine actions proceed without prompts. External writes, destructive actions and anything reaching outside this machine still wait for your decision — YOLO cannot bypass those gates."
+                : "Every approval-gated action asks first. Switch to Delegated to let routine work proceed while mandatory gates still require your decision."}
+            </p>
+          </div>
+          <div className="flex rounded-md border border-line p-0.5">
+            {(["standard", "delegated"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                onClick={() => setAutonomy(mode)}
+                className={`rounded px-3 py-1.5 text-[12px] font-medium capitalize transition ${
+                  autonomyMode === mode
+                    ? "bg-ink text-white"
+                    : "text-ink-2 hover:text-ink"
+                }`}
+              >
+                {mode}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
 
       <p className="text-[12px] text-ink-3">

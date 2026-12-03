@@ -93,6 +93,7 @@ function upsertTool(
     approval_batch_id: data.approval_batch_id ?? existing?.approval_batch_id,
     approval_batch_size: data.approval_batch_size ?? existing?.approval_batch_size,
     deadline_at: data.deadline_at ?? existing?.deadline_at ?? null,
+    gate_reason: data.gate_reason ?? existing?.gate_reason ?? null,
     elicitation_id: data.elicitation_id ?? existing?.elicitation_id,
   };
   toolCalls.set(data.id, tool);
@@ -163,6 +164,7 @@ function upsertSubTool(sub: SubAgentStream, data: Record<string, any>): SubAgent
     approval_batch_id: data.approval_batch_id ?? existing?.approval_batch_id,
     approval_batch_size: data.approval_batch_size ?? existing?.approval_batch_size,
     deadline_at: data.deadline_at ?? existing?.deadline_at ?? null,
+    gate_reason: data.gate_reason ?? existing?.gate_reason ?? null,
     elicitation_id: data.elicitation_id ?? existing?.elicitation_id,
   };
   toolCalls.set(data.id, tool);

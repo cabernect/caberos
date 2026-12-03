@@ -526,6 +526,7 @@ export const api = {
       task?: string;
       sandbox_mode?: "strict" | "open";
       yolo_mode?: boolean;
+      autonomy_mode?: "standard" | "delegated";
       workspace?: string;
       capabilities?: CapabilityGrant[] | null;
       limits?: Limits;

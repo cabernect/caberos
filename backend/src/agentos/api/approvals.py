@@ -44,6 +44,7 @@ class ApprovalOut(BaseModel):
     decided_at: str | None = None
     deadline_at: str | None = None
     wait_policy: dict | None = None
+    gate_reason: str | None = None
 
     @classmethod
     def from_model(cls, a: ApprovalRequest, agent_id: str) -> "ApprovalOut":
@@ -59,6 +60,7 @@ class ApprovalOut(BaseModel):
             decided_at=a.decided_at.isoformat() if a.decided_at else None,
             deadline_at=a.deadline_at.isoformat() if a.deadline_at else None,
             wait_policy=json.loads(a.wait_policy) if a.wait_policy else None,
+            gate_reason=a.gate_reason,
         )
 
 

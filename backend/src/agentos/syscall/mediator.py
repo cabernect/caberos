@@ -336,6 +336,7 @@ class SyscallHandler:
                     approval_batch=approval_batch,
                     sub_agent_id=sub_agent_id,
                     allow_session_grant=False,
+                    gate_reason="delegated_mandatory",
                 )
                 if approval_result != "approved":
                     await _arrive(False)
@@ -412,6 +413,7 @@ class SyscallHandler:
                         event_emitter=event_emitter,
                         approval_batch=approval_batch,
                         sub_agent_id=sub_agent_id,
+                        gate_reason=gate_reason,
                     )
                     if approval_result != "approved":
                         await _arrive(False)
@@ -463,6 +465,7 @@ class SyscallHandler:
                     event_emitter=event_emitter,
                     approval_batch=approval_batch,
                     sub_agent_id=sub_agent_id,
+                    gate_reason=gate_reason,
                 )
                 if approval_result != "approved":
                     # Not approved — rejected, expired, cancelled or the run
@@ -992,6 +995,7 @@ class SyscallHandler:
             decided_at=datetime.now(UTC),
             wait_policy=wait_policy,
             deadline_at=datetime.fromisoformat(deadline_iso) if deadline_iso else None,
+            gate_reason="delegated_mandatory",
         )
         async with async_session_factory() as session:
 
@@ -1206,6 +1210,7 @@ class SyscallHandler:
         approval_batch: Any = None,
         sub_agent_id: str | None = None,
         allow_session_grant: bool = True,
+        gate_reason: str | None = None,
     ) -> str:
         """Create an ApprovalRequest, emit pending_approval, and block until decided.
 
@@ -1230,6 +1235,7 @@ class SyscallHandler:
             status="pending",
             wait_policy=wait_policy,
             deadline_at=deadline_at,
+            gate_reason=gate_reason,
         )
         # Register the waiter BEFORE persisting the row — a committed pending
         # row must always have a live waiter, or the respond endpoint would
@@ -1286,6 +1292,7 @@ class SyscallHandler:
                     "approval_batch_id": approval_batch.id if approval_batch else None,
                     "approval_batch_size": approval_batch.size if approval_batch else 1,
                     "deadline_at": deadline_iso,
+                    "gate_reason": gate_reason,
                 },
             )
             if hasattr(result_emit, "__await__"):
