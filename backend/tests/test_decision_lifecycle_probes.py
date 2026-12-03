@@ -259,9 +259,7 @@ async def test_decision_reminder_routes_room_origin_runs_to_the_room(db, tmp_pat
     async with async_session_factory() as fresh:
         note = (
             await fresh.execute(
-                select(Notification).where(
-                    Notification.notification_type == "approval_reminder"
-                )
+                select(Notification).where(Notification.notification_type == "approval_reminder")
             )
         ).scalar_one()
         assert note.action_path == "/rooms/probe-room#run-probe-run-room"
@@ -292,9 +290,7 @@ async def test_decision_reminder_keeps_chat_path_for_dashboard_runs(db, tmp_path
     async with async_session_factory() as fresh:
         note = (
             await fresh.execute(
-                select(Notification).where(
-                    Notification.notification_type == "elicitation_reminder"
-                )
+                select(Notification).where(Notification.notification_type == "elicitation_reminder")
             )
         ).scalar_one()
         assert note.action_path == "/agents/decision-probe-agent/chat?session=probe-session-1"
