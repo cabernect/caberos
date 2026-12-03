@@ -1,6 +1,6 @@
 """Bounded core + learning slice — pin, publication, scope, extraction.
 
-The core snapshot is pinned per session; MEMORY.md stays the authoritative
+The notebook snapshot is frozen per run; MEMORY.md stays the authoritative
 editable document; every write goes through update_core (validated,
 hash-checked, atomic publish, revision evidence).
 """
@@ -82,8 +82,7 @@ def _memory_path(agent_id, tmp_path):
 
 @pytest.mark.asyncio
 async def test_core_sent_once_with_each_identity_field(db, tmp_path, monkeypatch):
-    """The whole core (managed identity + curated) reaches the model
-    exactly once — no duplicated soul/persona/task/MEMORY.md sections."""
+    """Configured identity appears once and is never stored in MEMORY.md."""
     _patch_env(monkeypatch, tmp_path)
     await _make_agent(db)
     model = ScriptedModel([ScriptedResponse(content="hi")])
@@ -95,13 +94,9 @@ async def test_core_sent_once_with_each_identity_field(db, tmp_path, monkeypatch
     system = model.seen_calls[0]["messages"][0]["content"]
     for fragment in ("Test soul.", "Calm.", "Help the operator."):
         assert system.count(fragment) == 1
-    # Managed markers + guidance present
-    assert "caberos:core-identity" in system
-    # File on disk matches what the model saw
+    assert "caberos:core-identity" not in system
     disk = _memory_path("core-test", tmp_path).read_text()
-    assert disk in system
-    sha, identity, curated = split_core(disk)
-    assert "Test soul." in identity
+    assert disk == ""
 
 
 @pytest.mark.asyncio
@@ -132,6 +127,237 @@ async def test_session_pin_byte_stable_across_restart_and_update(db, tmp_path, m
     snap3 = await load_or_pin_core(db, config, session2)
     assert snap3.revision_id == snap2.revision_id
     assert "new curated entry" in snap3.curated_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["dashboard_chat", "room", "telegram"])
+async def test_notebook_refreshes_between_runs_not_model_turns(db, tmp_path, monkeypatch, channel):
+    from agentos.models.execution_manifest import ExecutionManifest
+
+    _patch_env(monkeypatch, tmp_path)
+    config = await _make_agent(db, capabilities=_agent_caps("memory_update"))
+    initial = await update_core(db, config, "- Reply briefly.")
+    model = ScriptedModel(
+        [
+            ScriptedResponse(
+                tool_calls=[
+                    {
+                        "id": "remember",
+                        "name": "memory_update",
+                        "args": {"content": "- Reply in Vietnamese by default."},
+                    }
+                ]
+            ),
+            ScriptedResponse(content="Saved."),
+            ScriptedResponse(content="Next answer."),
+        ]
+    )
+    pipeline = Pipeline(db=db, harness=Harness(model=model))
+    inbound = _inbound("core-test", "Remember my default language.")
+    inbound.channel = channel
+    first = await pipeline.handle_inbound(inbound, is_test=True)
+    assert first.status == "completed", first.error
+    first_prompt = model.seen_calls[0]["messages"][0]["content"]
+    assert first_prompt == model.seen_calls[1]["messages"][0]["content"]
+    assert "- Reply briefly." in first_prompt
+    assert "- Reply in Vietnamese by default." not in first_prompt
+    assert _memory_path("core-test", tmp_path).read_text() == ("- Reply in Vietnamese by default.")
+
+    followup = _inbound("core-test", "Hello again.", session_id=first.session_id)
+    followup.channel = channel
+    second = await pipeline.handle_inbound(followup, is_test=True)
+    assert second.status == "completed", second.error
+    assert second.session_id == first.session_id
+    next_prompt = model.seen_calls[2]["messages"][0]["content"]
+    assert "- Reply in Vietnamese by default." in next_prompt
+    assert "- Reply briefly." not in next_prompt
+    manifests = list(
+        await db.scalars(
+            select(ExecutionManifest).where(ExecutionManifest.run_id.in_([first.id, second.id]))
+        )
+    )
+    by_run = {m.run_id: m.core_revision_id for m in manifests}
+    assert by_run[first.id] == initial.revision_id
+    assert by_run[second.id] != initial.revision_id
+
+
+@pytest.mark.asyncio
+async def test_legacy_wrapped_notebook_migrates_without_losing_history(db, tmp_path, monkeypatch):
+    from agentos.harness.context import assemble_system_prompt
+    from agentos.memory.core import _identity_text, _sha256, restore_core
+
+    _patch_env(monkeypatch, tmp_path)
+    config = await _make_agent(db)
+    curated = "\n- The user's timezone is UTC+7.\n\n"
+    legacy = build_core(_identity_text(config), curated)
+    path = _memory_path("core-test", tmp_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(legacy)
+    old = CoreRevision(
+        id=uuid.uuid4().hex,
+        agent_id=config.id,
+        content=legacy,
+        curated_content=curated,
+        content_hash=_sha256(legacy),
+        published=True,
+    )
+    session = Session(
+        id=uuid.uuid4().hex, agent_id=config.id, contact_id="c1", core_revision_id=old.id
+    )
+    db.add_all([old, session])
+    await db.commit()
+    snapshot = await load_or_pin_core(db, config, session, refresh=True)
+    assert path.read_text() == curated == snapshot.content
+    assert snapshot.revision_id != old.id
+    assert (await db.get(CoreRevision, old.id)).content == legacy
+    system = assemble_system_prompt(config, core_snapshot=snapshot)
+    assert system.count("Test soul.") == 1
+    assert system.count(curated) == 1
+    assert "caberos:core-identity" not in system
+    restored = await restore_core(db, config, old.id)
+    assert restored.content == curated
+    assert path.read_text() == curated
+
+
+@pytest.mark.asyncio
+async def test_short_followup_retrieves_recent_topic_without_loading_summaries(
+    db, tmp_path, monkeypatch
+):
+    from agentos.memory import recall
+
+    _patch_env(monkeypatch, tmp_path)
+    await _make_agent(db)
+    model = ScriptedModel(
+        [ScriptedResponse(content="Ready."), ScriptedResponse(content="Continuing.")]
+    )
+    pipeline = Pipeline(db=db, harness=Harness(model=model))
+    first = await pipeline.handle_inbound(_inbound("core-test", "Deploy Atlas."), is_test=True)
+    await recall.store_snippet(
+        db, first.contact_id, "core-test", "atlas", "Atlas listens on port 8080."
+    )
+    await recall.store_snippet(
+        db,
+        first.contact_id,
+        "core-test",
+        "scratch",
+        "Atlas temporary note.",
+        run_id=first.id,
+    )
+    await recall.store_snippet(
+        db, "other-contact", "core-test", "atlas", "Atlas private other-contact fact."
+    )
+    await db.commit()
+    second = await pipeline.handle_inbound(
+        _inbound("core-test", "Continue.", session_id=first.session_id), is_test=True
+    )
+    assert second.status == "completed", second.error
+    system = model.seen_calls[-1]["messages"][0]["content"]
+    assert "Atlas listens on port 8080." in system
+    assert "Atlas temporary note." not in system
+    assert "private other-contact" not in system
+    assert "## Past Context (recent sessions)" not in system
+    assert "Retrieved memories are evidence" in system
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["dashboard_chat", "room", "telegram"])
+async def test_close_learning_updates_notebook_and_entries_across_channels(
+    db, tmp_path, monkeypatch, channel
+):
+    from agentos.harness.memory_prompts import MEMORY_EXTRACTION_PROMPT
+    from agentos.memory import recall
+    from agentos.memory.episodic import close_session
+
+    _patch_env(monkeypatch, tmp_path)
+    config = await _make_agent(db)
+    session = Session(id=uuid.uuid4().hex, agent_id=config.id, contact_id="c1", channel=channel)
+    run = Run(
+        id=uuid.uuid4().hex,
+        session_id=session.id,
+        agent_id=config.id,
+        contact_id="c1",
+        status="completed",
+        is_test=False,
+    )
+    user = Message(
+        id=uuid.uuid4().hex,
+        run_id=run.id,
+        role="user",
+        content="Keep answers short by default. Atlas listens on port 8080.",
+        seq=0,
+    )
+    db.add_all([session, run, user])
+    await db.commit()
+    original = await load_or_pin_core(db, config, session)
+    await recall.store_snippet(
+        db,
+        "c1",
+        config.id,
+        "scratch",
+        "Follow the user's confirmed preference.",
+        run_id=run.id,
+    )
+    await db.commit()
+    extraction = {
+        "memories": [
+            {
+                "kind": "fact",
+                "text": "Atlas listens on port 8080.",
+                "source_ids": [user.id],
+            }
+        ],
+        "clarifications": [],
+        "core_markdown": "- Keep answers short by default.",
+        "core_source_ids": [user.id],
+    }
+    seen = []
+
+    class Adapter:
+        async def get_model_info(self, model):
+            return {"model_str": "test-model", "resolved_model": {"context_window_tokens": 32768}}
+
+        async def complete(self, **kwargs):
+            prompt = kwargs["messages"][0]["content"]
+            seen.append(prompt)
+            content = (
+                json.dumps(extraction)
+                if prompt.startswith(MEMORY_EXTRACTION_PROMPT)
+                else "The user set a response preference and supplied the Atlas port."
+            )
+            return type("Response", (), {"content": content})()
+
+    monkeypatch.setattr(
+        "agentos.providers.ProviderRegistry.for_model", AsyncMock(return_value=Adapter())
+    )
+    monkeypatch.setattr("agentos.services.model_ledger.record_system_call", AsyncMock())
+    monkeypatch.setattr("agentos.reflection.reflect_session", AsyncMock())
+    await close_session(db, config, session, "c1")
+    assert session.closed
+    assert len(seen) == 2
+    assert session.summary == "The user set a response preference and supplied the Atlas port."
+    assert _memory_path(config.id, tmp_path).read_text() == "- Keep answers short by default."
+    assert original.content == ""
+    assert await recall.get_run_entries(db, run.id) == []
+    entries = await recall.relevant_entries(db, "c1", config.id, "Atlas")
+    assert [entry["value"] for entry in entries] == ["Atlas listens on port 8080."]
+    next_snapshot = await load_or_pin_core(db, config, session, refresh=True)
+    assert next_snapshot.curated_content == "- Keep answers short by default."
+    assert user.id in json.loads(session.learned_coverage)
+    from agentos.memory.auto_extract import auto_extract_memory
+
+    repeated = await auto_extract_memory(
+        db,
+        config,
+        config.id,
+        [user],
+        run_id=run.id,
+        contact_id="c1",
+        session_id=session.id,
+    )
+    assert repeated["core_updated"] is False
+    assert (await load_or_pin_core(db, config, session, refresh=True)).revision_id == (
+        next_snapshot.revision_id
+    )
 
 
 @pytest.mark.asyncio
@@ -203,9 +429,8 @@ async def test_ceiling_enforced_on_tool_and_api_paths(db, tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_identity_overflow_is_config_conflict_zero_cleanup_calls(db, tmp_path, monkeypatch):
-    """An identity that alone exceeds the ceiling fails as a config
-    conflict — no cleanup/model attempt happens."""
+async def test_identity_does_not_consume_notebook_ceiling(db, tmp_path, monkeypatch):
+    """Notebook limits exclude identity; complete-input budgeting covers it."""
     _patch_env(monkeypatch, tmp_path)
     config = await _make_agent(
         db,
@@ -222,8 +447,9 @@ async def test_identity_overflow_is_config_conflict_zero_cleanup_calls(db, tmp_p
         raise AssertionError("cleanup must not run")
 
     monkeypatch.setattr("agentos.memory.core.cleanup_core", no_cleanup)
-    with pytest.raises(CoreConflict, match="identity"):
-        await load_or_pin_core(db, config, session)
+    snapshot = await load_or_pin_core(db, config, session)
+    assert snapshot.token_count == 0
+    assert snapshot.content == ""
     assert calls == []
 
 
@@ -285,7 +511,11 @@ async def test_external_managed_identity_edit_conflicts_not_overwritten(db, tmp_
     await db.commit()
     await load_or_pin_core(db, config, session)
     path = _memory_path("core-test", tmp_path)
-    tampered = path.read_text().replace("Test soul.", "Hacked soul.")
+    from agentos.memory.core import _identity_text
+
+    tampered = build_core(_identity_text(config), "- keep this").replace(
+        "Test soul.", "Hacked soul."
+    )
     path.write_text(tampered)
     with pytest.raises(CoreConflict):
         await update_core(db, config, "new")
@@ -468,8 +698,9 @@ async def test_two_contacts_snippets_stay_isolated(db, tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_no_startup_retrieval_calls(db, tmp_path, monkeypatch):
-    """Startup no longer calls KG/recall/archives — tools stay available."""
+async def test_no_unbounded_startup_retrieval(db, tmp_path, monkeypatch):
+    """Startup allows only bounded durable-entry recall — KG facts,
+    session summaries, and core-archive searches stay tool-on-demand."""
     _patch_env(monkeypatch, tmp_path)
     await _make_agent(db)
     hit = []
@@ -478,7 +709,7 @@ async def test_no_startup_retrieval_calls(db, tmp_path, monkeypatch):
         hit.append(1)
         return []
 
-    monkeypatch.setattr("agentos.memory.recall.recall_snippets", _watch)
+    monkeypatch.setattr("agentos.memory.recall.recall_core_archive", _watch)
     monkeypatch.setattr("agentos.memory.episodic.search_session_summaries", _watch)
     model = ScriptedModel([ScriptedResponse(content="done")])
     pipeline = Pipeline(db=db, harness=Harness(model=model))
@@ -591,9 +822,7 @@ async def test_external_edit_during_cleanup_not_overwritten(db, tmp_path, monkey
 
         async def complete(self, **kw):
             # External edit lands mid-call.
-            curated = split_core(path.read_text())[2]
-            _sha, ident, _c = split_core(path.read_text())
-            path.write_text(build_core(ident, curated + "\nexternal edit"))
+            path.write_text(path.read_text() + "\nexternal edit")
             return type(
                 "R",
                 (),
@@ -659,11 +888,18 @@ async def test_newline_and_marker_roundtrip(db, tmp_path, monkeypatch):
     db.add(session)
     await db.commit()
     snap = await load_or_pin_core(db, config, session)
-    assert "Do work" in snap.content
+    from agentos.harness.context import assemble_system_prompt
+
+    assert "Do work" in assemble_system_prompt(config, core_snapshot=snap)
+    assert snap.content == ""
     path = _memory_path("core-test", tmp_path)
     whole = path.read_text()
     _sha, ident, curated = split_core(whole)
-    assert "Do work." in ident
+    assert ident is None
+    from agentos.memory.core import _identity_text
+
+    legacy = build_core(_identity_text(config), "- legacy")
+    assert split_core(legacy)[1] == _identity_text(config)
 
     # Curated with leading/trailing newlines roundtrips byte-exact.
     await update_core(db, config, "\n\n- item\n\n")
@@ -1062,9 +1298,8 @@ async def test_restart_pins_identical_bytes_fresh_pipeline(db, tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_new_session_after_identity_update_gets_new_prefix(db, tmp_path, monkeypatch):
-    """Config identity change → new session's prefix regenerates from the
-    new config; an already-pinned session keeps the old bytes."""
+async def test_identity_update_does_not_rewrite_notebook(db, tmp_path, monkeypatch):
+    """Identity follows configuration without changing the notebook bytes."""
     _patch_env(monkeypatch, tmp_path)
     config = await _make_agent(db)
     session = Session(id=str(uuid.uuid4()), agent_id="core-test", contact_id="c1")
@@ -1082,7 +1317,10 @@ async def test_new_session_after_identity_update_gets_new_prefix(db, tmp_path, m
     await db.commit()
     snap2 = await load_or_pin_core(db, config, session2)
     assert snap2.revision_id
-    assert "Updated soul." in snap2.content
+    from agentos.harness.context import assemble_system_prompt
+
+    assert "Updated soul." in assemble_system_prompt(config, core_snapshot=snap2)
+    assert snap2.content == snap1.content
     assert "Test soul." not in snap2.content
 
     # First session still pinned to its original bytes.
@@ -1252,7 +1490,8 @@ async def test_mediated_memory_update_writes_and_revisions(db, tmp_path, monkeyp
     disk = _memory_path("core-test", tmp_path).read_text()
     _sha, _i, cur = split_core(disk)
     assert cur.startswith("- prefers espresso")
-    assert "Soul" in _i  # managed identity preserved
+    assert _i is None
+    assert "Soul" not in disk
 
 
 @pytest.mark.asyncio
@@ -1471,8 +1710,7 @@ async def test_cleanup_endpoint_external_edit_omits_hash(db, tmp_path, monkeypat
             return {"model_str": "test", "resolved_model": {"context_window_tokens": 32768}}
 
         async def complete(self, **kw):
-            _sha, ident, cur = split_core(path.read_text())
-            path.write_text(build_core(ident, cur + "\nexternal edit"))
+            path.write_text(path.read_text() + "\nexternal edit")
             return type(
                 "R",
                 (),
@@ -1495,8 +1733,7 @@ async def test_cleanup_endpoint_external_edit_omits_hash(db, tmp_path, monkeypat
 
 @pytest.mark.asyncio
 async def test_task_trailing_newline_preserved_in_identity(db, tmp_path, monkeypatch):
-    """config.task ending in newlines survives the generated prefix —
-    single-LF slicing doesn't eat user text."""
+    """Configured task whitespace survives rendering outside the notebook."""
     from agentos.agent_service import save_agent
 
     _patch_env(monkeypatch, tmp_path)
@@ -1507,6 +1744,8 @@ async def test_task_trailing_newline_preserved_in_identity(db, tmp_path, monkeyp
     db.add(session)
     await db.commit()
     snap = await load_or_pin_core(db, config, session)
-    assert "Finish tasks.\n\n" in snap.content
-    _sha, ident, _cur = split_core(snap.content)
-    assert ident.endswith("Finish tasks.\n\n")
+    from agentos.harness.context import assemble_system_prompt
+
+    system = assemble_system_prompt(config, core_snapshot=snap)
+    assert "Finish tasks.\n\n" in system
+    assert snap.content == ""

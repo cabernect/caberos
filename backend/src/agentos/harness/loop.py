@@ -442,13 +442,32 @@ class Harness:
         resolved_skills = ctx.resolved_skills
         system_prompt_override = ctx.system_prompt_override
 
-        # Load KG facts for this contact (D34 — subject-scoped, D10)
-        # Startup retrieval removed (bounded-core slice): no KG/snippet/
-        # archive searches on dispatch — the tools/stores remain available
-        # on demand. Pinned core covers standing context.
+        # Bounded durable recall uses recent user context for short follow-ups.
+        # KG facts and past-session summaries remain tool-on-demand.
         kg_facts: list[dict] = []
         recall_snippets: list[dict] = []
         past_sessions: list[dict] = []
+        try:
+            from ..memory import recall as _recall
+
+            _db = getattr(syscall_handler, "db", None)
+            _cid = getattr(session, "contact_id", None)
+            _aid = getattr(session, "agent_id", None) or agent_config.id
+            if _db is not None and _cid and message:
+                recall_snippets = await _recall.relevant_entries(
+                    _db,
+                    contact_id=_cid,
+                    agent_id=_aid,
+                    query=_recall.retrieval_query(
+                        message,
+                        ctx.conversation.messages if ctx.conversation else recent_messages or [],
+                        ctx.conversation.summary if ctx.conversation else None,
+                    ),
+                    limit=5,
+                    char_budget=600,
+                )
+        except Exception:
+            recall_snippets = []
 
         # Check if the model supports vision (for system prompt awareness) —
         # resolved offering provenance, never a LiteLLM/heuristic guess.

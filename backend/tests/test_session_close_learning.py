@@ -1104,6 +1104,75 @@ async def test_close_ledger_rows_link_session_and_last_run(db, monkeypatch):
     assert {r.kind for r in rows} == {"chat", "extract"}
     # frozen_run_ids orders by started_at + id — run-1 is the latest.
     assert all(r.run_id == "run-1" for r in rows)
+    outputs = {r.detail["operation"]: r.detail["post_run_output"] for r in rows}
+    assert outputs["session_close_summary"] == "summary"
+    assert json.loads(outputs["memory_extract"]) == json.loads(EXTRACT_OK)
+
+    from agentos.api.observability import get_run_detail
+    from agentos.harness.conversation import Conversation
+
+    detail = await get_run_detail("run-1", db=db, _op=None)
+    post_run = [message for message in detail.messages if message.role == "post_run"]
+    assert len(post_run) == 2
+    assert any("Session summary" in message.content for message in post_run)
+    assert any("Model proposal" in message.content for message in post_run)
+    # These are receipt views, not new conversation evidence.
+    assert not list(await db.scalars(select(Message).where(Message.role == "post_run")))
+    conversation = await Conversation.load(db, session)
+    assert all(message["role"] != "post_run" for message in conversation.messages)
+
+
+@pytest.mark.asyncio
+async def test_post_run_receipt_omits_credential_like_proposal(db):
+    from agentos.harness.scripted_model import ScriptedResponse
+    from agentos.models.model_call import ModelCall
+    from agentos.services.model_ledger import record_system_call
+
+    await _seed_session(db)
+    await record_system_call(
+        kind="extract",
+        run_id="run-1",
+        session_id="s1",
+        response=ScriptedResponse(content='{"password": "hunter2"}'),
+        detail={"operation": "memory_extract"},
+    )
+    receipt = await db.scalar(select(ModelCall).where(ModelCall.kind == "extract"))
+    assert receipt.detail["post_run_output"] == "[Output omitted: credential-like content]"
+
+
+@pytest.mark.asyncio
+async def test_trace_messages_show_unavailable_and_failed_post_run_calls(db):
+    from agentos.api.observability import get_run_detail
+    from agentos.models.model_call import ModelCall
+
+    await _seed_session(db)
+    db.add_all(
+        [
+            ModelCall(
+                id="old-summary",
+                run_id="run-1",
+                session_id="s1",
+                kind="chat",
+                status="ok",
+                detail={"operation": "session_close_summary"},
+            ),
+            ModelCall(
+                id="failed-extract",
+                run_id="run-1",
+                session_id="s1",
+                kind="extract",
+                status="error",
+                error="RuntimeError",
+                detail={"operation": "memory_extract"},
+            ),
+        ]
+    )
+    await db.commit()
+    detail = await get_run_detail("run-1", db=db, _op=None)
+    post_run = [message for message in detail.messages if message.role == "post_run"]
+    assert len(post_run) == 2
+    assert any("not recorded" in message.content for message in post_run)
+    assert any("Model call failed: RuntimeError" in message.content for message in post_run)
 
 
 def _extract_payload(calls):

@@ -218,7 +218,7 @@ async def auto_extract_memory(
             prior_entries.append({"key": e.key, "value": e.value})
         prior_entries.reverse()  # chronological, oldest first
 
-    # Current curated core — never the managed identity section.
+    # The agent notebook is shared across its channels, separate from identity.
     curated_existing = ""
     disk = core_mod._read_disk(core_mod._core_path(agent_id))
     if disk:
@@ -425,6 +425,7 @@ async def auto_extract_memory(
     if (
         isinstance(core_markdown, str)
         and core_markdown.strip()
+        and core_markdown != curated_existing
         and core_cites
         and not clarification_requested
     ):

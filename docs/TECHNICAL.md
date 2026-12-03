@@ -181,7 +181,11 @@ Every capability call → `SyscallHandler` (`mediator.py`): resolve caller → p
 
 ## 7. Context assembly (`harness/`)
 
-Per model turn: platform instructions → bounded session-pinned `MEMORY.md` → assigned skill metadata/active procedures → coherent uncovered conversation + active `ConversationSummary` → currently loaded schemas. Budgeting precedes each turn; mid-run overflow force-compacts once then fails honestly. `memory/core.py` publishes MEMORY.md with exact-bytes identity validation, `core_max_tokens` ceiling (32k default), optimistic hash, revision + session pin.
+At run admission: platform instructions → versioned identity (soul/persona/task) → whole curated `MEMORY.md` → capability/skill/runtime guidance → relevant durable entries → coherent uncovered conversation + active compaction summary; enabled schemas are attached separately. The notebook refreshes between runs, including reopened sessions, and stays frozen during a run. Each execution manifest retains its notebook revision and independent config version. `Session.core_revision_id` tracks the last admitted run for maintenance accounting.
+
+Automatic entry recall is agent + contact scoped and excludes scratch/revoked entries. It searches the current message (last 1200 characters) plus up to two recent user turns (400 characters each), falling back to 800 characters of compaction summary when no user turns remain. At most five matching entries / 600 key+value characters are injected as evidence, not instructions; no matches means no section. KG and past-session summaries stay tool-on-demand through memory tools / unified `search_history`.
+
+`memory/core.py` publishes notebook-only MEMORY.md with a `core_max_tokens` ceiling (32k default), optimistic hash checks, atomic writes and revision history. Legacy managed identity wrappers are validated against configuration history, archived verbatim, and stripped on the next run. Configured identity is budgeted in the full model input, not the notebook ceiling. Close-time extraction evaluates two outputs: broadly useful confirmed user knowledge updates MEMORY.md; context-dependent knowledge becomes durable MemoryEntries. Pure episodes stay in summary/history. This flow applies across channels, including rooms. Full-input budgeting precedes each turn; mid-run overflow force-compacts once then fails honestly.
 
 ## 8. Knowledge Vault pipeline
 

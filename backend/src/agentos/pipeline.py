@@ -657,14 +657,14 @@ class Pipeline:
                     logger.exception("Execution manifest capture failed for run %s", run.id)
                     await self.db.rollback()
 
-                # Pin the bounded core for this session — pinned sessions
-                # reuse their revision verbatim; unpinned ones get a fresh
-                # validated revision + file publish. A config conflict or
-                # oversized legacy file stops the run before any model call.
+                # Refresh once at admission; this immutable snapshot is reused
+                # throughout the run, even if learning/operator edits publish.
                 from .memory.core import CoreConflict, load_or_pin_core
 
                 try:
-                    core_snapshot = await load_or_pin_core(self.db, agent_config, session)
+                    core_snapshot = await load_or_pin_core(
+                        self.db, agent_config, session, refresh=True
+                    )
                     await self.db.commit()
                 except CoreConflict as exc:
                     run.status = "failed"
@@ -672,18 +672,14 @@ class Pipeline:
                     await self.db.commit()
                     return run
 
-                # Record the pinned identity separately from the run's
-                # current-config revision — the manifest names the version
-                # that generated the managed prefix.
+                # Notebook and configured identity have independent provenance.
                 try:
                     from .models.execution_manifest import ExecutionManifest as _EM
 
                     _mf = await self.db.scalar(select(_EM).where(_EM.run_id == run.id))
                     if _mf is not None:
-                        _mf.core_revision_id = core_snapshot.revision_id
-                        _mf.core_identity_source_version_id = (
-                            core_snapshot.identity_source_version_id
-                        )
+                        _mf.core_revision_id = core_snapshot.revision_id if core_snapshot else None
+                        _mf.core_identity_source_version_id = _mf.agent_version_id
                         await self.db.flush()
                 except Exception:
                     logger.debug("manifest core pin update skipped", exc_info=True)

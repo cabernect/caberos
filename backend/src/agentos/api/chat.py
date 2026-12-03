@@ -244,10 +244,9 @@ async def compact_session(
         tool_schemas = assemble_tool_schemas(
             config, capability_names=capability_catalog.model_capability_names()
         )
-        # Reserved accounting uses the session's PINNED core (the fixed
-        # managed/curated envelope), never the live notebook plus a
-        # duplicated identity. The pin is created if this session predates
-        # core support.
+        # Maintenance accounting uses the last admitted run's notebook,
+        # rendered separately from configured identity, without refreshing
+        # a snapshot that may still belong to an active run.
         from ..memory.core import CoreConflict, load_or_pin_core
 
         try:

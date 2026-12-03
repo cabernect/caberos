@@ -563,6 +563,7 @@ class SyscallHandler:
             extra_kwargs["session_id"] = getattr(session, "id", None)
             extra_kwargs["agent_config"] = agent_config
             extra_kwargs["db_lock"] = getattr(self, "_db_lock", None)
+            extra_kwargs["session_channel"] = getattr(session, "channel", None)
             if cap.subject_scoped:
                 extra_kwargs["contact_id"] = subject_contact_id
 

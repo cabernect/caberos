@@ -1,24 +1,13 @@
-"""Bounded agent core — managed identity + curated MEMORY.md, revision-pinned.
+"""Bounded, revisioned user notebook, separate from configured agent identity.
 
-File format (MEMORY.md is the authoritative editable document):
-
-    <!-- caberos:core-identity v1 sha256:{hex} -->
-    {managed identity markdown — soul/persona/task, immutable}
-    <!-- /caberos:core-identity -->
-    {curated content — operator/agent editable}
-
-- The managed prefix is generated deterministically from the authoritative
-  DB identity and carries a SHA256 of the identity text — no config UUID in
-  the file, so model-only config edits don't invalidate it. The source
-  version is revision metadata only.
-- Everything below the managed block is curated content. A file with no
-  marker is a legacy plain notebook — its exact bytes are preserved before
-  wrapping.
-- Core is agent-global and owner/personal in audience; its archive inherits
-  the same audience. No per-contact files, no cross-agent sharing.
-- Writers: dashboard PUT, memory_update tool, post-run learning, identity
-  sync, restore — all go through update_core so every write is validated,
+- MEMORY.md contains curated memory only. Legacy managed identity wrappers
+  are validated and removed on the next run; original revisions remain intact.
+- The notebook and its archive belong to the agent across channels.
+  No per-project files and no cross-agent sharing.
+- Writers: dashboard PUT, memory_update tool, close-time learning and restore
+  go through update_core so every write is validated,
   hash-checked, atomically published, and snapshotted as a CoreRevision.
+- A run receives an immutable snapshot; the next run refreshes from disk.
 - All publication is serialized per agent; the file hash is re-verified
   inside the lock immediately before the atomic replace.
 """
@@ -187,6 +176,7 @@ def split_core(content: str) -> tuple[str | None, str | None, str]:
 
 
 def build_core(identity_text: str, curated: str) -> str:
+    """Build the legacy envelope for compatibility with historical revisions."""
     return (
         f"{IDENTITY_BEGIN}{_sha256(identity_text)} -->\n"
         f"{identity_text}\n"
@@ -210,7 +200,7 @@ def core_token_count(content: str) -> int:
 
 @dataclass(frozen=True)
 class CoreSnapshot:
-    """Frozen view of a pinned core revision — safe to reuse across the run."""
+    """Frozen notebook revision, safe to reuse throughout one run."""
 
     revision_id: str | None
     content: str
@@ -220,13 +210,25 @@ class CoreSnapshot:
     token_count: int
 
 
-def _snapshot(revision: CoreRevision | None, content: str, curated: str) -> CoreSnapshot:
+def _snapshot(
+    revision: CoreRevision | None,
+    content: str,
+    curated: str,
+    *,
+    identity_version: str | None = None,
+) -> CoreSnapshot:
     return CoreSnapshot(
         revision_id=revision.id if revision else None,
         content=content,
         curated_content=curated,
         content_hash=_sha256(content),
-        identity_source_version_id=(revision.identity_source_version_id if revision else None),
+        identity_source_version_id=(
+            identity_version
+            if identity_version is not None
+            else revision.identity_source_version_id
+            if revision
+            else None
+        ),
         token_count=core_token_count(content),
     )
 
@@ -341,8 +343,7 @@ async def _publish(
     """
     agent_id = config.id
     _validate_curated(curated)
-    identity = _identity_text(config)
-    whole = build_core(identity, curated)
+    whole = curated
     ceiling = config.limits.core_max_tokens
     tokens = core_token_count(whole)
     if tokens > ceiling:
@@ -404,19 +405,17 @@ async def _known_identity_hash(db: Any, agent_id: str, recorded_sha: str) -> boo
     return await _identity_version(db, agent_id, recorded_sha) is not None
 
 
-async def load_or_pin_core(db: Any, config: Any, session: Session) -> CoreSnapshot:
-    """Load the session's pinned revision, or pin a fresh valid one.
+async def load_or_pin_core(
+    db: Any, config: Any, session: Session, *, refresh: bool = False
+) -> CoreSnapshot:
+    """Load the last run's snapshot, or refresh once at run admission.
 
-    - Pinned session → the exact stored revision, validated (agent-scoped,
-      published, content hash intact). Missing/foreign/corrupt pin →
-      conflict — never silently mint a different core.
-    - Unpinned session → read MEMORY.md; legacy bytes are preserved
-      verbatim inside the new managed wrap; managed files whose identity
-      matches the current config or a known versioned configuration keep their
-      curated bytes while the prefix regenerates from authoritative config.
-      Oversized/invalid files fail clearly — no silent truncation or paid
-      cleanup at startup.
+    Historical pins remain valid evidence. Refresh validates an existing pin
+    before selecting the current notebook; migration preserves exact original
+    bytes in history. Startup never invokes paid cleanup or truncates memory.
     """
+    if session.agent_id != config.id:
+        raise CoreConflict("Session does not belong to this agent")
     if session.core_revision_id:
         row = await db.get(CoreRevision, session.core_revision_id)
         if (
@@ -426,7 +425,8 @@ async def load_or_pin_core(db: Any, config: Any, session: Session) -> CoreSnapsh
             or _sha256(row.content) != row.content_hash
         ):
             raise CoreConflict("Session's pinned core revision is invalid or missing")
-        return _snapshot(row, row.content, row.curated_content)
+        if not refresh:
+            return _snapshot(row, row.content, row.curated_content)
 
     path = _core_path(config.id)
     disk = _read_disk(path)
@@ -451,11 +451,7 @@ async def load_or_pin_core(db: Any, config: Any, session: Session) -> CoreSnapsh
         # Legacy plain notebook — the whole file is preserved curated bytes.
         curated = disk
 
-    if core_token_count(current_identity) > config.limits.core_max_tokens:
-        # Identity alone exceeds the ceiling — config conflict, zero calls.
-        raise CoreConflict("Agent identity exceeds the core token ceiling", kind="limit")
-
-    whole = build_core(current_identity, curated)
+    whole = curated
     if core_token_count(whole) > config.limits.core_max_tokens:
         # Oversized file: preserve the original bytes hash-addressed (no
         # clobber of an earlier backup); the pin needs explicit maintenance.
@@ -473,8 +469,8 @@ async def load_or_pin_core(db: Any, config: Any, session: Session) -> CoreSnapsh
             "original preserved alongside it"
         )
 
-    # Already-published bytes → reuse that revision (a new session pins the
-    # same revision, not a fresh duplicate snapshot).
+    # Reuse only if disk already contains the plain notebook; otherwise the
+    # legacy envelope still needs migration even if its body is archived.
     existing = await db.scalar(
         select(CoreRevision)
         .where(
@@ -486,6 +482,7 @@ async def load_or_pin_core(db: Any, config: Any, session: Session) -> CoreSnapsh
     )
     if (
         existing is not None
+        and disk == whole
         and _sha256(existing.content) == existing.content_hash
         and (existing.published or _sha256(disk) == existing.content_hash)
     ):
@@ -494,7 +491,9 @@ async def load_or_pin_core(db: Any, config: Any, session: Session) -> CoreSnapsh
             await db.commit()
         session.core_revision_id = existing.id
         await db.flush()
-        return _snapshot(existing, existing.content, existing.curated_content)
+        return _snapshot(
+            existing, existing.content, existing.curated_content, identity_version=version_id
+        )
 
     snapshot = await _publish(
         db,
@@ -572,7 +571,7 @@ async def update_core(
     base_hash = expected_hash if expected_hash is not None else observed_hash
 
     version_id = await _active_version_id(db, config)
-    whole = build_core(current_identity, incoming)
+    whole = incoming
     if core_token_count(whole) > config.limits.core_max_tokens:
         # Preserve the rejected candidate as evidence before any cleanup.
         db.add(
@@ -625,8 +624,7 @@ async def cleanup_core(
 
     On ANY failure — provider, parse, validation, or publication — the old
     published bytes remain and the candidate is already durable evidence.
-    The envelope-only core must fit the ceiling BEFORE the model call —
-    cleanup can only ever shrink curated text.
+    Identity is separately configured and never consumes the notebook ceiling.
     """
     from ..harness.compaction import count_tokens
     from ..harness.memory_prompts import CORE_CURATION_PROMPT
@@ -634,10 +632,6 @@ async def cleanup_core(
 
     path = _core_path(config.id)
     disk = _read_disk(path)
-    current_identity = _identity_text(config)
-    # Identity alone must leave room — if it doesn't, zero provider calls.
-    if core_token_count(build_core(current_identity, "")) > config.limits.core_max_tokens:
-        raise CoreConflict("Managed identity alone exceeds the core ceiling")
     current_curated = disk if not disk.startswith(IDENTITY_BEGIN) else split_core(disk)[2]
     proposal = proposed_curated if proposed_curated is not None else current_curated
 
@@ -659,7 +653,7 @@ async def cleanup_core(
         raise CoreConflict(f"Agent {config.id} not found")
     version_id = await _active_version_id(db, config)
     base_revision = await _record_original_snapshot(db, config, disk, version_id)
-    proposed_whole = build_core(current_identity, proposal)
+    proposed_whole = proposal
     proposal_revision = await db.scalar(
         select(CoreRevision).where(
             CoreRevision.agent_id == config.id,
@@ -698,7 +692,6 @@ async def cleanup_core(
             "existing_curated": current_curated,
             "proposed_curated": proposal,
             "max_tokens": config.limits.core_max_tokens,
-            "identity_tokens_reserved": core_token_count(build_core(current_identity, "")),
             "source_ids": supplied_ids,
         }
     )
@@ -794,7 +787,7 @@ async def cleanup_core(
     ):
         raise CoreConflict("Core cleanup output contains credential material", kind="cleanup")
 
-    whole = build_core(current_identity, new_curated)
+    whole = new_curated
     if core_token_count(whole) > config.limits.core_max_tokens:
         raise CoreConflict("Core cleanup could not fit the ceiling", kind="cleanup")
 
@@ -817,8 +810,10 @@ async def restore_core(
     revision_id: str,
     expected_hash: str | None = None,
 ) -> CoreSnapshot:
-    """Restore a known revision's curated portion under the CURRENT managed
-    identity — the revision's own recorded hash must validate first."""
+    """Restore a known revision's notebook without restoring legacy identity.
+
+    The revision's own recorded hash must validate first.
+    """
     revision = await db.get(CoreRevision, revision_id)
     if revision is None or revision.agent_id != config.id:
         raise CoreConflict("Unknown core revision")

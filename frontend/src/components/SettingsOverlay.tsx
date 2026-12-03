@@ -1296,8 +1296,8 @@ function MemoryTab({ agentId }: { agentId: string; onClose: () => void; showSave
   return (
     <div className="space-y-3">
       <p className="text-[12px] text-ink-3">
-        Core memory is agent-wide and personal — running sessions keep their
-        pinned snapshot; edits apply to future sessions.
+        Memory is agent-wide and personal. Identity comes from configuration,
+        not this notebook. Each run keeps a stable snapshot; edits apply next run.
       </p>
       {managed && (
         <div>
