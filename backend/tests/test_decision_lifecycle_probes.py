@@ -199,3 +199,102 @@ def test_reminder_offsets_bounded_and_gated():
     assert policy["action"] == "keep_waiting"
     assert "reminder_offsets_seconds" not in policy
     assert deadline_iso is None
+
+
+@pytest.mark.asyncio
+async def test_decision_reminder_routes_room_origin_runs_to_the_room(db, tmp_path):
+    """W2.7: a reminder for a room-origin decision deep-links into the room,
+    not the agent's dashboard chat."""
+    from agentos.models.notification import Notification
+    from agentos.models.room import Room, RoomInvocation, RoomMessage
+
+    await _seed_run(db, run_id="probe-run-room")
+    now = datetime.now(UTC).isoformat()
+    room = Room(id="probe-room", name="Probe Room", status="active")
+    message = RoomMessage(
+        id="probe-room-msg",
+        room_id=room.id,
+        seq=1,
+        kind="user",
+        content="@Decision Probe go",
+        recipients=[],
+        created_at=now,
+    )
+    db.add_all(
+        [
+            room,
+            message,
+            RoomInvocation(
+                id="probe-invocation",
+                room_id=room.id,
+                room_message_id=message.id,
+                agent_id=_AGENT_CONFIG.id,
+                agent_name="Decision Probe",
+                position=0,
+                run_id="probe-run-room",
+                session_id=_FakeSession.id,
+                status="running",
+                created_at=now,
+            ),
+        ]
+    )
+    await db.commit()
+
+    handler = SyscallHandler(db=db, workspace_path=str(tmp_path / "ws"))
+    task = handler._schedule_decision_reminders(
+        asyncio.Event(),
+        [0.01],
+        notification_type="approval_reminder",
+        title="Approval still waiting",
+        message="still waiting",
+        action_path="/agents/decision-probe-agent/chat?session=probe-session-1",
+        entity_id="probe-run-room",
+        agent_id=_AGENT_CONFIG.id,
+    )
+    assert task is not None
+    await asyncio.wait_for(task, timeout=5.0)
+
+    from agentos.db import async_session_factory
+
+    async with async_session_factory() as fresh:
+        note = (
+            await fresh.execute(
+                select(Notification).where(
+                    Notification.notification_type == "approval_reminder"
+                )
+            )
+        ).scalar_one()
+        assert note.action_path == "/rooms/probe-room#run-probe-run-room"
+
+
+@pytest.mark.asyncio
+async def test_decision_reminder_keeps_chat_path_for_dashboard_runs(db, tmp_path):
+    """W2.7 control: a non-room run keeps the agent chat deep link."""
+    from agentos.models.notification import Notification
+
+    await _seed_run(db, run_id="probe-run-dashboard")
+    handler = SyscallHandler(db=db, workspace_path=str(tmp_path / "ws"))
+    task = handler._schedule_decision_reminders(
+        asyncio.Event(),
+        [0.01],
+        notification_type="elicitation_reminder",
+        title="Agent still waiting for input",
+        message="still waiting",
+        action_path="/agents/decision-probe-agent/chat?session=probe-session-1",
+        entity_id="probe-run-dashboard",
+        agent_id=_AGENT_CONFIG.id,
+    )
+    assert task is not None
+    await asyncio.wait_for(task, timeout=5.0)
+
+    from agentos.db import async_session_factory
+
+    async with async_session_factory() as fresh:
+        note = (
+            await fresh.execute(
+                select(Notification).where(
+                    Notification.notification_type == "elicitation_reminder"
+                )
+            )
+        ).scalar_one()
+        assert note.action_path == "/agents/decision-probe-agent/chat?session=probe-session-1"
