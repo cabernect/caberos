@@ -3,9 +3,18 @@
 The operator views pending approvals (inline in the conversation or via a
 queue page) and decides. Deciding sets the asyncio.Event in the approval
 registry, unblocking the paused run.
+
+v0.2.7 lifecycle rules (syscall/decision_lifecycle.py):
+- The DB row is the authority — resolution is a pending-only conditional
+  update, so timeout/stop/restart and operator decisions can never both win.
+- A committed pending row always has a live in-process waiter; deciding one
+  without a waiter is a 409 conflict, never a persisted decision on a dead run.
+- Repeating the identical decision returns the stored resolution; a
+  different decision on a terminal row is an explicit conflict.
 """
 
 import json
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -18,6 +27,7 @@ from ..models.approval import ApprovalRequest
 from ..models.operator import Operator
 from ..models.run import Run
 from ..syscall.approval_registry import approval_registry
+from ..syscall.decision_lifecycle import resolve_approval
 
 router = APIRouter(prefix="/api/approvals", tags=["approvals"])
 
@@ -32,6 +42,8 @@ class ApprovalOut(BaseModel):
     created_at: str
     decided_by: str | None = None
     decided_at: str | None = None
+    deadline_at: str | None = None
+    wait_policy: dict | None = None
 
     @classmethod
     def from_model(cls, a: ApprovalRequest, agent_id: str) -> "ApprovalOut":
@@ -45,6 +57,8 @@ class ApprovalOut(BaseModel):
             created_at=a.created_at.isoformat() if a.created_at else "",
             decided_by=a.decided_by,
             decided_at=a.decided_at.isoformat() if a.decided_at else None,
+            deadline_at=a.deadline_at.isoformat() if a.deadline_at else None,
+            wait_policy=json.loads(a.wait_policy) if a.wait_policy else None,
         )
 
 
@@ -70,6 +84,27 @@ class ApproveRequest(BaseModel):
     remember_pattern: str | None = None  # wildcard pattern for "pattern" scope (e.g. "cd *")
 
 
+async def _load_pending(db: AsyncSession, approval_id: str) -> ApprovalRequest:
+    result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == approval_id))
+    approval = result.scalar_one_or_none()
+    if approval is None:
+        raise HTTPException(status_code=404, detail="Approval not found")
+    return approval
+
+
+def _conflict_or_idempotent(approval: ApprovalRequest, wanted: str) -> dict | None:
+    """Terminal-row semantics: same decision returns stored state, else 409."""
+    if approval.status == wanted:
+        return {"status": approval.status, "approval_id": approval.id, "already_decided": True}
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "message": f"Approval already {approval.status}",
+            "status": approval.status,
+        },
+    )
+
+
 @router.post("/{approval_id}/approve")
 async def approve(
     approval_id: str,
@@ -93,28 +128,43 @@ async def approve(
     except ValueError:
         scope = RememberScope.EXACT
 
-    async def _approve_once() -> None:
-        result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == approval_id))
-        approval = result.scalar_one_or_none()
-        if approval is None:
-            raise HTTPException(status_code=404, detail="Approval not found")
-        if approval.status != "pending":
-            raise HTTPException(status_code=400, detail=f"Approval already {approval.status}")
+    approval = await _load_pending(db, approval_id)
+    if approval.status != "pending":
+        return _conflict_or_idempotent(approval, "approved")
 
-        # Persist before resolving the in-process event. Otherwise the mediator
-        # can wake up and write the same row while this request still holds a
-        # SQLite read transaction, producing "database is locked".
-        approval.status = "approved"
-        approval.decided_by = operator.id
-        from datetime import UTC, datetime
+    # A pending row must have a live waiter — the mediator registers before
+    # committing, so a missing/already-resolved entry means the run is gone
+    # and persisting "approved" would lie about delivery.
+    pending = approval_registry.get(approval_id)
+    if pending is None or pending.decision is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Approval has no live waiter — the run is no longer waiting",
+                "status": "pending",
+            },
+        )
 
-        approval.decided_at = datetime.now(UTC)
+    async def _persist() -> ApprovalRequest | None:
+        row = await resolve_approval(
+            db,
+            approval_id,
+            status="approved",
+            decided_by=operator.id,
+            decided_at=datetime.now(UTC),
+        )
         await db.commit()
+        return row
 
-    await retry_locked_transaction(_approve_once, db, f"approve:{approval_id}")
+    await retry_locked_transaction(_persist, db, f"approve:{approval_id}")
 
-    # Resolve the asyncio.Event — unblocks the mediator. Persisting first also
-    # handles approvals for detached runs with no in-memory event.
+    # The pending-only update may have lost to a timeout/stop that committed
+    # first — report the authoritative state.
+    await db.refresh(approval)
+    if approval.status != "approved":
+        return _conflict_or_idempotent(approval, "approved")
+
+    # Resolve the asyncio.Event — unblocks the mediator.
     approval_registry.resolve(
         approval_id,
         "approved",
@@ -134,25 +184,37 @@ async def reject(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Reject a pending approval. The run continues with a denied result."""
+    approval = await _load_pending(db, approval_id)
+    if approval.status != "pending":
+        return _conflict_or_idempotent(approval, "rejected")
 
-    async def _reject_once() -> None:
-        result = await db.execute(select(ApprovalRequest).where(ApprovalRequest.id == approval_id))
-        approval = result.scalar_one_or_none()
-        if approval is None:
-            raise HTTPException(status_code=404, detail="Approval not found")
-        if approval.status != "pending":
-            raise HTTPException(status_code=400, detail=f"Approval already {approval.status}")
+    pending = approval_registry.get(approval_id)
+    if pending is None or pending.decision is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Approval has no live waiter — the run is no longer waiting",
+                "status": "pending",
+            },
+        )
 
-        # Persist before resolving the in-process event for the same reason as
-        # approval: the mediator must not race this request on the SQLite row.
-        approval.status = "rejected"
-        approval.decided_by = operator.id
-        from datetime import UTC, datetime
-
-        approval.decided_at = datetime.now(UTC)
+    async def _persist() -> ApprovalRequest | None:
+        row = await resolve_approval(
+            db,
+            approval_id,
+            status="rejected",
+            decided_by=operator.id,
+            decided_at=datetime.now(UTC),
+        )
         await db.commit()
+        return row
 
-    await retry_locked_transaction(_reject_once, db, f"reject:{approval_id}")
+    await retry_locked_transaction(_persist, db, f"reject:{approval_id}")
+
+    await db.refresh(approval)
+    if approval.status != "rejected":
+        return _conflict_or_idempotent(approval, "rejected")
+
     approval_registry.resolve(approval_id, "rejected", operator.id)
 
     return {"status": "rejected"}

@@ -19,7 +19,8 @@ export interface ToolCallData {
     | "denied"
     | "failed"
     | "timeout"
-    | "interrupted";
+    | "interrupted"
+    | "expired";
   result?: unknown;
   approval_id?: string;
   approval_batch_id?: string;
@@ -340,6 +341,7 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
     failed: { symbol: "✕", color: "var(--danger)", label: "error" },
     timeout: { symbol: "⏱", color: "var(--warning)", label: "timeout" },
     interrupted: { symbol: "◼", color: "var(--warning)", label: "stopped" },
+    expired: { symbol: "⌛", color: "var(--warning)", label: "expired" },
   };
 
   const config = statusConfig[call.status];
@@ -349,7 +351,8 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
     call.status === "denied" ||
     call.status === "failed" ||
     call.status === "timeout" ||
-    call.status === "interrupted";
+    call.status === "interrupted" ||
+    call.status === "expired";
 
   const isSubagent = call.capability === "run_subagent";
 
@@ -404,7 +407,7 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
           {(call.status === "pending_approval" || call.status === "pending_input") && (
             <HelpCircle className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--warning)" }} />
           )}
-          {(call.status === "denied" || call.status === "failed" || call.status === "interrupted" || call.status === "timeout") && (
+          {(call.status === "denied" || call.status === "failed" || call.status === "interrupted" || call.status === "timeout" || call.status === "expired") && (
             <XCircle className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--danger)" }} />
           )}
           <span className="text-[12px] font-medium text-ink">{label}</span>
@@ -588,15 +591,17 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
                 : "var(--ink-2)",
           }}
         >
-          {call.status === "denied" || call.status === "failed" || call.status === "timeout" || call.status === "interrupted"
+          {call.status === "denied" || call.status === "failed" || call.status === "timeout" || call.status === "interrupted" || call.status === "expired"
             ? typeof call.result === "string"
               ? call.result
               : call.status === "denied"
                 ? "Call was denied by the syscall layer."
                 : call.status === "timeout"
                   ? "Call timed out."
-                  : call.status === "interrupted"
-                    ? "Call was interrupted."
+                  : call.status === "expired"
+                    ? "Wait expired before a decision."
+                    : call.status === "interrupted"
+                      ? "Call was interrupted."
                     : "Call failed."
             : formatResult(call.result)}
         </div>

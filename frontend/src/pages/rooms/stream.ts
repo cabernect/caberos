@@ -219,7 +219,7 @@ export function applyRoomStreamEvent(
     const questions = [...next.questions.filter((item) => item.id !== data.id), question];
     next = { ...next, questions, elicitation: questions[0] };
   } else if (event === "tool_call" &&
-      ["complete", "denied", "failed", "timeout", "interrupted"].includes(data.status)) {
+      ["complete", "denied", "failed", "timeout", "interrupted", "expired"].includes(data.status)) {
     for (const question of next.questions) {
       if (question.id === data.elicitation_id ||
           (question.toolCallId === data.id && question.subagentId === subagentId)) {

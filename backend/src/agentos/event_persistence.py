@@ -25,7 +25,7 @@ from .models.run import Message, Run
 
 logger = logging.getLogger(__name__)
 
-_TERMINAL_TOOL_STATUSES = ("complete", "denied", "failed", "timeout", "interrupted")
+_TERMINAL_TOOL_STATUSES = ("complete", "denied", "failed", "timeout", "interrupted", "expired")
 
 
 class RunEventPersister:

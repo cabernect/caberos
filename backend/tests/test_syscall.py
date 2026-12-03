@@ -404,7 +404,7 @@ class TestSyscallHandler:
         executed: list[str] = []
 
         async def fake_approval(*, call, **kwargs):
-            return call.id != "deny"
+            return "approved" if call.id != "deny" else "rejected"
 
         async def fake_execute(**kwargs):
             executed.append(kwargs["args"]["command"])
@@ -453,7 +453,7 @@ class TestSyscallHandler:
 
         async def fake_approval(*, call, **kwargs):
             asked.append(call.id)
-            return True
+            return "approved"
 
         async def fake_execute(**kwargs):
             return {"stdout": "ok"}
@@ -485,7 +485,7 @@ class TestSyscallHandler:
 
         async def fake_approval(*, call, **kwargs):
             asked.append(call.id)
-            return True
+            return "approved"
 
         async def fake_execute(**kwargs):
             return {"stdout": "ok"}

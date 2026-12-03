@@ -14,6 +14,8 @@ export function toolEventStatus(outcome: string | null | undefined): string {
       return "timeout";
     case "interrupted":
       return "interrupted";
+    case "expired":
+      return "expired";
     default:
       return "failed";
   }

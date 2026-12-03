@@ -11,6 +11,7 @@ _OUTCOME_TO_STATUS = {
     "error": "failed",
     "timeout": "timeout",
     "interrupted": "interrupted",
+    "expired": "expired",
 }
 
 

@@ -280,6 +280,11 @@ class SQLiteBackend(DatabaseBackend):
             ("rooms", "description", "TEXT"),
             ("runs", "workspace_path", "TEXT"),
             ("artifacts", "workspace_path", "TEXT"),
+            # v0.2.7 decision wait-policy snapshot — NULL on legacy rows.
+            ("approval_requests", "wait_policy", "TEXT"),
+            ("approval_requests", "deadline_at", "DATETIME"),
+            ("elicitation_requests", "wait_policy", "TEXT"),
+            ("elicitation_requests", "deadline_at", "DATETIME"),
         ]
         for table, column, col_type in patches:
             if not await self.column_exists(conn, table, column):

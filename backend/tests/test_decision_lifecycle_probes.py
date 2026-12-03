@@ -94,10 +94,6 @@ async def _wait_for_pending_elicitation(db, timeout: float = 5.0) -> Elicitation
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    reason="W0 probe D-ELICIT-1: timed-out elicitation is saved as answered/ok",
-    strict=True,
-)
 async def test_timed_out_elicitation_is_not_marked_answered(db, tmp_path, monkeypatch):
     """A timed-out clarifying question must surface as expired, not answered."""
     monkeypatch.setattr(settings, "hitl_timeout", 0.05)
@@ -146,10 +142,6 @@ async def test_timed_out_elicitation_is_not_marked_answered(db, tmp_path, monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    reason="W0 probe D-ELICIT-2: late response persists answered then 500s",
-    strict=True,
-)
 async def test_respond_to_elicitation_with_dead_waiter_is_rejected(db, monkeypatch):
     """A pending row with no live waiter must not be marked answered."""
     from types import SimpleNamespace

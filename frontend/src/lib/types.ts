@@ -706,12 +706,14 @@ export interface ToolCallEvent {
   status:
     | "pending"
     | "pending_approval"
+    | "pending_input"
     | "running"
     | "complete"
     | "denied"
     | "failed"
     | "timeout"
-    | "interrupted";
+    | "interrupted"
+    | "expired";
   result?: unknown;
   approval_id?: string;
   approval_batch_id?: string;

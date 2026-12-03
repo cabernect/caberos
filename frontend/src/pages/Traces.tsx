@@ -640,7 +640,7 @@ export function Traces() {
                       <FilterInput label="Channel" value={draftFilters.channel ?? ""} onChange={(v) => setDraftFilters({ ...draftFilters, channel: v || undefined })} />
                       <FilterInput label="Capability" value={draftFilters.capability ?? ""} onChange={(v) => setDraftFilters({ ...draftFilters, capability: v || undefined })} />
                       <FilterSelect label="Tool status" value={draftFilters.tool_status ?? ""}
-                        options={["complete", "denied", "failed", "timeout", "interrupted", "pending_approval", "running"].map((o) => ({ key: o, label: o }))}
+                        options={["complete", "denied", "failed", "timeout", "interrupted", "expired", "pending_approval", "running"].map((o) => ({ key: o, label: o }))}
                         onChange={(v) => setDraftFilters({ ...draftFilters, tool_status: v || undefined })} />
                       <FilterInput label="Effect" value={draftFilters.effect ?? ""} onChange={(v) => setDraftFilters({ ...draftFilters, effect: v || undefined })} />
                       <FilterInput label="Browser profile" placeholder="name or ID" value={draftFilters.browser_profile ?? ""} onChange={(v) => setDraftFilters({ ...draftFilters, browser_profile: v || undefined })} />
