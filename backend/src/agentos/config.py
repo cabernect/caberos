@@ -181,6 +181,7 @@ def _apply_persisted_overrides() -> None:
         "yolo_mode",
         "model_catalog_auto_refresh",
         "web_private_allowlist",
+        "hitl_timeout",
         *capture_keys,
     ):
         if key not in saved or env_pinned(key):
@@ -196,6 +197,13 @@ def _apply_persisted_overrides() -> None:
         ):
             # Malformed persisted policy is ignored, not applied — the
             # settings default (or env pin) stands.
+            continue
+        if key == "hitl_timeout" and not (
+            isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 86400
+        ):
+            # Same contract as PUT /api/settings/hitl-timeout: seconds,
+            # 0 = wait forever, capped at 24h. Malformed values are
+            # ignored rather than applied.
             continue
         setattr(settings, key, value)
 

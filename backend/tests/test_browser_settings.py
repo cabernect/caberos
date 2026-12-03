@@ -194,3 +194,70 @@ async def test_yolo_put_refused_when_env_pinned(client, settings_overlay, monkey
     resp = await client.put("/api/settings/yolo", json={"yolo_mode": True})
     assert resp.status_code == 409
     assert "AGENTOS_YOLO_MODE" in resp.json()["detail"]
+
+
+# --- HITL timeout -----------------------------------------------------------
+# Same seam: PUT /api/settings/hitl-timeout persists via app-settings.json,
+# env pins still win, and out-of-range values are refused.
+
+
+async def test_hitl_timeout_persists_across_overlay(client, settings_overlay, monkeypatch):
+    import agentos.config as config
+
+    monkeypatch.setattr(config.settings, "hitl_timeout", 300)
+
+    resp = await client.put("/api/settings/hitl-timeout", json={"hitl_timeout": 600})
+    assert resp.status_code == 200
+    assert resp.json() == {"hitl_timeout": 600, "pinned": False}
+    assert config.settings.hitl_timeout == 600
+
+    saved = json.loads((settings_overlay / "app-settings.json").read_text())
+    assert saved["hitl_timeout"] == 600
+
+    # Restart: overlay re-applies over the field default.
+    config.settings.hitl_timeout = 300
+    config._apply_persisted_overrides()
+    assert config.settings.hitl_timeout == 600
+
+    # GET reports the live value.
+    resp = await client.get("/api/settings/hitl-timeout")
+    assert resp.status_code == 200
+    assert resp.json()["hitl_timeout"] == 600
+
+
+async def test_hitl_timeout_zero_means_wait_forever(client, settings_overlay, monkeypatch):
+    import agentos.config as config
+
+    monkeypatch.setattr(config.settings, "hitl_timeout", 300)
+    resp = await client.put("/api/settings/hitl-timeout", json={"hitl_timeout": 0})
+    assert resp.status_code == 200
+    assert config.settings.hitl_timeout == 0
+
+
+async def test_hitl_timeout_rejects_out_of_range(client, settings_overlay, monkeypatch):
+    import agentos.config as config
+
+    monkeypatch.setattr(config.settings, "hitl_timeout", 300)
+    for bad in (-1, 86401, 1.5, "soon", True):
+        resp = await client.put("/api/settings/hitl-timeout", json={"hitl_timeout": bad})
+        assert resp.status_code == 422, f"{bad!r} -> {resp.status_code}"
+    assert config.settings.hitl_timeout == 300
+
+
+async def test_hitl_timeout_put_refused_when_env_pinned(client, settings_overlay, monkeypatch):
+    import agentos.config as config
+
+    monkeypatch.setattr(config, "env_pinned", lambda key: True)
+    resp = await client.put("/api/settings/hitl-timeout", json={"hitl_timeout": 600})
+    assert resp.status_code == 409
+    assert "AGENTOS_HITL_TIMEOUT" in resp.json()["detail"]
+
+
+async def test_hitl_timeout_get_reports_pinned(client, settings_overlay, monkeypatch):
+    import agentos.config as config
+
+    monkeypatch.setattr(config.settings, "hitl_timeout", 42)
+    monkeypatch.setattr(config, "env_pinned", lambda key: key == "hitl_timeout")
+    resp = await client.get("/api/settings/hitl-timeout")
+    assert resp.status_code == 200
+    assert resp.json() == {"hitl_timeout": 42, "pinned": True}

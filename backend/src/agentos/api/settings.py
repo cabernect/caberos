@@ -6,7 +6,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,6 +48,53 @@ async def set_yolo_mode(
         )
     persist_setting("yolo_mode", req.yolo_mode)
     return YoloModeOut(yolo_mode=settings.yolo_mode)
+
+
+# --- Human-in-the-loop timeout ----------------------------------------------
+
+
+class HitlTimeoutOut(BaseModel):
+    hitl_timeout: int
+    pinned: bool
+
+
+class HitlTimeoutUpdate(BaseModel):
+    hitl_timeout: StrictInt
+
+
+@router.get("/hitl-timeout")
+async def get_hitl_timeout(
+    operator: Operator = Depends(require_operator),
+) -> HitlTimeoutOut:
+    from ..config import env_pinned
+
+    return HitlTimeoutOut(
+        hitl_timeout=settings.hitl_timeout,
+        pinned=env_pinned("hitl_timeout"),
+    )
+
+
+@router.put("/hitl-timeout")
+async def set_hitl_timeout(
+    req: HitlTimeoutUpdate,
+    operator: Operator = Depends(require_operator),
+) -> HitlTimeoutOut:
+    from ..config import env_pinned, persist_setting
+
+    if env_pinned("hitl_timeout"):
+        raise HTTPException(
+            status_code=409,
+            detail="hitl_timeout is pinned by AGENTOS_HITL_TIMEOUT — "
+            "remove it from the environment or .env to manage it here",
+        )
+    if not 0 <= req.hitl_timeout <= 86400:
+        raise HTTPException(
+            status_code=422,
+            detail="hitl_timeout must be a whole number of seconds "
+            "between 0 (wait forever) and 86400 (24h)",
+        )
+    persist_setting("hitl_timeout", req.hitl_timeout)
+    return HitlTimeoutOut(hitl_timeout=settings.hitl_timeout, pinned=False)
 
 
 # --- Network policy --------------------------------------------------------

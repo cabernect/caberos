@@ -1834,6 +1834,15 @@ export const api = {
 
   // Global settings
   getYoloMode: () => request<{ yolo_mode: boolean }>("/api/settings/yolo"),
+  getHitlTimeout: () =>
+    request<{ hitl_timeout: number; pinned: boolean }>(
+      "/api/settings/hitl-timeout",
+    ),
+  updateHitlTimeout: (seconds: number) =>
+    request<{ hitl_timeout: number; pinned: boolean }>(
+      "/api/settings/hitl-timeout",
+      { method: "PUT", body: JSON.stringify({ hitl_timeout: seconds }) },
+    ),
 
   // --- Global tool bindings (W5) ---
   listToolBindings: () =>
