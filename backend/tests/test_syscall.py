@@ -503,6 +503,227 @@ class TestSyscallHandler:
         assert result.allowed is True
         assert asked == ["c1"]
 
+    def _delegated_config(self, caps: list, **overrides) -> AgentConfig:
+        return AgentConfig(
+            id="test-agent",
+            name="Test Agent",
+            model=ModelConfig(provider_id="test-provider", name="test-model"),
+            capabilities=[CapabilityGrant(name=c, require_approval=True) for c in caps],
+            autonomy_mode="delegated",
+            **overrides,
+        )
+
+    async def test_delegated_routine_call_skips_prompt(self, db, workspace, monkeypatch):
+        """A gated workspace-write call proceeds without a prompt under
+        delegated autonomy — the routine class."""
+        registry.register(
+            CapabilityDef(
+                name="routine_write",
+                kind="tool",
+                effects=frozenset({"workspace_write"}),
+                description="Routine write",
+                parameters_schema={"type": "object", "properties": {}},
+                require_approval=True,
+                egress=False,
+            )
+        )
+
+        async def fake_execute(**kwargs):
+            return {"ok": True}
+
+        registry.get("routine_write").execute = fake_execute
+
+        handler = SyscallHandler(db=db, workspace_path=workspace)
+        asked: list[str] = []
+
+        async def unexpected_approval(*, call, **kwargs):
+            asked.append(call.id)
+            return "approved"
+
+        monkeypatch.setattr(handler, "_await_approval", unexpected_approval)
+        agent_config = self._delegated_config(["routine_write"])
+
+        result = await handler.mediate(
+            call=ToolCall(id="c1", name="routine_write", args={}),
+            session=_make_session("contact-1"),
+            agent_config=agent_config,
+            run_id="run-delegated-routine",
+        )
+
+        assert result.allowed is True
+        assert result.output == {"ok": True}
+        assert asked == []
+
+    async def test_delegated_mandatory_egress_still_prompts(self, db, workspace, monkeypatch):
+        """Egress calls are mandatory under delegated — yolo_mode cannot
+        bypass the operator decision."""
+
+        async def fake_web_search(**kwargs):
+            return {"results": []}
+
+        monkeypatch.setattr(registry.get("web_search"), "execute", fake_web_search)
+
+        handler = SyscallHandler(db=db, workspace_path=workspace)
+        asked: list[str] = []
+
+        async def fake_approval(*, call, **kwargs):
+            asked.append(call.id)
+            return "approved"
+
+        monkeypatch.setattr(handler, "_await_approval", fake_approval)
+        agent_config = AgentConfig(
+            id="test-agent",
+            name="Test Agent",
+            model=ModelConfig(provider_id="test-provider", name="test-model"),
+            capabilities=[CapabilityGrant(name="web_search", require_approval=True)],
+            autonomy_mode="delegated",
+            yolo_mode=True,
+        )
+
+        result = await handler.mediate(
+            call=ToolCall(id="c1", name="web_search", args={"query": "x"}),
+            session=_make_session("contact-1"),
+            agent_config=agent_config,
+            run_id="run-delegated-mandatory",
+        )
+
+        assert result.allowed is True
+        assert asked == ["c1"]
+
+    async def test_delegated_mandatory_without_approval_flag_still_prompts(
+        self, db, workspace, monkeypatch
+    ):
+        """run_subagent-style calls (mutating effects, require_approval=False)
+        are mandatory under delegated — the gate creates the prompt itself."""
+        registry.register(
+            CapabilityDef(
+                name="opaque_mutating",
+                kind="tool",
+                effects=frozenset({"external_write"}),
+                description="Mutating, no approval flag",
+                parameters_schema={"type": "object", "properties": {}},
+                require_approval=False,
+                egress=False,
+            )
+        )
+
+        async def fake_execute(**kwargs):
+            return {"ok": True}
+
+        registry.get("opaque_mutating").execute = fake_execute
+
+        handler = SyscallHandler(db=db, workspace_path=workspace)
+        asked: list[str] = []
+
+        async def fake_approval(*, call, **kwargs):
+            asked.append(call.id)
+            return "approved"
+
+        monkeypatch.setattr(handler, "_await_approval", fake_approval)
+        agent_config = AgentConfig(
+            id="test-agent",
+            name="Test Agent",
+            model=ModelConfig(provider_id="test-provider", name="test-model"),
+            capabilities=[CapabilityGrant(name="opaque_mutating")],
+            autonomy_mode="delegated",
+        )
+
+        result = await handler.mediate(
+            call=ToolCall(id="c1", name="opaque_mutating", args={}),
+            session=_make_session("contact-1"),
+            agent_config=agent_config,
+            run_id="run-delegated-opaque",
+        )
+
+        assert result.allowed is True
+        assert asked == ["c1"]
+
+    async def test_delegated_mandatory_session_allowlist_cannot_bypass(
+        self, db, workspace, monkeypatch
+    ):
+        """A remembered session grant must not release a mandatory call —
+        only an explicit decision on that exact pending approval does."""
+        from agentos.syscall.approval_registry import approval_registry
+
+        approval_registry.remember_approval("test-session-id", "web_search", {"query": "x"})
+        try:
+
+            async def fake_web_search(**kwargs):
+                return {"results": []}
+
+            monkeypatch.setattr(registry.get("web_search"), "execute", fake_web_search)
+
+            handler = SyscallHandler(db=db, workspace_path=workspace)
+            asked: list[str] = []
+
+            async def fake_approval(*, call, **kwargs):
+                asked.append(call.id)
+                return "approved"
+
+            monkeypatch.setattr(handler, "_await_approval", fake_approval)
+            agent_config = AgentConfig(
+                id="test-agent",
+                name="Test Agent",
+                model=ModelConfig(provider_id="test-provider", name="test-model"),
+                capabilities=[CapabilityGrant(name="web_search", require_approval=True)],
+                autonomy_mode="delegated",
+            )
+
+            result = await handler.mediate(
+                call=ToolCall(id="c1", name="web_search", args={"query": "x"}),
+                session=_make_session("contact-1"),
+                agent_config=agent_config,
+                run_id="run-delegated-allowlist",
+            )
+
+            assert result.allowed is True
+            assert asked == ["c1"]
+        finally:
+            approval_registry.clear_session("test-session-id")
+
+    async def test_delegated_mandatory_test_run_records_test_decision(
+        self, db, workspace, monkeypatch
+    ):
+        """A headless test run cannot park on a mandatory prompt — the gate
+        records an honest approved/test ApprovalRequest instead."""
+        from sqlalchemy import select
+
+        from agentos.models.approval import ApprovalRequest
+
+        async def fake_web_search(**kwargs):
+            return {"results": []}
+
+        monkeypatch.setattr(registry.get("web_search"), "execute", fake_web_search)
+
+        handler = SyscallHandler(db=db, workspace_path=workspace)
+        handler._is_test_run = True
+
+        async def unexpected_approval(*, call, **kwargs):
+            raise AssertionError("mandatory gate must not park a test run")
+
+        monkeypatch.setattr(handler, "_await_approval", unexpected_approval)
+        agent_config = AgentConfig(
+            id="test-agent",
+            name="Test Agent",
+            model=ModelConfig(provider_id="test-provider", name="test-model"),
+            capabilities=[CapabilityGrant(name="web_search", require_approval=True)],
+            autonomy_mode="delegated",
+        )
+
+        result = await handler.mediate(
+            call=ToolCall(id="c1", name="web_search", args={"query": "x"}),
+            session=_make_session("contact-1"),
+            agent_config=agent_config,
+            run_id="run-delegated-test",
+        )
+
+        assert result.allowed is True
+        rows = (await db.execute(select(ApprovalRequest))).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].status == "approved"
+        assert rows[0].decided_by == "test"
+        assert rows[0].capability_name == "web_search"
+
     async def test_audit_record_written(self, db, workspace):
         from sqlalchemy import select
 
