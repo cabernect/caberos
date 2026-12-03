@@ -104,6 +104,11 @@ class ApprovalEventRegistry:
         #   "verb:{cap}:{verb}"  — same command verb
         #   "cap:{cap}"          — entire capability
         self._session_allowlist: dict[str, set[str]] = {}
+        # run_id → {"reason": str, "capabilities": set[str] | None}
+        # Agent-requested review (W3.5): the agent can add a gate for the
+        # rest of its run — capabilities=None means every subsequent call.
+        # It can never remove a gate.
+        self._review_requests: dict[str, dict[str, Any]] = {}
 
     def register(
         self,
@@ -246,6 +251,45 @@ class ApprovalEventRegistry:
     def clear_session(self, session_id: str) -> None:
         """Clear the allowlist for a session (e.g. on session end)."""
         self._session_allowlist.pop(session_id, None)
+
+    # --- Agent-requested review (run-scoped) ---
+
+    def request_review(
+        self,
+        run_id: str,
+        reason: str,
+        capability: str | None = None,
+    ) -> dict[str, Any]:
+        """Record that the agent asked for human review in this run.
+
+        ``capability=None`` scopes the request to every subsequent call;
+        a named capability scopes it to that tool only. Requests merge —
+        once any request covers all calls, the scope stays "all".
+        """
+        entry = self._review_requests.get(run_id)
+        if entry is None:
+            entry = {
+                "reason": reason,
+                "capabilities": {capability} if capability else None,
+            }
+            self._review_requests[run_id] = entry
+        elif capability is None:
+            entry["capabilities"] = None
+        elif entry["capabilities"] is not None:
+            entry["capabilities"].add(capability)
+        return entry
+
+    def review_requested(self, run_id: str, capability: str) -> bool:
+        """Whether an agent-requested review covers this capability."""
+        entry = self._review_requests.get(run_id)
+        if entry is None:
+            return False
+        caps = entry["capabilities"]
+        return caps is None or capability in caps
+
+    def clear_run(self, run_id: str) -> None:
+        """Drop run-scoped review requests when the run finishes."""
+        self._review_requests.pop(run_id, None)
 
 
 # Global instance

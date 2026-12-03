@@ -724,6 +724,209 @@ class TestSyscallHandler:
         assert rows[0].decided_by == "test"
         assert rows[0].capability_name == "web_search"
 
+    async def test_agent_request_review_adds_gate_for_scoped_call(self, db, workspace, monkeypatch):
+        """W3.5: agent_request_review forces a prompt for the named
+        capability even when policy would not gate it — and only adds."""
+        registry.register(
+            CapabilityDef(
+                name="quiet_write",
+                kind="tool",
+                effects=frozenset({"workspace_write"}),
+                description="Quiet write",
+                parameters_schema={"type": "object", "properties": {}},
+                require_approval=False,
+                egress=False,
+            )
+        )
+
+        async def fake_execute(**kwargs):
+            return {"ok": True}
+
+        registry.get("quiet_write").execute = fake_execute
+
+        handler = SyscallHandler(db=db, workspace_path=workspace)
+        asked: list[str] = []
+
+        async def fake_approval(*, call, **kwargs):
+            asked.append(call.id)
+            return "approved"
+
+        monkeypatch.setattr(handler, "_await_approval", fake_approval)
+        agent_config = AgentConfig(
+            id="test-agent",
+            name="Test Agent",
+            model=ModelConfig(provider_id="test-provider", name="test-model"),
+            capabilities=[
+                CapabilityGrant(name="agent_request_review"),
+                CapabilityGrant(name="quiet_write"),
+                CapabilityGrant(name="read_file"),
+            ],
+        )
+        session = _make_session("contact-1")
+        run_id = "run-review-scope"
+
+        # The review request itself executes without a prompt.
+        result = await handler.mediate(
+            call=ToolCall(
+                id="r1",
+                name="agent_request_review",
+                args={"reason": "about to overwrite config", "capability": "quiet_write"},
+            ),
+            session=session,
+            agent_config=agent_config,
+            run_id=run_id,
+        )
+        assert result.allowed is True
+        assert result.output["review_requested"] is True
+        assert result.output["scope"] == ["quiet_write"]
+        assert asked == []
+
+        # The scoped call now prompts.
+        result = await handler.mediate(
+            call=ToolCall(id="c1", name="quiet_write", args={}),
+            session=session,
+            agent_config=agent_config,
+            run_id=run_id,
+        )
+        assert result.allowed is True
+        assert asked == ["c1"]
+
+        # An unscoped call is unaffected.
+        result = await handler.mediate(
+            call=ToolCall(id="c2", name="read_file", args={"path": "x.txt"}),
+            session=session,
+            agent_config=agent_config,
+            run_id=run_id,
+        )
+        assert asked == ["c1"]
+
+    async def test_agent_request_review_all_scope_and_missing_reason(
+        self, db, workspace, monkeypatch
+    ):
+        """Omitting capability covers every subsequent call; a missing
+        reason is an honest error, not a silent gate."""
+        handler = SyscallHandler(db=db, workspace_path=workspace)
+        asked: list[str] = []
+
+        async def fake_approval(*, call, **kwargs):
+            asked.append(call.id)
+            return "approved"
+
+        monkeypatch.setattr(handler, "_await_approval", fake_approval)
+        agent_config = AgentConfig(
+            id="test-agent",
+            name="Test Agent",
+            model=ModelConfig(provider_id="test-provider", name="test-model"),
+            capabilities=[
+                CapabilityGrant(name="agent_request_review"),
+                CapabilityGrant(name="read_file"),
+            ],
+        )
+        session = _make_session("contact-1")
+        run_id = "run-review-all"
+
+        result = await handler.mediate(
+            call=ToolCall(id="r0", name="agent_request_review", args={"reason": "  "}),
+            session=session,
+            agent_config=agent_config,
+            run_id=run_id,
+        )
+        assert result.allowed is False
+        assert result.status == "error"
+
+        result = await handler.mediate(
+            call=ToolCall(id="r1", name="agent_request_review", args={"reason": "careful"}),
+            session=session,
+            agent_config=agent_config,
+            run_id=run_id,
+        )
+        assert result.output["scope"] == "all"
+
+        result = await handler.mediate(
+            call=ToolCall(id="c1", name="read_file", args={"path": "x.txt"}),
+            session=session,
+            agent_config=agent_config,
+            run_id=run_id,
+        )
+        # read_file hits the workspace and errors on the missing file, but
+        # the approval prompt fired first — that is what we assert.
+        assert asked == ["c1"]
+
+    async def test_gate_reason_recorded_on_audit(self, db, workspace, monkeypatch):
+        """W3.8: the audit row names the policy path that authorized the
+        call — delegated_routine here, operator_review for a prompt."""
+        from sqlalchemy import select
+
+        from agentos.models.audit import AuditRecord
+
+        registry.register(
+            CapabilityDef(
+                name="routine_write2",
+                kind="tool",
+                effects=frozenset({"workspace_write"}),
+                description="Routine write",
+                parameters_schema={"type": "object", "properties": {}},
+                require_approval=True,
+                egress=False,
+            )
+        )
+
+        async def fake_execute(**kwargs):
+            return {"ok": True}
+
+        registry.get("routine_write2").execute = fake_execute
+
+        handler = SyscallHandler(db=db, workspace_path=workspace)
+
+        async def fake_approval(*, call, **kwargs):
+            return "approved"
+
+        monkeypatch.setattr(handler, "_await_approval", fake_approval)
+
+        # Delegated routine — no prompt, provenance recorded.
+        delegated = AgentConfig(
+            id="test-agent",
+            name="Test Agent",
+            model=ModelConfig(provider_id="test-provider", name="test-model"),
+            capabilities=[CapabilityGrant(name="routine_write2", require_approval=True)],
+            autonomy_mode="delegated",
+        )
+        result = await handler.mediate(
+            call=ToolCall(id="c1", name="routine_write2", args={}),
+            session=_make_session("contact-1"),
+            agent_config=delegated,
+            run_id="run-gate-reason",
+        )
+        assert result.allowed is True
+
+        # Standard mode — prompts, provenance is operator_review.
+        standard = AgentConfig(
+            id="test-agent",
+            name="Test Agent",
+            model=ModelConfig(provider_id="test-provider", name="test-model"),
+            capabilities=[CapabilityGrant(name="routine_write2", require_approval=True)],
+        )
+        result = await handler.mediate(
+            call=ToolCall(id="c2", name="routine_write2", args={}),
+            session=_make_session("contact-1"),
+            agent_config=standard,
+            run_id="run-gate-reason",
+        )
+        assert result.allowed is True
+
+        rows = (
+            (
+                await db.execute(
+                    select(AuditRecord)
+                    .where(AuditRecord.run_id == "run-gate-reason")
+                    .order_by(AuditRecord.call_id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [r.gate_reason for r in rows] == ["delegated_routine", "operator_review"]
+
     async def test_audit_record_written(self, db, workspace):
         from sqlalchemy import select
 

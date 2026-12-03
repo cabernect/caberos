@@ -273,6 +273,9 @@ class SyscallHandler:
         # None (all tools), which carries require_approval itself.
         grant = _grant_for(agent_config, call.name, server_id)
         needs_approval = grant.require_approval if grant else cap.require_approval
+        # W3.8: policy provenance recorded on the audit row — which gate
+        # path authorized or denied this call. None = no gate applied.
+        gate_reason: str | None = None
         if needs_approval and self.restrictions is not None:
             await _arrive(False)
             return await self._deny(
@@ -288,6 +291,11 @@ class SyscallHandler:
         # flag also covers the agent's sub-agent calls.
         delegated = getattr(agent_config, "autonomy_mode", "standard") == "delegated"
         mandatory_gate = delegated and _requires_mandatory_review(cap)
+        # W3.5: an agent-requested review adds a gate for covered calls —
+        # it can never remove one, and the review tool itself is exempt.
+        agent_review = call.name != "agent_request_review" and (
+            approval_registry.review_requested(run_id, call.name)
+        )
         if mandatory_gate:
             # Delegated mandatory review — fires for every mandatory-effects
             # or egress call even when the grant did not set
@@ -310,7 +318,9 @@ class SyscallHandler:
                         "denied by channel approval policy (deny)",
                         start,
                         sub_agent_id,
+                        gate_reason="channel_deny",
                     )
+            gate_reason = "delegated_mandatory"
             if getattr(self, "_is_test_run", False):
                 # Headless test run — nobody can answer. Record an honest
                 # test-attributed approval as evidence instead of parking
@@ -336,8 +346,9 @@ class SyscallHandler:
                         approval_result,
                         start,
                         sub_agent_id,
+                        gate_reason="delegated_mandatory",
                     )
-        elif needs_approval and delegated:
+        elif needs_approval and delegated and not agent_review:
             # Delegated routine call — proceeds without a prompt inside the
             # delegated scope. A channel "deny" policy is still a hard
             # prohibition and denies here too.
@@ -354,8 +365,10 @@ class SyscallHandler:
                         "denied by channel approval policy (deny)",
                         start,
                         sub_agent_id,
+                        gate_reason="channel_deny",
                     )
-        elif needs_approval and not (
+            gate_reason = "delegated_routine"
+        elif (needs_approval or agent_review) and not (
             settings.yolo_mode or getattr(agent_config, "yolo_mode", False)
         ):
             # External channel sessions use a configurable approval policy
@@ -372,7 +385,9 @@ class SyscallHandler:
                 ):
                     # auto_approve policy, or the operator's session
                     # allowlist covers this call — skip the prompt.
-                    pass
+                    gate_reason = (
+                        "channel_auto_approve" if policy == "auto_approve" else "session_allowlist"
+                    )
                 elif policy == "deny":
                     await _arrive(False)
                     return await self._deny(
@@ -382,9 +397,13 @@ class SyscallHandler:
                         "denied by channel approval policy (deny)",
                         start,
                         sub_agent_id,
+                        gate_reason="channel_deny",
                     )
                 elif policy == "operator":
                     # Create a pending approval for the dashboard operator
+                    gate_reason = (
+                        "agent_review" if agent_review and not needs_approval else "operator_review"
+                    )
                     approval_result = await self._await_approval(
                         call=call,
                         run_id=run_id,
@@ -403,6 +422,7 @@ class SyscallHandler:
                             approval_result,
                             start,
                             sub_agent_id,
+                            gate_reason=gate_reason,
                         )
                 else:
                     # Unknown or missing policy — default to deny for safety
@@ -414,23 +434,27 @@ class SyscallHandler:
                         "denied by channel approval policy (default: deny)",
                         start,
                         sub_agent_id,
+                        gate_reason="channel_deny",
                     )
             # Check session-scoped allowlist first — if the operator previously
             # approved this exact capability+args with "remember for this session",
             # skip the approval gate.
             elif approval_registry.is_session_approved(session.id, call.name, call.args):
-                pass  # Auto-approved for this session
+                gate_reason = "session_allowlist"
             elif call.name in getattr(self, "_schedule_auto_approve", ()):
                 # W8: a schedule may pre-approve capabilities inside the agent
                 # ceiling — the permission check above already ran; only the
                 # operator prompt is skipped.
-                pass
+                gate_reason = "schedule_auto_approve"
             elif getattr(self, "_is_test_run", False):
                 # Scripted test runs are headless — an approval prompt would
                 # park the run forever. Auto-approve (the ceiling check above
                 # still applies) and keep going.
-                pass
+                gate_reason = "test_run"
             else:
+                gate_reason = (
+                    "agent_review" if agent_review and not needs_approval else "operator_review"
+                )
                 approval_result = await self._await_approval(
                     call=call,
                     run_id=run_id,
@@ -451,8 +475,12 @@ class SyscallHandler:
                         approval_result,
                         start,
                         sub_agent_id,
+                        gate_reason=gate_reason,
                     )
                 # Approved — continue to execution
+        elif needs_approval or agent_review:
+            # yolo_mode (global or per-agent) skipped every prompt above.
+            gate_reason = "yolo_bypass"
 
         await _arrive(True)
 
@@ -462,6 +490,14 @@ class SyscallHandler:
         if call.name == "agent_ask_user":
             return await self._handle_elicitation(
                 run_id, call, agent_config, session, start, sub_agent_id
+            )
+
+        # 5c. Agent-requested review — records a run-scoped gate for covered
+        # capabilities. It has no execute function; it only ever ADDS a
+        # prompt, never removes one.
+        if call.name == "agent_request_review":
+            return await self._handle_review_request(
+                run_id, call, agent_config, start, sub_agent_id
             )
 
         # 6. Handle MCP tool calls — resolve binding, inject credentials, forward
@@ -475,6 +511,7 @@ class SyscallHandler:
                 subject_contact_id=subject_contact_id,
                 start=start,
                 sub_agent_id=sub_agent_id,
+                gate_reason=gate_reason,
             )
 
         # 7. Execute under timeout
@@ -626,6 +663,7 @@ class SyscallHandler:
                 allowed=True,
                 outcome="ok",
                 denied_reason=None,
+                gate_reason=gate_reason,
                 cost=0.0,
                 latency_ms=elapsed,
                 args=json.dumps(call.args),
@@ -652,6 +690,7 @@ class SyscallHandler:
                 outcome="interrupted",
                 start=start,
                 sub_agent_id=sub_agent_id,
+                gate_reason=gate_reason,
             )
             raise
         except Exception as e:
@@ -668,6 +707,7 @@ class SyscallHandler:
                 allowed=False,
                 outcome=status,
                 denied_reason=f"execution error: {e}",
+                gate_reason=gate_reason,
                 cost=0.0,
                 latency_ms=elapsed,
                 args=json.dumps(call.args),
@@ -692,6 +732,7 @@ class SyscallHandler:
         subject_contact_id: str | None,
         start: float,
         sub_agent_id: str | None,
+        gate_reason: str | None = None,
     ) -> SyscallResult:
         """Execute an MCP tool call — resolve binding, inject creds, forward."""
         import json as _json
@@ -783,6 +824,7 @@ class SyscallHandler:
                 allowed=True,
                 outcome="ok",
                 denied_reason=None,
+                gate_reason=gate_reason,
                 cost=0.0,
                 latency_ms=elapsed,
                 args=json.dumps(call.args),
@@ -806,6 +848,7 @@ class SyscallHandler:
                 outcome="interrupted",
                 start=start,
                 sub_agent_id=sub_agent_id,
+                gate_reason=gate_reason,
             )
             raise
         except Exception as e:
@@ -823,6 +866,7 @@ class SyscallHandler:
                 allowed=False,
                 outcome=status,
                 denied_reason=f"MCP tool error: {e}",
+                gate_reason=gate_reason,
                 cost=0.0,
                 latency_ms=elapsed,
                 args=json.dumps(call.args),
@@ -997,6 +1041,7 @@ class SyscallHandler:
         decision: str,
         start: float,
         sub_agent_id: str | None = None,
+        gate_reason: str | None = None,
     ) -> SyscallResult:
         """Deny a gated call with an audit outcome matching the decision.
 
@@ -1025,6 +1070,7 @@ class SyscallHandler:
             allowed=False,
             outcome=outcome,
             denied_reason=reason,
+            gate_reason=gate_reason,
             cost=0.0,
             latency_ms=elapsed,
             args=json.dumps(call.args),
@@ -1047,6 +1093,7 @@ class SyscallHandler:
         reason: str,
         start: float,
         sub_agent_id: str | None = None,
+        gate_reason: str | None = None,
     ) -> SyscallResult:
         elapsed = int((time.monotonic() - start) * 1000)
         audit = AuditRecord(
@@ -1059,6 +1106,7 @@ class SyscallHandler:
             allowed=False,
             outcome="denied",
             denied_reason=reason,
+            gate_reason=gate_reason,
             cost=0.0,
             latency_ms=elapsed,
             args=json.dumps(call.args),
@@ -1083,6 +1131,7 @@ class SyscallHandler:
         outcome: str,
         start: float,
         sub_agent_id: str | None = None,
+        gate_reason: str | None = None,
     ) -> None:
         """Write an audit row for a call that ended without a result.
 
@@ -1102,6 +1151,7 @@ class SyscallHandler:
                 allowed=False,
                 outcome=outcome,
                 denied_reason=None,
+                gate_reason=gate_reason,
                 cost=0.0,
                 latency_ms=elapsed,
                 args=json.dumps(call.args),
@@ -1382,6 +1432,56 @@ class SyscallHandler:
                     await result_emit
 
         return decision
+
+    async def _handle_review_request(
+        self,
+        run_id: str,
+        call: ToolCall,
+        agent_config: AgentConfig,
+        start: float,
+        sub_agent_id: str | None,
+    ) -> SyscallResult:
+        """Record an agent-requested review gate for this run (W3.5).
+
+        The request only ever ADDS prompts for covered capabilities — it
+        cannot remove a gate. Scoped to the run; cleared when the run
+        finishes.
+        """
+        reason = str(call.args.get("reason") or "").strip()
+        raw_cap = call.args.get("capability")
+        capability = (str(raw_cap).strip() or None) if raw_cap else None
+        if not reason:
+            return SyscallResult(
+                allowed=False,
+                status="error",
+                denied_reason="agent_request_review requires a non-empty reason",
+                latency_ms=int((time.monotonic() - start) * 1000),
+            )
+
+        entry = approval_registry.request_review(run_id, reason, capability)
+        elapsed = int((time.monotonic() - start) * 1000)
+        output = {
+            "review_requested": True,
+            "reason": reason,
+            "scope": "all" if entry["capabilities"] is None else sorted(entry["capabilities"]),
+        }
+        audit = AuditRecord(
+            id=str(uuid.uuid4()),
+            run_id=run_id,
+            agent_id=agent_config.id,
+            sub_agent_id=sub_agent_id,
+            call_id=call.id,
+            capability_name=call.name,
+            allowed=True,
+            outcome="ok",
+            denied_reason=None,
+            cost=0.0,
+            latency_ms=elapsed,
+            args=json.dumps(call.args),
+            result=json.dumps(output),
+        )
+        await self._write_audit(audit)
+        return SyscallResult(output=output, latency_ms=elapsed, audit_id=audit.id)
 
     async def _handle_elicitation(
         self,

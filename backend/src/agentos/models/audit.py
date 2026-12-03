@@ -43,6 +43,12 @@ class AuditRecord(Base, IdMixin):
     # Capability effects snapshot at execution time (registry effects). NULL =
     # unknown (legacy rows) — history is never re-labelled from the registry.
     effects: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # Policy provenance (v0.2.7/W3.8): which gate path authorized or denied
+    # the call — e.g. delegated_routine, delegated_mandatory, operator_review,
+    # session_allowlist, schedule_auto_approve, channel_auto_approve,
+    # channel_deny, test_run, yolo_bypass, agent_review. NULL = no gate
+    # applied or legacy row.
+    gate_reason: Mapped[str | None] = mapped_column(String(50), nullable=True)
     # NULL on legacy rows (additive column, never backfilled); new rows get
     # real UTC. `created_at` landed late — older audits have no timestamp.
     created_at: Mapped[datetime | None] = mapped_column(

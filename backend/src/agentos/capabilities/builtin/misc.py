@@ -60,6 +60,44 @@ def register() -> None:
         )
     )
 
+    # --- Agent-requested review ---
+
+    registry.register(
+        CapabilityDef(
+            name="agent_request_review",
+            effects=frozenset({"read"}),
+            kind="tool",
+            description=(
+                "Ask the operator to review your next actions before they run. "
+                "Use this when a planned step is sensitive or irreversible even "
+                "if policy would not normally prompt — e.g. before a large "
+                "delete, an external post, or anything you are unsure about. "
+                "It only ADDS a review gate; it can never remove one. "
+                "Omit 'capability' to require review of every subsequent call "
+                "in this run, or name one capability to scope the request."
+            ),
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "reason": {
+                        "type": "string",
+                        "description": "Why review is needed — shown to the operator.",
+                    },
+                    "capability": {
+                        "type": "string",
+                        "description": "Optional capability name to scope the "
+                        "review request to. Omit to cover all subsequent calls.",
+                    },
+                },
+                "required": ["reason"],
+            },
+            egress=False,
+            require_approval=False,
+            subject_scoped=False,
+            execute=None,  # intercepted by mediator — never called directly
+        )
+    )
+
     # --- Utility ---
 
     registry.register(

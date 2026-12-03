@@ -285,6 +285,8 @@ class SQLiteBackend(DatabaseBackend):
             ("approval_requests", "deadline_at", "DATETIME"),
             ("elicitation_requests", "wait_policy", "TEXT"),
             ("elicitation_requests", "deadline_at", "DATETIME"),
+            # v0.2.7/W3.8 policy provenance — NULL on legacy rows.
+            ("audit_records", "gate_reason", "TEXT"),
         ]
         for table, column, col_type in patches:
             if not await self.column_exists(conn, table, column):
