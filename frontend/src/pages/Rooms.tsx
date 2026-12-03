@@ -22,7 +22,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 import type { Agent, Room, RoomFile, RoomInvocation, RoomMessage, SkillInfo } from "@/lib/types";
 import type { ActiveElicitation } from "@/pages/conversation/types";
 import {
@@ -670,15 +670,20 @@ export function Rooms() {
   const respondElicitation = async (invocationId: string, elicitation: ActiveElicitation, response: string) => {
     try {
       await api.respondToElicitation(elicitation.id, response);
-      setStreams((current) => {
-        const next = new Map(current);
-        const prev = next.get(invocationId);
-        if (prev) next.set(invocationId, resolveRoomQuestion(prev, elicitation.id));
-        return next;
-      });
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Couldn't send answer");
+      // 409 = the question already reached a terminal state elsewhere —
+      // resolve the local card instead of leaving a dead prompt up.
+      if (!(e instanceof ApiError && e.status === 409)) {
+        setError(e instanceof Error ? e.message : "Couldn't send answer");
+        return;
+      }
     }
+    setStreams((current) => {
+      const next = new Map(current);
+      const prev = next.get(invocationId);
+      if (prev) next.set(invocationId, resolveRoomQuestion(prev, elicitation.id));
+      return next;
+    });
   };
 
   const availableAgents = useMemo(() => {
@@ -2360,6 +2365,11 @@ function RoomElicitation({
       }}
       className="mt-3 rounded-md border border-warning/40 bg-warning-tint p-3">
       <div className="text-[13px] font-medium text-ink">{elicitation.question}</div>
+      {elicitation.deadlineAt && (
+        <div className="mt-1 text-[11px] text-ink-3">
+          Expires {new Date(elicitation.deadlineAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} if unanswered
+        </div>
+      )}
       {options.length > 0 && (
         <div className="mt-2 flex flex-wrap gap-2">
           {options.map((option) => (
