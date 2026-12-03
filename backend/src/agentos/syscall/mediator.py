@@ -42,6 +42,7 @@ from .approval_registry import approval_registry
 from .decision_lifecycle import (
     SYSTEM_STOP,
     SYSTEM_TIMEOUT,
+    reminder_offsets,
     resolve_approval,
     snapshot_wait_policy,
 )
@@ -753,6 +754,57 @@ class SyscallHandler:
                 status=status,
             )
 
+    def _schedule_decision_reminders(
+        self,
+        pending_event: asyncio.Event,
+        offsets: list[float],
+        *,
+        notification_type: str,
+        title: str,
+        message: str,
+        action_path: str,
+        entity_id: str,
+        agent_id: str,
+    ) -> asyncio.Task | None:
+        """Bounded re-notifications while a decision waits (W1.6).
+
+        At most ``len(offsets)`` reminders, each on its own session; the
+        caller cancels the task the moment the decision resolves, so a
+        resolved wait never emits a stale reminder.
+        """
+        if not offsets:
+            return None
+
+        async def _loop() -> None:
+            from ..db import async_session_factory
+
+            elapsed = 0.0
+            for offset in offsets:
+                await asyncio.sleep(offset - elapsed)
+                elapsed = offset
+                if pending_event.is_set():
+                    return
+                try:
+                    async with async_session_factory() as remind_session:
+                        await create_notification(
+                            remind_session,
+                            notification_type=notification_type,
+                            severity="warning",
+                            title=title,
+                            message=message,
+                            action_path=action_path,
+                            entity_id=entity_id,
+                            entity_type="run",
+                            agent_id=agent_id,
+                        )
+                        await remind_session.commit()
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Failed to persist %s notification", notification_type
+                    )
+
+        return asyncio.create_task(_loop())
+
     async def _persist_decision(
         self,
         approval_id: str,
@@ -1061,8 +1113,20 @@ class SyscallHandler:
 
         # Block until the operator decides. Timeout expires the wait — it is
         # never a rejection and never becomes consent. Stop cancels it.
+        # Long waits get bounded re-notifications so an absent operator is
+        # surfaced again before the deadline, never silently timed out.
         timeout = settings.hitl_timeout
         timed_out = False
+        reminder_task = self._schedule_decision_reminders(
+            pending.event,
+            reminder_offsets(timeout) if timeout > 0 else [],
+            notification_type="approval_reminder",
+            title="Approval still waiting",
+            message=(f"Approval for `{call.name}` is still waiting for your decision."),
+            action_path=f"/agents/{agent_config.id}/chat?session={session_id}",
+            entity_id=run_id,
+            agent_id=agent_config.id,
+        )
         try:
             if timeout > 0:
                 await asyncio.wait_for(pending.event.wait(), timeout=timeout)
@@ -1122,6 +1186,9 @@ class SyscallHandler:
             await self._persist_decision(approval_id, status="cancelled", decided_by=SYSTEM_STOP)
             approval_registry.cleanup(approval_id)
             raise
+        finally:
+            if reminder_task is not None:
+                reminder_task.cancel()
 
         # Read the decision
         decision = pending.decision or ("expired" if timed_out else "rejected")
@@ -1312,6 +1379,16 @@ class SyscallHandler:
         # unanswered — it must never be persisted as an empty "answer".
         timeout = settings.hitl_timeout
         expired = False
+        reminder_task = self._schedule_decision_reminders(
+            pending.event,
+            reminder_offsets(timeout) if timeout > 0 else [],
+            notification_type="elicitation_reminder",
+            title="Agent still waiting for input",
+            message=question,
+            action_path=f"/agents/{agent_config.id}/chat?session={session.id}",
+            entity_id=run_id,
+            agent_id=agent_config.id,
+        )
         try:
             if timeout > 0:
                 await asyncio.wait_for(pending.event.wait(), timeout=timeout)
@@ -1345,6 +1422,9 @@ class SyscallHandler:
             )
             elicitation_registry.cleanup(elicitation_id)
             raise
+        finally:
+            if reminder_task is not None:
+                reminder_task.cancel()
 
         resolution = pending.resolution or "answered"
         response = pending.response or ""

@@ -33,6 +33,19 @@ SYSTEM_RESTART = "system_restart"
 SYSTEM_STOP = "system_stop"
 SYSTEM_TEST = "test"
 
+# Bounded reminders before a decision expires: at most two re-notifications,
+# only for waits long enough that a reminder is meaningful. Short timeouts
+# (and tests) get none — the initial notification is the only one.
+REMINDER_FRACTIONS = (0.5, 0.8)
+MIN_REMINDER_TIMEOUT_SECONDS = 120.0
+
+
+def reminder_offsets(timeout_seconds: float) -> list[float]:
+    """Seconds-from-now at which to re-notify, bounded and deterministic."""
+    if timeout_seconds < MIN_REMINDER_TIMEOUT_SECONDS:
+        return []
+    return [timeout_seconds * f for f in REMINDER_FRACTIONS]
+
 
 def snapshot_wait_policy(timeout_seconds: float | int | None) -> tuple[str, str | None, Any]:
     """Resolve the wait policy for a new decision request.
@@ -40,7 +53,9 @@ def snapshot_wait_policy(timeout_seconds: float | int | None) -> tuple[str, str 
     Returns ``(wait_policy_json, deadline_iso_or_None)``. ``timeout_seconds``
     is the effective global ``hitl_timeout``: a positive value expires the
     wait, zero/negative is the explicit legacy "wait forever" mapping —
-    never silently reinterpreted as a finite default.
+    never silently reinterpreted as a finite default. Long waits carry a
+    bounded reminder schedule so an absent operator is re-surfaced, never
+    silently timed out.
     """
     timeout = float(timeout_seconds or 0)
     if timeout > 0:
@@ -49,6 +64,7 @@ def snapshot_wait_policy(timeout_seconds: float | int | None) -> tuple[str, str 
             "action": "expire",
             "timeout_seconds": int(timeout),
             "source": "global",
+            "reminder_offsets_seconds": [int(t) for t in reminder_offsets(timeout)],
         }
         return json.dumps(policy), deadline.isoformat()
     policy = {"action": "keep_waiting", "timeout_seconds": None, "source": "global"}

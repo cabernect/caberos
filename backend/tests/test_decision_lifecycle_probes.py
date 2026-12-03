@@ -14,6 +14,7 @@ Covered defects (see docs/plans/v0.2.7/01-decision-lifecycle.md):
 """
 
 import asyncio
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -173,3 +174,28 @@ async def test_respond_to_elicitation_with_dead_waiter_is_rejected(db, monkeypat
     assert refreshed is not None
     assert refreshed.status == "pending"
     assert refreshed.response is None
+
+
+def test_reminder_offsets_bounded_and_gated():
+    """W1.6: reminders only for long waits, at most two, deterministic."""
+    from agentos.syscall.decision_lifecycle import (
+        MIN_REMINDER_TIMEOUT_SECONDS,
+        reminder_offsets,
+        snapshot_wait_policy,
+    )
+
+    assert reminder_offsets(0) == []
+    assert reminder_offsets(MIN_REMINDER_TIMEOUT_SECONDS - 1) == []
+    assert reminder_offsets(300) == [150.0, 240.0]
+
+    policy_json, deadline_iso = snapshot_wait_policy(300)
+    policy = json.loads(policy_json)
+    assert policy["action"] == "expire"
+    assert policy["reminder_offsets_seconds"] == [150, 240]
+    assert deadline_iso is not None
+
+    policy_json, deadline_iso = snapshot_wait_policy(0)
+    policy = json.loads(policy_json)
+    assert policy["action"] == "keep_waiting"
+    assert "reminder_offsets_seconds" not in policy
+    assert deadline_iso is None
