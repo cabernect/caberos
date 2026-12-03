@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { PanelLeft, PanelRight, Plus, Search, Globe, FileText, CalendarClock, Sparkles, AlertCircle, Paperclip, Loader2, MessageSquare } from "lucide-react";
-import { api, type PreviewSource } from "@/lib/api";
+import { api, ApiError, type PreviewSource } from "@/lib/api";
 import type { Agent, Citation, Provider, SessionInfo } from "@/lib/types";
 import { WorkspacePanel } from "@/components/WorkspacePanel";
 import { type SelectedModel } from "@/components/ModelPicker";
@@ -1199,17 +1199,21 @@ export function Conversation() {
       });
     }
 
-    // Add Q&A pair to chat history
+    // Add Q&A pair to chat history — tracked by stable IDs so a failed
+    // submit removes exactly these two messages, never whatever arrived
+    // in between (slice(0,-2) used to eat live stream messages).
+    const questionId = crypto.randomUUID();
+    const answerId = crypto.randomUUID();
     setMessages((prev) => [
       ...prev,
       {
-        id: crypto.randomUUID(),
+        id: questionId,
         role: "assistant",
         content: questionContent,
         created_at: new Date().toISOString(),
       },
       {
-        id: crypto.randomUUID(),
+        id: answerId,
         role: "user",
         content: response,
         created_at: new Date().toISOString(),
@@ -1218,11 +1222,19 @@ export function Conversation() {
 
     try {
       await api.respondToElicitation(el.id, response);
-    } catch {
-      // If failed, re-open the elicitation so user can retry
+    } catch (err) {
+      // 409 = the question already reached a terminal state (answered in
+      // another tab, expired, cancelled) — our answer was NOT accepted, so
+      // the optimistic pair comes out and the prompt stays closed. The SSE
+      // terminal event settles the card honestly.
+      if (err instanceof ApiError && err.status === 409) {
+        setMessages((prev) => prev.filter((m) => m.id !== questionId && m.id !== answerId));
+        return;
+      }
+      // Recoverable failure — re-open the elicitation so user can retry,
+      // removing only the optimistic Q&A pair by ID.
       setActiveElicitation(el);
-      // Remove the Q&A we just added
-      setMessages((prev) => prev.slice(0, -2));
+      setMessages((prev) => prev.filter((m) => m.id !== questionId && m.id !== answerId));
     }
   };
 
@@ -1271,6 +1283,24 @@ export function Conversation() {
       ),
     [messages],
   );
+
+  // W2.6: offer explicit continuation after a terminal non-completed run.
+  // The banner only prefills the composer — sending goes through the
+  // normal path, so continuation is a fresh run with fresh admission and
+  // session context, never a replay of the stopped call.
+  const continuableRun = useMemo(() => {
+    if (isStreaming) return null;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m.run_id && m.run_status) {
+        return ["failed", "stopped", "interrupted"].includes(m.run_status)
+          ? { runId: m.run_id, status: m.run_status }
+          : null;
+      }
+    }
+    return null;
+  }, [messages, isStreaming]);
+  const [dismissedContinueId, setDismissedContinueId] = useState<string | null>(null);
 
   // Returns success so the composer can keep the draft + tray on failure.
   const handleSend = async (
@@ -2143,6 +2173,37 @@ export function Conversation() {
             );
           }
           return (
+            <>
+            {continuableRun && dismissedContinueId !== continuableRun.runId && (
+              <div
+                className="mx-4 mb-2 flex items-center gap-2 rounded-[10px] border px-3 py-2 text-[12px]"
+                style={{ borderColor: "var(--line)", background: "var(--surface)", color: "var(--ink-2)" }}
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--warning)" }} />
+                <span className="min-w-0 flex-1">
+                  Last run {continuableRun.status} — continuing starts a <strong>new run</strong> with
+                  this conversation's context; it does not replay the stopped call.
+                </span>
+                <button
+                  onClick={() => {
+                    setDismissedContinueId(continuableRun.runId);
+                    inputBarRef.current?.prefill(
+                      `The previous run ended (${continuableRun.status}). Please continue from where it stopped.`,
+                    );
+                  }}
+                  className="shrink-0 rounded-[8px] bg-ink px-2.5 py-1 text-[12px] font-medium text-surface transition-opacity hover:opacity-85"
+                >
+                  Continue
+                </button>
+                <button
+                  onClick={() => setDismissedContinueId(continuableRun.runId)}
+                  className="shrink-0 rounded-[8px] px-2 py-1 text-[12px] text-ink-3 transition-colors hover:text-ink"
+                  aria-label="Dismiss continuation suggestion"
+                >
+                  ×
+                </button>
+              </div>
+            )}
             <ChatInputBar
               ref={inputBarRef}
               agentId={agentId || ""}
@@ -2175,6 +2236,7 @@ export function Conversation() {
               contextBreakdown={contextBreakdown}
               onCompact={handleCompact}
             />
+            </>
           );
         })()}
           </div>
