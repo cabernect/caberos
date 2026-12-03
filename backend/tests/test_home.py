@@ -16,6 +16,7 @@ from agentos.models.approval import ApprovalRequest
 from agentos.models.channel_config import ChannelConfig
 from agentos.models.contact import Contact
 from agentos.models.document import Document
+from agentos.models.elicitation import ElicitationRequest
 from agentos.models.mcp import McpServer
 from agentos.models.notification import Notification
 from agentos.models.operator import Operator
@@ -202,6 +203,72 @@ async def test_home_needs_you_verifies_pending_approval(client, seeded, db):
     items = (await client.get("/api/home")).json()["needs_you"]
     ids = {i["notification_id"] for i in items}
     assert ids == {"n-live"}
+
+
+@pytest.mark.asyncio
+async def test_home_needs_you_surfaces_read_hitl_notifications(client, seeded, db):
+    """A pending decision stays in needs_you even after its notification was
+    auto-read — e.g. the operator was watching the chat when it fired. The
+    section reflects decision state, not inbox read-marks (v0.2.7)."""
+    await _run(db, "a1", "awaiting_approval", id="run-ap", session_id="sess-1")
+    db.add(
+        ApprovalRequest(
+            id="ap-read",
+            run_id="run-ap",
+            capability_name="terminal",
+            status="pending",
+        )
+    )
+    # The notification exists but is already read (focused-entity sweep).
+    db.add(
+        Notification(
+            id="n-ap-read",
+            notification_type="approval_required",
+            severity="warning",
+            title="Approval required",
+            message="Waiting to run terminal.",
+            entity_id="run-ap",
+            agent_id="a1",
+            read=True,
+        )
+    )
+    # Pending elicitation with NO notification row at all (best-effort
+    # delivery failed) — state alone must surface it.
+    await _run(db, "a1", "awaiting_approval", id="run-el", session_id="sess-1")
+    db.add(
+        ElicitationRequest(
+            id="el-1",
+            run_id="run-el",
+            question="Tea or coffee?",
+            status="pending",
+        )
+    )
+    # Decided elicitation must not resurface.
+    await _run(db, "a1", "completed", id="run-el-done", session_id="sess-1")
+    db.add(
+        ElicitationRequest(
+            id="el-2",
+            run_id="run-el-done",
+            question="Answered already?",
+            status="answered",
+        )
+    )
+    await db.commit()
+
+    items = (await client.get("/api/home")).json()["needs_you"]
+    by_kind = {i["kind"]: i for i in items}
+    assert set(by_kind) == {"approval_required", "elicitation_required"}
+
+    ap = by_kind["approval_required"]
+    # Reuses the real (read) notification id so dismiss stays meaningful.
+    assert ap["notification_id"] == "n-ap-read"
+    assert ap["agent_name"] == "Caber"
+    assert "terminal" in ap["detail"]
+    assert ap["action_path"] == "/agents/a1/chat?session=sess-1"
+
+    el = by_kind["elicitation_required"]
+    assert el["detail"] == "Tea or coffee?"
+    assert el["title"] == "Agent needs your input"
 
 
 @pytest.mark.asyncio

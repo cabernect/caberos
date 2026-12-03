@@ -195,6 +195,9 @@ async def get_home(
         .all()
     )
     needs_you: list[NeedsYouItem] = []
+    # (run_id, kind) → count of notification items already listed, so live
+    # pending decisions can be deduped against them below.
+    covered_decisions: dict[tuple[str, str], int] = {}
     for n in unread:
         if len(needs_you) >= NEEDS_YOU_CAP:
             break
@@ -212,6 +215,100 @@ async def get_home(
                 created_at=n.created_at,
             )
         )
+        if n.entity_id and n.notification_type in (
+            "approval_required",
+            "elicitation_required",
+        ):
+            key = (n.entity_id, n.notification_type)
+            covered_decisions[key] = covered_decisions.get(key, 0) + 1
+
+    # Pending decisions are state, not inbox state: watching a run's chat
+    # auto-reads its HITL notifications, which would hide a still-pending
+    # decision from Today. Union live pending requests in, deduped per
+    # run+kind against the notification items already listed.
+    decision_rows = list(
+        (
+            await db.execute(
+                select(ApprovalRequest, Run, Agent.name)
+                .join(Run, Run.id == ApprovalRequest.run_id)
+                .join(Agent, Agent.id == Run.agent_id)
+                .where(
+                    ApprovalRequest.status == "pending",
+                    Run.is_test.is_(False),
+                    Run.trigger != "reflection",
+                )
+                .order_by(ApprovalRequest.created_at)
+            )
+        ).all()
+    ) + list(
+        (
+            await db.execute(
+                select(ElicitationRequest, Run, Agent.name)
+                .join(Run, Run.id == ElicitationRequest.run_id)
+                .join(Agent, Agent.id == Run.agent_id)
+                .where(
+                    ElicitationRequest.status == "pending",
+                    Run.is_test.is_(False),
+                    Run.trigger != "reflection",
+                )
+                .order_by(ElicitationRequest.created_at)
+            )
+        ).all()
+    )
+
+    notif_ids: dict[tuple[str, str], str] = {}
+    decision_run_ids = [run.id for _req, run, _name in decision_rows]
+    if decision_run_ids:
+        for nn in (
+            (
+                await db.execute(
+                    select(Notification)
+                    .where(
+                        Notification.entity_id.in_(decision_run_ids),
+                        Notification.notification_type.in_(
+                            ("approval_required", "elicitation_required")
+                        ),
+                    )
+                    .order_by(Notification.created_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        ):
+            if nn.entity_id:
+                notif_ids.setdefault((nn.entity_id, nn.notification_type), nn.id)
+
+    extra: list[NeedsYouItem] = []
+    for req, run, agent_name in decision_rows:
+        is_approval = isinstance(req, ApprovalRequest)
+        kind = "approval_required" if is_approval else "elicitation_required"
+        key = (run.id, kind)
+        if covered_decisions.get(key):
+            covered_decisions[key] -= 1
+            continue
+        extra.append(
+            NeedsYouItem(
+                notification_id=notif_ids.get(key, f"{kind}:{req.id}"),
+                kind=kind,
+                title="Approval required" if is_approval else "Agent needs your input",
+                detail=(
+                    f"{agent_name} is waiting to run `{req.capability_name}`."
+                    if is_approval
+                    else req.question
+                ),
+                action_path=f"/agents/{run.agent_id}/chat?session={run.session_id}",
+                agent_id=run.agent_id,
+                agent_name=agent_name,
+                created_at=req.created_at,
+            )
+        )
+
+    epoch = datetime.min.replace(tzinfo=UTC)
+    needs_you = sorted(
+        [*needs_you, *extra],
+        key=lambda i: as_utc(i.created_at or epoch),
+        reverse=True,
+    )[:NEEDS_YOU_CAP]
 
     # -- what happened ------------------------------------------------------
     # Rollup buckets are operator-local calendar days — a UTC date boundary

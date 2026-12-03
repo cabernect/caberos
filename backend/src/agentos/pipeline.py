@@ -830,10 +830,17 @@ class Pipeline:
     ) -> None:
         """Step 13: persist the assistant reply, close the Run, schedule
         the deferred session title, and commit."""
-        # Store the assistant's response
-        assistant_msg = persister.final_message(result.final_answer)
-        self.db.add(assistant_msg)
-        await self.db.flush()
+        # Store the assistant's response. Runs that end without one (e.g. an
+        # expired HITL decision) persist no synthesized row — any streamed
+        # partial content is preserved via flush_partial instead.
+        assistant_msg = (
+            persister.final_message(result.final_answer) if result.final_answer else None
+        )
+        if assistant_msg is not None:
+            self.db.add(assistant_msg)
+            await self.db.flush()
+        else:
+            await persister.flush_partial()
         from .models.source import RunSource
         from .models.web_source import WebSource
 
@@ -843,26 +850,27 @@ class Pipeline:
             .all()
         )
         for source in source_rows:
-            source.message_id = assistant_msg.id
+            source.message_id = assistant_msg.id if assistant_msg else None
         web_source_rows = (
             (await self.db.execute(select(WebSource).where(WebSource.run_id == run.id)))
             .scalars()
             .all()
         )
         for source in web_source_rows:
-            source.message_id = assistant_msg.id
+            source.message_id = assistant_msg.id if assistant_msg else None
 
         # Index in messages FTS5 (episodic — exact recall via search_history)
-        from .memory.episodic import index_message
+        if assistant_msg is not None:
+            from .memory.episodic import index_message
 
-        await index_message(
-            self.db,
-            assistant_msg.id,
-            run.id,
-            session.id,
-            agent_config.id,
-            result.final_answer,
-        )
+            await index_message(
+                self.db,
+                assistant_msg.id,
+                run.id,
+                session.id,
+                agent_config.id,
+                result.final_answer,
+            )
 
         # Close the Run
         run.status = result.status

@@ -2121,3 +2121,127 @@ async def test_restricted_cost_budget_denies_next_dispatch(db):
     assert result.status == "limit_exceeded"
     assert len(handler.calls) == 6
     assert len(model.seen_calls) == 1  # cost cap blocked the second dispatch
+
+
+@pytest.mark.asyncio
+async def test_expired_approval_stops_run(db):
+    """An unanswered approval must halt the run — the model cannot be handed
+    a denial it can route around (v0.2.7 D03 'expire safely')."""
+    config = AgentConfig(id="a1", name="A1", model=ModelConfig(provider_id="p", name="m"))
+
+    class ExpiringHandler:
+        def __init__(self):
+            self.db = db
+            self.calls: list[str] = []
+
+        async def mediate(self, call, **kwargs):
+            self.calls.append(call.id)
+            return SyscallResult(
+                output=None,
+                allowed=False,
+                status="expired",
+                denied_reason="approval expired — no decision before the deadline",
+            )
+
+    model = ScriptedModel(
+        [
+            ScriptedResponse(tool_calls=[{"id": "c1", "name": "terminal", "args": {"cmd": "ls"}}]),
+            ScriptedResponse(content="must never be reached"),
+        ]
+    )
+    handler = ExpiringHandler()
+    result = await asyncio.wait_for(
+        Harness(model=model).run(
+            agent_config=config,
+            session=None,
+            message="go",
+            syscall_handler=handler,
+            run_id=str(uuid.uuid4()),
+        ),
+        timeout=10,
+    )
+    assert result.status == "stopped"
+    assert result.error == "hitl_decision_expired"
+    assert not result.final_answer  # no synthesized reply — run just stops
+    assert handler.calls == ["c1"]
+    assert len(model.seen_calls) == 1  # no second model turn after expiry
+
+
+@pytest.mark.asyncio
+async def test_expired_elicitation_stops_run(db):
+    """Elicitations report expiry as an allowed {"expired": True} output —
+    the run must still halt instead of letting the model re-ask forever."""
+    config = AgentConfig(id="a1", name="A1", model=ModelConfig(provider_id="p", name="m"))
+
+    class ExpiringQuestion:
+        def __init__(self):
+            self.db = db
+            self.calls: list[str] = []
+
+        async def mediate(self, call, **kwargs):
+            self.calls.append(call.id)
+            return SyscallResult(
+                output={"response": None, "expired": True, "expired_reason": "timeout"},
+                allowed=True,
+            )
+
+    model = ScriptedModel(
+        [
+            ScriptedResponse(
+                tool_calls=[{"id": "q1", "name": "agent_ask_user", "args": {"question": "?"}}]
+            ),
+            ScriptedResponse(content="must never be reached"),
+        ]
+    )
+    handler = ExpiringQuestion()
+    result = await asyncio.wait_for(
+        Harness(model=model).run(
+            agent_config=config,
+            session=None,
+            message="go",
+            syscall_handler=handler,
+            run_id=str(uuid.uuid4()),
+        ),
+        timeout=10,
+    )
+    assert result.status == "stopped"
+    assert result.error == "hitl_decision_expired"
+    assert len(model.seen_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_rejected_tool_call_does_not_stop_run(db):
+    """An operator's 'no' is a decision — the run continues and the model
+    sees the denial. Only *expiry* (nobody decided) halts the run."""
+    config = AgentConfig(id="a1", name="A1", model=ModelConfig(provider_id="p", name="m"))
+
+    class DenyingHandler:
+        def __init__(self):
+            self.db = db
+
+        async def mediate(self, call, **kwargs):
+            return SyscallResult(
+                output=None,
+                allowed=False,
+                status="denied",
+                denied_reason="operator rejected the call",
+            )
+
+    model = ScriptedModel(
+        [
+            ScriptedResponse(tool_calls=[{"id": "c1", "name": "terminal", "args": {"cmd": "ls"}}]),
+            ScriptedResponse(content="understood, skipping that"),
+        ]
+    )
+    result = await asyncio.wait_for(
+        Harness(model=model).run(
+            agent_config=config,
+            session=None,
+            message="go",
+            syscall_handler=DenyingHandler(),
+            run_id=str(uuid.uuid4()),
+        ),
+        timeout=10,
+    )
+    assert result.status == "completed"
+    assert result.final_answer == "understood, skipping that"
