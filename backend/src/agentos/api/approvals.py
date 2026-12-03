@@ -78,6 +78,26 @@ async def list_approvals(
     return [ApprovalOut.from_model(a, run.agent_id) for a, run in result.all()]
 
 
+@router.get("/{approval_id}")
+async def get_approval(
+    approval_id: str,
+    operator: Operator = Depends(require_operator),
+    db: AsyncSession = Depends(get_db),
+) -> ApprovalOut:
+    """Fetch one approval — lets clients reconcile after transport errors
+    or decisions made in another tab without guessing the terminal state."""
+    result = await db.execute(
+        select(ApprovalRequest, Run)
+        .join(Run, ApprovalRequest.run_id == Run.id)
+        .where(ApprovalRequest.id == approval_id)
+    )
+    row = result.one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Approval not found")
+    approval, run = row
+    return ApprovalOut.from_model(approval, run.agent_id)
+
+
 class ApproveRequest(BaseModel):
     remember: bool = False  # if True, auto-approve for this session
     remember_scope: str = "exact"  # "exact", "same_verb", "pattern", or "capability"

@@ -25,6 +25,7 @@ export interface ToolCallData {
   approval_id?: string;
   approval_batch_id?: string;
   approval_batch_size?: number;
+  deadline_at?: string | null;
   elicitation_id?: string;
 }
 
@@ -328,7 +329,7 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
     readRememberPattern(call.capability),
   );
   const [approvalState, setApprovalState] = useState<
-    "pending" | "approved" | "rejected" | "error"
+    "pending" | "approved" | "rejected" | "expired" | "error"
   >(call.status === "pending_approval" ? "pending" : "pending");
 
   const statusConfig = {
@@ -356,6 +357,22 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
 
   const isSubagent = call.capability === "run_subagent";
 
+  // A transport error must not pretend the decision failed — the server may
+  // have committed it (or another tab decided first). Reconcile against the
+  // authoritative row before showing a retryable error.
+  const reconcileApproval = async () => {
+    if (!call.approval_id) return;
+    try {
+      const stored = await api.getApproval(call.approval_id);
+      if (stored.status === "approved") setApprovalState("approved");
+      else if (stored.status === "rejected") setApprovalState("rejected");
+      else if (stored.status === "expired") setApprovalState("expired");
+      else setApprovalState("error");
+    } catch {
+      setApprovalState("error");
+    }
+  };
+
   const approve = async (rememberFlag: boolean) => {
     if (!call.approval_id) return;
     try {
@@ -368,7 +385,7 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
       await api.approveCall(call.approval_id, rememberFlag, rememberScope, rememberPattern || undefined);
       setApprovalState("approved");
     } catch {
-      setApprovalState("error");
+      await reconcileApproval();
     }
   };
 
@@ -380,7 +397,7 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
       await api.rejectCall(call.approval_id);
       setApprovalState("rejected");
     } catch {
-      setApprovalState("error");
+      await reconcileApproval();
     }
   };
 
@@ -465,6 +482,17 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
               </div>
               <div className="mt-0.5 text-[12px] text-ink-muted">
                 The run is paused until you decide.
+                {call.deadline_at && approvalState === "pending" && (
+                  <>
+                    {" "}
+                    Expires{" "}
+                    {new Date(call.deadline_at).toLocaleTimeString([], {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}{" "}
+                    if unanswered.
+                  </>
+                )}
               </div>
               {detail && (
                 <div className="mt-2 break-all rounded-[8px] border border-line bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink-muted">
@@ -480,6 +508,7 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
                       : "Approved — executing..."
                   )}
                   {approvalState === "rejected" && "Rejected"}
+                  {approvalState === "expired" && "Expired — no decision before the deadline"}
                   {approvalState === "error" && "Error — try again"}
                 </span>
               </div>

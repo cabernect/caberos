@@ -5,6 +5,7 @@ import type {
   Agent,
   AgentVersion,
   Approval,
+  PendingElicitation,
   ArtifactRevisionInfo,
   AuditOut,
   PlatformSpendSummary,
@@ -1363,6 +1364,8 @@ export const api = {
   // Approvals
   listApprovals: (status = "pending") =>
     request<Approval[]>(`/api/approvals?status=${status}`),
+  getApproval: (id: string) =>
+    request<Approval>(`/api/approvals/${id}`),
   approveCall: (
     id: string,
     remember = false,
@@ -1383,6 +1386,8 @@ export const api = {
     }),
 
   // Elicitation
+  listElicitations: () =>
+    request<PendingElicitation[]>("/api/elicitation"),
   respondToElicitation: (id: string, response: string) =>
     request<{ status: string }>(`/api/elicitation/${id}/respond`, {
       method: "POST",

@@ -718,6 +718,7 @@ export interface ToolCallEvent {
   approval_id?: string;
   approval_batch_id?: string;
   approval_batch_size?: number;
+  deadline_at?: string | null;
 }
 
 export interface TurnCompleteEvent {
@@ -755,6 +756,18 @@ export interface Approval {
   created_at: string;
   decided_by: string | null;
   decided_at: string | null;
+  deadline_at: string | null;
+  wait_policy: Record<string, unknown> | null;
+}
+
+export interface PendingElicitation {
+  id: string;
+  run_id: string;
+  question: string;
+  options: { label: string; description?: string }[] | string[] | null;
+  status: string;
+  deadline_at: string | null;
+  wait_policy: Record<string, unknown> | null;
 }
 
 export interface HeartbeatStatus {

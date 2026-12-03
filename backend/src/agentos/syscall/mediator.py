@@ -1106,6 +1106,7 @@ class SyscallHandler:
                     "approval_id": approval_id,
                     "approval_batch_id": approval_batch.id if approval_batch else None,
                     "approval_batch_size": approval_batch.size if approval_batch else 1,
+                    "deadline_at": deadline_iso,
                 },
             )
             if hasattr(result_emit, "__await__"):
@@ -1355,6 +1356,7 @@ class SyscallHandler:
                     "question": question,
                     "options": options,
                     "multi_select": multi_select,
+                    "deadline_at": deadline_iso,
                 },
             )
             if hasattr(result_emit, "__await__"):

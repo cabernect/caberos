@@ -48,6 +48,8 @@ export interface ActiveElicitation {
   question: string;
   options: ElicitationOption[] | null;
   multiSelect: boolean;
+  /** ISO deadline — the question expires unanswered at this time. */
+  deadlineAt?: string | null;
 }
 
 interface ChatInputBarProps {
@@ -693,6 +695,14 @@ export const ChatInputBar = forwardRef<ChatInputBarHandle, ChatInputBarProps>(fu
               <Markdown>{activeElicitation.question}</Markdown>
             </div>
           </div>
+
+          {/* Wait deadline — an unanswered question expires, it is never
+              silently treated as consent. */}
+          {activeElicitation.deadlineAt && (
+            <div className="px-3 pt-2 text-[11px]" style={{ color: "var(--ink-3)" }}>
+              Expires {new Date(activeElicitation.deadlineAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} if unanswered
+            </div>
+          )}
 
           {/* Options list */}
           {activeElicitation.options && activeElicitation.options.length > 0 && (

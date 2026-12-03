@@ -481,6 +481,7 @@ export function Conversation() {
               question: data.question,
               options: data.options,
               multiSelect: data.multi_select || false,
+              deadlineAt: data.deadline_at ?? null,
             };
             // Show it in the UI only if the user is viewing this session
             if (activeSessionRef.current === sessionId) {
@@ -538,6 +539,7 @@ export function Conversation() {
             approval_id: data.approval_id,
             approval_batch_id: data.approval_batch_id,
             approval_batch_size: data.approval_batch_size,
+            deadline_at: data.deadline_at ?? null,
             elicitation_id: existing?.elicitation_id,
           };
           newToolCalls.set(data.id, toolData);
