@@ -130,6 +130,8 @@ Registered in `capabilities/builtin/` (per-domain modules; `run_subagent`/`read_
 | `search_history` | no | no | Search other sessions' summaries/messages |
 | `skills_list` / `skills_load` / `skills_read_resource` / `skills_usage` | no | no | Skill menu → load → resources → activation counts |
 | `capabilities_search` / `capabilities_load` | no | no | Progressive schema discovery: search metadata, load schemas next turn (never widens authority) |
+| `schedule_list` / `schedule_get` / `schedule_propose` | no | no | Read + validated proposal (create/update) — no mutation |
+| `schedule_create` / `schedule_update` | no | yes | Apply a proposal as a schedule; approval card renders the normalized config |
 | `artifact_create` | no | no | Tracked deliverable (docx/xlsx/pptx/pdf) from structured spec → `artifacts/` |
 | `artifact_inspect` | no | no | Reopen + validate; report structure + tracking honestly |
 | `artifact_revise` | no | no | Structured ops vs base revision; conflicts on external edits |

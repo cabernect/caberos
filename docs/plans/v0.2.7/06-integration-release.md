@@ -1,7 +1,15 @@
 # W6 - Integrated Acceptance And Release Readiness
 
-Status: planned. Depends on completed W1-W5 exits and W0 contracts.
-Owns integrated A01-A25; primary A17-A18.
+Status: in progress. W6.7 docs updated to implemented facts (README,
+CHANGELOG `[0.2.7] — Unreleased`, TECHNICAL, CONTEXT glossary, AGENTS.md,
+capabilities docs EN+VI, global-YOLO references corrected EN+VI). W6.8
+source gates run on `feat/v0.2.7` @ `e933b34`+docs: ruff check/format clean,
+pytest 2137 passed/4 skipped, eslint warnings-only, vitest 387 passed,
+`npm run build` OK, `check-version.sh` OK (all 0.2.6 — bump is a W6.9
+release-prep decision), `git diff --check` clean; website build blocked by
+local Node v22.22.3 < required 22.23.4 (locale check passed); packaged
+smoke and fresh-candidate browser pass not yet run. Depends on completed
+W1-W5 exits and W0 contracts. Owns integrated A01-A25; primary A17-A18.
 
 ## Operator Outcome
 
@@ -25,7 +33,7 @@ continuation, to future scheduled work and inspectable memory learning.
 - [ ] W6.6 Upgrade synthetic v0.2.6 SQLite/Postgres databases; initialize twice.
   Preserve existing settings/agents/approvals/room history, schedules, files,
   workspace pins and memory evidence. Confirm no automatic new agents/jobs.
-- [ ] W6.7 Update README, changelog, technical reference, glossary, agent
+- [x] W6.7 Update README, changelog, technical reference, glossary, agent
   guidance and English/Vietnamese official docs to implemented facts.
 - [ ] W6.8 Run source gates, real-browser UX/accessibility and packaged-backend
   smoke on supported hosts. Packaged GUI QA is not mandatory per the operator.

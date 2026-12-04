@@ -129,10 +129,35 @@ Global **Settings → Tools** selects implementation backends independently of
 agent grants. A binding never grants a capability or bypasses approval.
 `image_generate` and `image_edit` are egress capabilities requiring approval by
 default; generated output is tracked under the pinned workspace's `artifacts/`.
+Agents may pass optional composition arguments — `aspect_ratio`,
+`resolution`, `size`, and `quality` — which providers clamp to what each
+model supports. Options pinned on the binding (Size, Resolution, Quality,
+Format) are operator policy and take precedence over agent arguments.
 Dictation and Read Aloud are operator actions, not agent-callable capabilities.
 
 See [Workspaces, Tools, and speech](/docs/guides/workspaces-and-tools/) for
 search services, image setup, speech controls, and local terminal selection.
+
+## Conversational scheduling
+
+Agents manage the same durable scheduler used by the Schedules page through
+granted tools:
+
+| Capability | Purpose | Egress | Default approval |
+| --- | --- | --- | --- |
+| `schedule_list` | List schedules with status and next fire time. | No | No |
+| `schedule_get` | Inspect one schedule's full config and recent occurrences. | No | No |
+| `schedule_propose` | Build a validated proposal (create or update) without applying it — returns normalized config, fire-time preview, and readiness warnings. | No | No |
+| `schedule_create` | Apply a create proposal as a new schedule. | No | Yes |
+| `schedule_update` | Apply an update proposal to an existing schedule (pause, resume, retime, edit). | No | Yes |
+
+The intended flow is propose → review → confirm: `schedule_propose` is
+read-only and returns the exact normalized configuration; `schedule_create`/
+`schedule_update` require approval and render that proposal on the approval
+card before anything is activated. Updates pin `expected_revision` when the
+agent verified the current revision, and the executor re-checks freshness at
+apply time. The `schedule-management` built-in skill documents this flow for
+agents.
 
 ## Memory tools
 

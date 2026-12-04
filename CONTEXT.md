@@ -41,6 +41,11 @@ One due execution of a schedule, distinct from its recurring definition and
 from any retry of an earlier occurrence.
 _Avoid_: Workflow step or an always-running conversation.
 
+**Schedule Proposal**:
+A validated, unapplied description of a schedule change — normalized config,
+fire-time preview and readiness — that the operator confirms before activation.
+_Avoid_: An active schedule or blanket approval of future actions.
+
 **Agent Room**:
 A persistent shared discussion where an operator brings existing agents
 together and explicitly addresses work to selected participants.
