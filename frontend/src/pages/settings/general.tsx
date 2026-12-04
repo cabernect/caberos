@@ -13,6 +13,7 @@ import {
 import { NotificationPrefsForm } from "@/components/NotificationPrefsForm";
 import { OptionalToolsAndRuntimes } from "@/components/OptionalToolsAndRuntimes";
 import { ContextCaptureSettings } from "@/components/ContextCaptureSettings";
+import { HitlTimeoutSettings } from "@/components/HitlTimeoutSettings";
 import { SettingsSection } from "./shared";
 
 export function GeneralTab({
@@ -103,6 +104,14 @@ export function GeneralTab({
         subtitle="Choose what alerts you and when."
       >
         <NotificationPrefsForm />
+      </SettingsSection>
+
+      <SettingsSection
+        id="hitl-timeout"
+        title="Approvals & Questions"
+        subtitle="How long the agent waits for your decision."
+      >
+        <HitlTimeoutSettings />
       </SettingsSection>
 
       <SettingsSection

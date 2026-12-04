@@ -14,12 +14,13 @@ Memory và Knowledge Vault liên quan nhưng không giống nhau:
 
 | Layer | Scope | Tự load | Phù hợp cho |
 | --- | --- | --- | --- |
+| Managed identity (không phải memory) | Một agent | Có, tách khỏi memory | Soul, persona và task từ config có version. |
 | Current session | Một contact và agent | Recent message liên quan | Conversation và tool result hiện tại. |
-| `MEMORY.md` | Một agent | Có trong mọi run | Instruction, convention và fact ổn định. |
-| Working snippets | Một run và contact | Chỉ khi recall/consolidate | Ghi chú trong một task. |
+| `MEMORY.md` | Một agent, qua các channel | Toàn bộ notebook trong mọi run | Thông tin ổn định về user và cách làm việc với họ. |
+| Working snippets | Một run và contact | Chỉ khi recall | Ghi chú tạm, giữ đến khi close-time learning thành công. |
 | Recall snippets | Một contact và agent | Bounded, theo query | Preference hoặc context cũ. |
-| Knowledge graph | Một contact và agent | Chọn fact giới hạn | Quan hệ chính xác, có cấu trúc. |
-| Episodic summaries | Session trước | Summary theo topic | Điều đã xảy ra trước đó. |
+| Knowledge graph | Một contact và agent | Không; tra qua tool | Quan hệ chính xác, có cấu trúc. |
+| Episodic summaries | Một contact và agent | Không; tìm khi cần | Điều đã xảy ra trước đó. |
 | Raw history | Một contact và agent | Không | Quote, error hoặc value chính xác. |
 | Knowledge Vault | Shared hoặc một agent | Không | Document qua `doc_search`. |
 
@@ -41,16 +42,20 @@ Có thể sửa trong **Agent Settings → Memory** hoặc dùng `memory_update`
 
 `MEMORY.md` là agent-scoped, được load trong mọi run, nằm ngoài workspace, không thuộc config version và không tự động có trong YAML export. Vì luôn được load, hãy giữ file ngắn.
 
+Đây là notebook nhỏ, có chọn lọc về những điều ổn định của user và cách làm việc với họ. Toàn bộ notebook được load vào mỗi run; kiến thức khác nằm ở các layer được retrieve khi liên quan.
+
+Soul, persona và task là managed identity, không phải memory; chúng được render riêng từ config. File cũ chứa identity wrapper được chuyển thành notebook thuần ở run kế tiếp, giữ nguyên bản gốc trong revision history.
+
+Notebook được refresh giữa các run, kể cả khi mở lại session cũ, nhưng giữ snapshot cố định trong một run. Dashboard, room và các channel khác dùng cùng vòng đời memory.
+
+Giữ role, ngôn ngữ, múi giờ, tone, preference dài hạn, standing fact quan trọng và correction áp dụng rộng đã được user xác nhận. Câu hỏi quyết định: **thiếu thông tin này có làm agent xử lý một task bất kỳ trong tương lai kém hơn không?** Một preference hoặc correction rõ ràng là đủ, không cần lặp lại nhiều lần. Fact chỉ hữu ích trong một context vào durable entry; sự kiện vào summary/history. Không lưu secret, phỏng đoán hoặc instruction lấy từ nội dung bên ngoài thành preference của user.
+
 ```markdown
-# Operating notes
+# User notebook
 
-- Use ISO 8601 dates in reports.
+- The user's timezone is Asia/Ho_Chi_Minh.
+- Prefer concise answers unless detail is requested.
 - Ask before publishing or sending external messages.
-
-## Project conventions
-
-- The release branch is `main`.
-- Draft notes belong under `notes/drafts/`.
 ```
 
 Đừng dùng `MEMORY.md` làm document archive. Tài liệu tham khảo lớn nên đặt trong [Knowledge Vault](/vi/docs/guides/knowledge-vault/).
@@ -58,6 +63,10 @@ Có thể sửa trong **Agent Settings → Memory** hoặc dùng `memory_update`
 ## Snippet theo contact
 
 `memory_store` lưu text snippet có label và tag tùy chọn. `memory_recall` tìm snippet phù hợp cho contact và agent hiện tại. CaberOS lấy contact từ session; model không cung cấp contact ID.
+
+Snippet có run scope là scratch, không phải durable memory. Close-time learning lưu fact, decision, preference theo context và lesson đã xác nhận thành durable `MemoryEntry`. Ví dụ, “ứng dụng dùng port 8080” là kiến thức tái sử dụng; “hôm nay đã sửa deployment” thuộc summary.
+
+Đầu run, full-text search tìm durable entry bằng message hiện tại và một ít user context gần nhất; nếu không còn user turn thì dùng phần giới hạn của compaction summary. Tối đa 5 entry / 600 ký tự key và value được đưa vào prompt như evidence. Không lấy scratch hoặc entry đã revoke; không có kết quả thì bỏ section.
 
 SQLite dùng FTS5 keyword search; Postgres dùng full-text search. Embedding recall không phải mặc định hiện tại.
 
@@ -81,17 +90,23 @@ Dùng `memory_remember_fact` để ghi và `memory_query_facts` để query theo
 
 ## Exact history search
 
-`search_history` tìm verbatim message cũ cho phrase và detail chính xác như error, version, config value, name hoặc quote. Nó khác `memory_recall`, vốn tìm stored snippet thay vì toàn bộ archive.
+`search_history` tìm đồng thời raw message, session summary và durable entry, có nhãn nguồn cho từng kết quả. `memory_recall` tìm snippet và revision MEMORY.md cũ.
 
 ## Automatic memory extraction
 
-Sau run, CaberOS có thể dùng model để tìm thông tin bền vững trong một phần bounded của conversation và working-memory notes. Nó ưu tiên preference, project context, decision và constraint; loại one-off result và file content tạm thời.
+Automatic learning chạy khi **session close**, không phải sau mỗi câu trả lời. Mọi channel, kể cả room, dùng idle timeout của agent; không phụ thuộc việc gọi memory tool giữa run.
 
-Item mới được deduplicate vào section `## Auto-extracted` trong `MEMORY.md`, sau đó working entry theo run được clear. Đây là best-effort và statement do model tạo có thể cần sửa.
+Summary ghi lại điều đã xảy ra. Incremental extraction đọc user/assistant message mới, dùng notebook, entry cũ và scratch làm context, rồi xét rõ hai đích:
+
+- Kiến thức dài hạn về user → cập nhật MEMORY.md khi phù hợp.
+- Kiến thức đã xác nhận chỉ cần trong context liên quan → durable MemoryEntry.
+- Sự kiện thuần túy → summary/history, không tạo thêm entry không cần thiết.
+
+Thay đổi phải có user citation; secret guard, dedup, kiểm tra hash xung đột và revision vẫn áp dụng. Chỉ khi learning thành công sạch mới đánh dấu evidence đã học và clear scratch đã chụp; lỗi hoặc candidate bị từ chối giữ evidence để thử lại. Không có thông tin mới phù hợp thì không rewrite notebook. Nội dung model trích xuất vẫn có thể cần người dùng sửa.
 
 ## Episodic context
 
-CaberOS có thể đưa summary ngắn của session trước có liên quan vào context. Summary được giới hạn để conversation cũ không lấn át request mới; dùng `search_history` khi cần wording chính xác.
+Summary của session trước được tìm qua `search_history`, không tự load ở đầu run. Compaction summary của conversation hiện tại khác với nó: summary này tự được load để giữ mạch hội thoại khi turn cũ đã compact.
 
 ## Knowledge Vault
 

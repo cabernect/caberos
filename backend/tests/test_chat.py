@@ -71,12 +71,49 @@ async def test_list_sessions_exposes_active_run_for_reconnect(db):
             "message_count": 0,
             "channel": None,
             "external_user_id": None,
+            "read_only": False,
             "active_run_id": run_id,
             "active_run_status": "running",
             "workspace_path": None,
             "learning": False,
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_marks_non_dashboard_contacts_read_only(db):
+    """Schedule/heartbeat/system-contact sessions are viewable but can't be
+    continued from the dashboard — a send would reroute to another session."""
+    agent_id = "chat-readonly-agent"
+    now = datetime.now(UTC)
+
+    db.add(Agent(id=agent_id, name="ReadOnly Agent"))
+    db.add(
+        Contact(
+            id="sched-contact",
+            channel="schedule",
+            bot_id=agent_id,
+            external_user_id="system",
+        )
+    )
+    db.add(
+        Session(
+            id="sched-session",
+            agent_id=agent_id,
+            contact_id="sched-contact",
+            status="active",
+            last_activity_at=now,
+        )
+    )
+    await db.commit()
+
+    sessions = await list_sessions(
+        agent_id,
+        operator=SimpleNamespace(id="operator-1"),
+        db=db,
+    )
+
+    assert sessions[0]["read_only"] is True
 
 
 @pytest.mark.asyncio

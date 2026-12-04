@@ -670,6 +670,9 @@ export interface SessionInfo {
   message_count: number;
   channel?: string | null;
   external_user_id?: string | null;
+  /** True when the session belongs to a non-dashboard contact (schedule,
+   * heartbeat, system) — viewable but not continuable from the dashboard. */
+  read_only?: boolean;
   active_run_id?: string | null;
   active_run_status?: string | null;
   /** Canonical root pinned at session creation — where this chat's files live. */
@@ -706,16 +709,20 @@ export interface ToolCallEvent {
   status:
     | "pending"
     | "pending_approval"
+    | "pending_input"
     | "running"
     | "complete"
     | "denied"
     | "failed"
     | "timeout"
-    | "interrupted";
+    | "interrupted"
+    | "expired";
   result?: unknown;
   approval_id?: string;
   approval_batch_id?: string;
   approval_batch_size?: number;
+  deadline_at?: string | null;
+  gate_reason?: string | null;
 }
 
 export interface TurnCompleteEvent {
@@ -753,6 +760,19 @@ export interface Approval {
   created_at: string;
   decided_by: string | null;
   decided_at: string | null;
+  deadline_at: string | null;
+  wait_policy: Record<string, unknown> | null;
+  gate_reason: string | null;
+}
+
+export interface PendingElicitation {
+  id: string;
+  run_id: string;
+  question: string;
+  options: { label: string; description?: string }[] | string[] | null;
+  status: string;
+  deadline_at: string | null;
+  wait_policy: Record<string, unknown> | null;
 }
 
 export interface HeartbeatStatus {

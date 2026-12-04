@@ -47,10 +47,10 @@ Workspace file, knowledge/memory, skill discovery mặc định local và không
 5. Operator review capability và args.
 6. Approve persist decision trước khi wake run.
 7. Reject trả denied tool result.
-8. Timeout tự reject.
+8. Timeout làm decision hết hạn; model nhận kết quả expired và run tiếp tục.
 9. Audit ghi decision cuối.
 
-Timeout mặc định năm phút, chỉnh bằng `AGENTOS_HITL_TIMEOUT`. Reject một call không nhất thiết cancel cả run. Nhiều approval trong một model turn được gom thành action batch: chờ mọi decision rồi mới chạy approved call.
+Timeout mặc định sáu giờ, chỉnh bằng `AGENTOS_HITL_TIMEOUT`. Reject một call không nhất thiết cancel cả run. Nhiều approval trong một model turn được gom thành action batch: chờ mọi decision rồi mới chạy approved call.
 
 ## Remembered approval
 
@@ -65,9 +65,20 @@ Decision nằm trong process-local registry, không sửa permanent config và m
 
 ## Channel policy và YOLO
 
-Channel policy gồm `deny`, `operator`, `auto_approve`; thiếu/unknown fail closed thành deny. YOLO bỏ approval gate process-wide nhưng không grant capability, load schema, resolve subject, enable MCP, bỏ tool filter, đổi Strict thành Open hay tắt audit.
+Channel policy gồm `deny`, `operator`, `auto_approve`; thiếu/unknown fail closed thành deny.
 
-Giữ YOLO tắt ngoài development trusted.
+Composer và cài đặt agent dùng chung hai lựa chọn:
+
+- **Standard** tuân theo checkbox approval của từng tool; các chính sách
+  remembered approval, channel và schedule hiện có vẫn áp dụng.
+- **YOLO** bỏ qua approval prompt cho agent đó, nhưng không grant capability,
+  load schema, resolve subject, enable MCP, bỏ tool filter, đổi Strict thành
+  Open hay tắt audit.
+
+Delegated đã được loại bỏ. Config cũ dùng chế độ này được đọc thành Standard,
+trừ khi cờ `yolo_mode` riêng đã bật; quyền tool và checkbox approval không đổi.
+Chỉ bật YOLO khi chấp nhận thực thi không cần hỏi trong phạm vi
+quyền của agent.
 
 ## Native file containment
 

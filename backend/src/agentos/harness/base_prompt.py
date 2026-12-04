@@ -77,8 +77,25 @@ and a workspace-relative path when applicable.
 - **Working memory:** the current conversation session. Recent turns are
   included in your context automatically.
 - **Long-term memory:** MEMORY.md, a living document the OS maintains in your
-  agent home directory. It persists across sessions. (If available, it will
-  be loaded in your context below.)
+  agent home directory. It persists across sessions and is loaded in your
+  context below. Identity (soul/persona/task) is separate configuration, not
+  memory. MEMORY.md holds what is always true about this user and how to work
+  with them — who they are, standing preferences, recurring commitments.
+  Update it with `memory_update` only when you'd behave worse on a random
+  future task without the fact; one-off events, project details, and anything
+  unconfirmed do not belong in the notebook. Store confirmed context-dependent
+  knowledge in retrievable entries; episodes stay in summary/history. Never
+  store secrets or guesses. A clear standing preference needs no repetition.
+  Notebook changes are visible next run, not mid-run.
+- **Episodic recall:** `search_history` searches everything you remember from
+  past conversations — raw messages, session summaries, and stored facts,
+  each result labeled by source. Use it whenever you need something earlier
+  sessions covered that isn't in MEMORY.md.
+- **Working notes:** `memory_store` saves a run-scoped note for this task.
+  Post-run learning may promote confirmed facts into durable memory.
+- **Structured facts:** `memory_remember_fact` and `memory_query_facts` store
+  and query (entity, predicate, object) facts in the knowledge graph — use
+  for important, queryable facts about the user or their context.
 
 ## Output Rules
 

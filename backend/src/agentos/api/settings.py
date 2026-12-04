@@ -1,4 +1,4 @@
-"""Global app settings API — runtime toggles like YOLO mode."""
+"""Global app settings API — runtime toggles like the HITL timeout."""
 
 import asyncio
 import json
@@ -6,7 +6,7 @@ import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictInt
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,36 +18,51 @@ from ..models.operator import Operator, OperatorAuditLog
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 
-class YoloModeOut(BaseModel):
-    yolo_mode: bool
+# --- Human-in-the-loop timeout ----------------------------------------------
 
 
-class YoloModeUpdate(BaseModel):
-    yolo_mode: bool
+class HitlTimeoutOut(BaseModel):
+    hitl_timeout: int
+    pinned: bool
 
 
-@router.get("/yolo")
-async def get_yolo_mode(
+class HitlTimeoutUpdate(BaseModel):
+    hitl_timeout: StrictInt
+
+
+@router.get("/hitl-timeout")
+async def get_hitl_timeout(
     operator: Operator = Depends(require_operator),
-) -> YoloModeOut:
-    return YoloModeOut(yolo_mode=settings.yolo_mode)
+) -> HitlTimeoutOut:
+    from ..config import env_pinned
+
+    return HitlTimeoutOut(
+        hitl_timeout=settings.hitl_timeout,
+        pinned=env_pinned("hitl_timeout"),
+    )
 
 
-@router.put("/yolo")
-async def set_yolo_mode(
-    req: YoloModeUpdate,
+@router.put("/hitl-timeout")
+async def set_hitl_timeout(
+    req: HitlTimeoutUpdate,
     operator: Operator = Depends(require_operator),
-) -> YoloModeOut:
+) -> HitlTimeoutOut:
     from ..config import env_pinned, persist_setting
 
-    if env_pinned("yolo_mode"):
+    if env_pinned("hitl_timeout"):
         raise HTTPException(
             status_code=409,
-            detail="yolo_mode is pinned by AGENTOS_YOLO_MODE — "
+            detail="hitl_timeout is pinned by AGENTOS_HITL_TIMEOUT — "
             "remove it from the environment or .env to manage it here",
         )
-    persist_setting("yolo_mode", req.yolo_mode)
-    return YoloModeOut(yolo_mode=settings.yolo_mode)
+    if not 0 <= req.hitl_timeout <= 86400:
+        raise HTTPException(
+            status_code=422,
+            detail="hitl_timeout must be a whole number of seconds "
+            "between 0 (wait forever) and 86400 (24h)",
+        )
+    persist_setting("hitl_timeout", req.hitl_timeout)
+    return HitlTimeoutOut(hitl_timeout=settings.hitl_timeout, pinned=False)
 
 
 # --- Network policy --------------------------------------------------------

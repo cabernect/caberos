@@ -4,6 +4,7 @@ import { api, workspaceBackend, type PreviewSource } from "@/lib/api";
 import { useObjectUrl } from "@/components/previews/useObjectUrl";
 import { DiffBlock } from "@/components/DiffBlock";
 import { ThinkingBlock } from "@/components/ThinkingBlock";
+import { ApprovalProposalBody } from "@/components/proposalCards";
 import { Select } from "@/components/ui/select";
 
 export interface ToolCallData {
@@ -19,12 +20,35 @@ export interface ToolCallData {
     | "denied"
     | "failed"
     | "timeout"
-    | "interrupted";
+    | "interrupted"
+    | "expired";
   result?: unknown;
   approval_id?: string;
   approval_batch_id?: string;
   approval_batch_size?: number;
+  deadline_at?: string | null;
+  gate_reason?: string | null;
   elicitation_id?: string;
+}
+
+/** Human-readable reason a decision is being requested (W3.7). */
+function gateReasonLabel(reason: string | null | undefined): string | null {
+  switch (reason) {
+    case "delegated_mandatory":
+      return "Review requested under the former Delegated policy";
+    case "agent_review":
+      return "The agent asked for your review";
+    case "channel_auto_approve":
+    case "channel_deny":
+      return "Channel approval policy";
+    case "session_allowlist":
+    case "schedule_auto_approve":
+    case "test_run":
+    case "yolo_bypass":
+      return null; // bypass paths never reach this card
+    default:
+      return reason ? "Approval required by policy" : null;
+  }
 }
 
 export interface SubAgentStreamData {
@@ -327,7 +351,7 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
     readRememberPattern(call.capability),
   );
   const [approvalState, setApprovalState] = useState<
-    "pending" | "approved" | "rejected" | "error"
+    "pending" | "approved" | "rejected" | "expired" | "error"
   >(call.status === "pending_approval" ? "pending" : "pending");
 
   const statusConfig = {
@@ -340,6 +364,7 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
     failed: { symbol: "✕", color: "var(--danger)", label: "error" },
     timeout: { symbol: "⏱", color: "var(--warning)", label: "timeout" },
     interrupted: { symbol: "◼", color: "var(--warning)", label: "stopped" },
+    expired: { symbol: "⌛", color: "var(--warning)", label: "expired" },
   };
 
   const config = statusConfig[call.status];
@@ -349,9 +374,26 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
     call.status === "denied" ||
     call.status === "failed" ||
     call.status === "timeout" ||
-    call.status === "interrupted";
+    call.status === "interrupted" ||
+    call.status === "expired";
 
   const isSubagent = call.capability === "run_subagent";
+
+  // A transport error must not pretend the decision failed — the server may
+  // have committed it (or another tab decided first). Reconcile against the
+  // authoritative row before showing a retryable error.
+  const reconcileApproval = async () => {
+    if (!call.approval_id) return;
+    try {
+      const stored = await api.getApproval(call.approval_id);
+      if (stored.status === "approved") setApprovalState("approved");
+      else if (stored.status === "rejected") setApprovalState("rejected");
+      else if (stored.status === "expired") setApprovalState("expired");
+      else setApprovalState("error");
+    } catch {
+      setApprovalState("error");
+    }
+  };
 
   const approve = async (rememberFlag: boolean) => {
     if (!call.approval_id) return;
@@ -365,7 +407,7 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
       await api.approveCall(call.approval_id, rememberFlag, rememberScope, rememberPattern || undefined);
       setApprovalState("approved");
     } catch {
-      setApprovalState("error");
+      await reconcileApproval();
     }
   };
 
@@ -377,7 +419,7 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
       await api.rejectCall(call.approval_id);
       setApprovalState("rejected");
     } catch {
-      setApprovalState("error");
+      await reconcileApproval();
     }
   };
 
@@ -404,7 +446,7 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
           {(call.status === "pending_approval" || call.status === "pending_input") && (
             <HelpCircle className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--warning)" }} />
           )}
-          {(call.status === "denied" || call.status === "failed" || call.status === "interrupted" || call.status === "timeout") && (
+          {(call.status === "denied" || call.status === "failed" || call.status === "interrupted" || call.status === "timeout" || call.status === "expired") && (
             <XCircle className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--danger)" }} />
           )}
           <span className="text-[12px] font-medium text-ink">{label}</span>
@@ -462,12 +504,24 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
               </div>
               <div className="mt-0.5 text-[12px] text-ink-muted">
                 The run is paused until you decide.
+                {gateReasonLabel(call.gate_reason) && (
+                  <span className="ml-1 font-medium text-ink-2">
+                    {gateReasonLabel(call.gate_reason)}.
+                  </span>
+                )}
+                {call.deadline_at && approvalState === "pending" && (
+                  <>
+                    {" "}
+                    Expires{" "}
+                    {new Date(call.deadline_at).toLocaleTimeString([], {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}{" "}
+                    if unanswered.
+                  </>
+                )}
               </div>
-              {detail && (
-                <div className="mt-2 break-all rounded-[8px] border border-line bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink-muted">
-                  {detail}
-                </div>
-              )}
+              <ApprovalProposalBody capability={call.capability} args={call.args} detail={detail} />
               <div className="mt-2 flex items-center gap-2">
                 <span className="font-mono text-[11px] text-ink-muted">
                   {approvalState === "pending" && "Requires approval"}
@@ -477,6 +531,7 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
                       : "Approved — executing..."
                   )}
                   {approvalState === "rejected" && "Rejected"}
+                  {approvalState === "expired" && "Expired — no decision before the deadline"}
                   {approvalState === "error" && "Error — try again"}
                 </span>
               </div>
@@ -588,15 +643,17 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
                 : "var(--ink-2)",
           }}
         >
-          {call.status === "denied" || call.status === "failed" || call.status === "timeout" || call.status === "interrupted"
+          {call.status === "denied" || call.status === "failed" || call.status === "timeout" || call.status === "interrupted" || call.status === "expired"
             ? typeof call.result === "string"
               ? call.result
               : call.status === "denied"
                 ? "Call was denied by the syscall layer."
                 : call.status === "timeout"
                   ? "Call timed out."
-                  : call.status === "interrupted"
-                    ? "Call was interrupted."
+                  : call.status === "expired"
+                    ? "Wait expired before a decision."
+                    : call.status === "interrupted"
+                      ? "Call was interrupted."
                     : "Call failed."
             : formatResult(call.result)}
         </div>
@@ -727,6 +784,27 @@ function describeCall(
       return { label: "Inspect document", detail: trunc(a.doc_id ?? a.id ?? a.path) };
     case "search_history":
       return { label: "Search history", detail: trunc(a.query) };
+    case "schedule_list":
+      return { label: "List schedules" };
+    case "schedule_get":
+      return { label: "View schedule", detail: trunc(a.schedule_id) };
+    case "schedule_propose": {
+      const op = str(a.op);
+      return {
+        label: op === "update" ? "Propose schedule update" : "Propose new schedule",
+        detail: trunc(str(a.name) ?? a.schedule_id),
+      };
+    }
+    case "schedule_create":
+    case "schedule_update": {
+      const proposal = a.proposal as Record<string, unknown> | undefined;
+      const name = str(proposal?.name);
+      const paused = proposal?.enabled === false ? " (paused)" : "";
+      return {
+        label: capability === "schedule_create" ? "Create schedule" : "Update schedule",
+        detail: name ? trunc(`${name}${paused}`) : undefined,
+      };
+    }
     default: {
       // MCP tools and anything unregistered: humanize the name.
       const words = capability.replace(/^mcp[._]/, "").replace(/[._-]+/g, " ").trim();

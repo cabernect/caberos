@@ -14,7 +14,6 @@ from agentos.auth import require_operator
 from agentos.capabilities.bindings import resolve_binding
 from agentos.capabilities.registry import registry
 from agentos.capabilities.tools.web import web_search
-from agentos.config import settings
 from agentos.config_schema import AgentConfig, CapabilityGrant, ModelConfig
 from agentos.db import get_db
 from agentos.main import app
@@ -173,7 +172,6 @@ async def test_pending_search_never_executes_changed_or_denied_connection(
     await bind_search(client, provider_id)
     execute = AsyncMock(return_value={"results": []})
     monkeypatch.setattr(registry.get("web_search"), "execute", execute)
-    monkeypatch.setattr(settings, "yolo_mode", False)
 
     async def approve(**kwargs):
         if change == "rotate":

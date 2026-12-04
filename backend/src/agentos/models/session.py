@@ -25,7 +25,7 @@ class Session(Base, IdMixin):
     # limits.session_idle_timeout_min is the authoritative idle threshold.
     idle_timeout_min: Mapped[int] = mapped_column(Integer, default=30)
     # Episodic memory: 3-5 sentence summary generated at session close.
-    # FTS5-indexed for topical recall at run start.
+    # FTS5-indexed for on-demand topical recall.
     summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Idempotency guard: once closed, session_close_extract() won't re-fire.
     closed: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -45,8 +45,8 @@ class Session(Base, IdMixin):
     # extraction — the incremental-learning watermark. NULL = nothing proven
     # learned (legacy or pre-close) → everything is presented again.
     learned_coverage: Mapped[str | None] = mapped_column(Text, nullable=True)
-    # Pinned core snapshot for this session — later runs/restarts load
-    # exactly this revision regardless of later notebook updates.
+    # Last admitted run's notebook revision. Refreshed between runs, never
+    # mid-run; each execution manifest retains its own immutable revision.
     core_revision_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # Pinned workspace root (canonical absolute path) — recorded when the
     # session is created or first runs after the workspace-selection change.

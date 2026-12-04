@@ -202,7 +202,7 @@ async def get_memory(
         "curated_content": curated,
         "managed_content": managed,
         "hash": disk_hash,
-        "token_count": core_token_count(content),
+        "token_count": core_token_count(curated),
         "max_tokens": config.limits.core_max_tokens,
         "revision_id": revision.id if revision else None,
     }
@@ -325,9 +325,10 @@ async def restore_memory(
     operator: Operator = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Restore a published revision's curated portion under the CURRENT
-    managed identity — goes through the same checked publisher; the
-    already-pinned sessions keep their snapshot (pins are immutable)."""
+    """Restore notebook content without restoring legacy managed identity.
+
+    Active runs keep their snapshot; the next run loads the restored notebook.
+    """
     from ..agent_service import get_active_config
     from ..memory.core import CoreConflict, restore_core
 

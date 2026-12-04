@@ -87,6 +87,8 @@ export interface ActiveElicitation {
   question: string;
   options: ElicitationOption[] | null;
   multiSelect: boolean;
+  /** ISO deadline — the question expires unanswered at this time. */
+  deadlineAt?: string | null;
 }
 
 export function createStreamingResponse(): StreamingResponse {

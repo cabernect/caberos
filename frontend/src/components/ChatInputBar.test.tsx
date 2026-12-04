@@ -73,6 +73,16 @@ it.each([false, true])("shows cache-hit percentage with breakdown=%s", (expanded
   expect(screen.getByText(/75% cached/)).toBeInTheDocument();
 });
 
+it("prefers provider prompt tokens as the cache-hit denominator", () => {
+  mount({
+    contextTokens: 16857, cachedTokens: 17920, cachedBaseTokens: 18157,
+    maxContextTokens: 10000,
+  });
+  fireEvent.mouseEnter(screen.getByTitle("Context window usage").parentElement!);
+  expect(screen.getByText(/99% cached/)).toBeInTheDocument();
+  expect(screen.queryByText(/10[0-9]% cached/)).not.toBeInTheDocument();
+});
+
 it("does not divide by zero when context usage is empty", () => {
   mount({ contextTokens: 0, cachedTokens: 0, maxContextTokens: 10000 });
   fireEvent.mouseEnter(screen.getByTitle("Context window usage").parentElement!);

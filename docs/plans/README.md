@@ -4,20 +4,25 @@ This folder contains the original CaberOS v0.1 implementation plans, derived fro
 
 ## Active release plan
 
-The next planned release is **v0.2.6 - Agent Rooms & Collaboration**.
-Its approved product direction, proposed implementation defaults, workstreams
-and acceptance gates are in
-[`v0.2.6-release-plan.md`](v0.2.6-release-plan.md).
-Detailed [workstream specs](v0.2.6/README.md) and the
-[acceptance matrix](v0.2.6/acceptance-matrix.md) define delivery and evidence.
-Rooms use existing agents with operator-controlled mentions and manual
-handoffs. Workflow engines and even simple automatic sequences are excluded;
-v0.2.7 is a separate workflow planning candidate.
+The next planned release is **v0.2.7 - Agent Interaction & Continuity**.
+The [release plan](v0.2.7-release-plan.md) records the approved direction,
+proposed user journeys and acceptance scenarios. Detailed
+[W0-W6 workstream specs](v0.2.7/README.md),
+[shared contracts](v0.2.7/contracts.md) and the
+[acceptance matrix](v0.2.7/acceptance-matrix.md) define implementation and
+evidence. The
+[interaction audit](v0.2.7-interaction-audit.md) distinguishes source-observed
+behavior from the existing uncommitted memory refactor and proposed changes.
+Workflows were an earlier planning candidate, not a delivery commitment;
+the current direction prioritizes interaction and continuity, conversational
+scheduling over the existing scheduler, and review of the memory refactor.
+Persistent agent creation and workflow execution remain outside v0.2.7.
 
-The latest published release is **v0.2.5 - Cleanup & Stability** at `bd92744`.
-Its [refactor record](v0.2.5-refactor.md) and
-[dependency audit](v0.2.5-dependency-audit.md) remain references.
-Planning v0.2.6 does not change product versions or publish a release.
+The latest published release is **v0.2.6 - Agent Rooms & Collaboration** at
+`ee1fc2d`. Its [scope](v0.2.6-release-plan.md),
+[workstreams](v0.2.6/README.md) and
+[acceptance matrix](v0.2.6/acceptance-matrix.md) remain historical references.
+Planning v0.2.7 does not change product versions or publish a release.
 
 ## Earlier release plans
 

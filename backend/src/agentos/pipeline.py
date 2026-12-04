@@ -657,14 +657,14 @@ class Pipeline:
                     logger.exception("Execution manifest capture failed for run %s", run.id)
                     await self.db.rollback()
 
-                # Pin the bounded core for this session — pinned sessions
-                # reuse their revision verbatim; unpinned ones get a fresh
-                # validated revision + file publish. A config conflict or
-                # oversized legacy file stops the run before any model call.
+                # Refresh once at admission; this immutable snapshot is reused
+                # throughout the run, even if learning/operator edits publish.
                 from .memory.core import CoreConflict, load_or_pin_core
 
                 try:
-                    core_snapshot = await load_or_pin_core(self.db, agent_config, session)
+                    core_snapshot = await load_or_pin_core(
+                        self.db, agent_config, session, refresh=True
+                    )
                     await self.db.commit()
                 except CoreConflict as exc:
                     run.status = "failed"
@@ -672,18 +672,14 @@ class Pipeline:
                     await self.db.commit()
                     return run
 
-                # Record the pinned identity separately from the run's
-                # current-config revision — the manifest names the version
-                # that generated the managed prefix.
+                # Notebook and configured identity have independent provenance.
                 try:
                     from .models.execution_manifest import ExecutionManifest as _EM
 
                     _mf = await self.db.scalar(select(_EM).where(_EM.run_id == run.id))
                     if _mf is not None:
-                        _mf.core_revision_id = core_snapshot.revision_id
-                        _mf.core_identity_source_version_id = (
-                            core_snapshot.identity_source_version_id
-                        )
+                        _mf.core_revision_id = core_snapshot.revision_id if core_snapshot else None
+                        _mf.core_identity_source_version_id = _mf.agent_version_id
                         await self.db.flush()
                 except Exception:
                     logger.debug("manifest core pin update skipped", exc_info=True)
@@ -834,10 +830,17 @@ class Pipeline:
     ) -> None:
         """Step 13: persist the assistant reply, close the Run, schedule
         the deferred session title, and commit."""
-        # Store the assistant's response
-        assistant_msg = persister.final_message(result.final_answer)
-        self.db.add(assistant_msg)
-        await self.db.flush()
+        # Store the assistant's response. Runs that end without one (e.g. an
+        # expired HITL decision) persist no synthesized row — any streamed
+        # partial content is preserved via flush_partial instead.
+        assistant_msg = (
+            persister.final_message(result.final_answer) if result.final_answer else None
+        )
+        if assistant_msg is not None:
+            self.db.add(assistant_msg)
+            await self.db.flush()
+        else:
+            await persister.flush_partial()
         from .models.source import RunSource
         from .models.web_source import WebSource
 
@@ -847,26 +850,27 @@ class Pipeline:
             .all()
         )
         for source in source_rows:
-            source.message_id = assistant_msg.id
+            source.message_id = assistant_msg.id if assistant_msg else None
         web_source_rows = (
             (await self.db.execute(select(WebSource).where(WebSource.run_id == run.id)))
             .scalars()
             .all()
         )
         for source in web_source_rows:
-            source.message_id = assistant_msg.id
+            source.message_id = assistant_msg.id if assistant_msg else None
 
         # Index in messages FTS5 (episodic — exact recall via search_history)
-        from .memory.episodic import index_message
+        if assistant_msg is not None:
+            from .memory.episodic import index_message
 
-        await index_message(
-            self.db,
-            assistant_msg.id,
-            run.id,
-            session.id,
-            agent_config.id,
-            result.final_answer,
-        )
+            await index_message(
+                self.db,
+                assistant_msg.id,
+                run.id,
+                session.id,
+                agent_config.id,
+                result.final_answer,
+            )
 
         # Close the Run
         run.status = result.status

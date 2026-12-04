@@ -36,8 +36,6 @@ services:
       # Uncomment to use Postgres instead of SQLite:
       # - AGENTOS_DATABASE_URL=postgresql+asyncpg://caberos:caberos@db:5432/caberos
       - PYDANTIC_DISABLE_PLUGINS=1
-      # YOLO mode — skip approval gates (useful for headless/Docker)
-      - AGENTOS_YOLO_MODE=${AGENTOS_YOLO_MODE:-false}
       - AGENTOS_LOG_LEVEL=${AGENTOS_LOG_LEVEL:-info}
       - AGENTOS_LOG_ACCESS=${AGENTOS_LOG_ACCESS:-true}
     healthcheck:

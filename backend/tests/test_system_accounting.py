@@ -291,7 +291,8 @@ async def test_memory_extract_records_row_and_error(db, monkeypatch):
     assert row.kind == "extract"
     assert row.agent_id == "acc-agent"
     assert row.run_id == run.id  # original run traced exactly
-    assert row.detail == {"operation": "memory_extract"}
+    assert row.detail["operation"] == "memory_extract"
+    assert "post_run_output" in row.detail
 
     monkeypatch.setattr(
         ProviderRegistry,

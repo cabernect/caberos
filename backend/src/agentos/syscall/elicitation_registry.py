@@ -19,6 +19,10 @@ class PendingElicitation:
     event: asyncio.Event
     response: str | None = None  # user's answer — set by the API
     responded_by: str | None = None
+    # Terminal resolution kind: "answered" | "expired" | "cancelled".
+    # Distinguishes a real answer from a timeout/cancel so the mediator
+    # never persists an empty timeout as an operator response.
+    resolution: str | None = None
 
 
 class ElicitationEventRegistry:
@@ -36,13 +40,20 @@ class ElicitationEventRegistry:
     def get(self, elicitation_id: str) -> PendingElicitation | None:
         return self._pending.get(elicitation_id)
 
-    def resolve(self, elicitation_id: str, response: str, responded_by: str) -> bool:
+    def resolve(
+        self,
+        elicitation_id: str,
+        response: str,
+        responded_by: str,
+        resolution: str = "answered",
+    ) -> bool:
         """Resolve a pending elicitation. Returns True if found."""
         pe = self._pending.get(elicitation_id)
         if pe is None:
             return False
         pe.response = response
         pe.responded_by = responded_by
+        pe.resolution = resolution
         pe.event.set()
         return True
 
@@ -51,7 +62,8 @@ class ElicitationEventRegistry:
         pe = self._pending.get(elicitation_id)
         if pe is None:
             return False
-        pe.response = "[cancelled]"
+        pe.response = None
+        pe.resolution = "cancelled"
         pe.event.set()
         return True
 

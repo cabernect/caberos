@@ -71,10 +71,13 @@ async def _openrouter_image(
     body: dict[str, Any] = {"model": model, "prompt": prompt, "n": 1}
     if image:
         body["image"] = image
-    for opt in ("size", "quality"):
+    for opt in ("size", "quality", "aspect_ratio", "resolution"):
         val = options.get(opt)
         if val and val != "auto":
             body[opt] = val
+    fmt = options.get("format")
+    if fmt:
+        body["output_format"] = fmt
     async with httpx.AsyncClient() as client:
         resp = await client.post(
             f"{base}/images",
@@ -115,6 +118,47 @@ _ASPECT_SIZES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("1024x1536", ("9:16", "9:21", "3:4", "2:3", "portrait", "tall", "vertical")),
     ("1024x1024", ("1:1", "square")),
 )
+
+# Agent-passable composition params — the normalized enums OpenRouter's
+# image API accepts; providers clamp to their own supported subset, so no
+# per-model mapping is needed. Explicit pixel `size` is authoritative
+# upstream and cannot combine with `resolution`/`aspect_ratio` (400), so
+# the tool rejects that mix before dispatch.
+_ASPECT_RATIOS = frozenset(
+    {
+        "1:1",
+        "1:2",
+        "1:3",
+        "1:4",
+        "1:8",
+        "2:1",
+        "2:3",
+        "3:1",
+        "2.35:1",
+        "3:2",
+        "3:4",
+        "4:1",
+        "4:3",
+        "4:5",
+        "5:2",
+        "5:4",
+        "5:7",
+        "7:5",
+        "8:1",
+        "9:16",
+        "16:9",
+        "9:19.5",
+        "19.5:9",
+        "9:20",
+        "20:9",
+        "9:21",
+        "21:9",
+        "auto",
+    }
+)
+_RESOLUTIONS = frozenset({"512", "768", "1K", "1.5K", "2K", "2.5K", "3.5K", "4K", "8K"})
+_PIXEL_SIZES = frozenset({"1024x1024", "1536x1024", "1024x1536"})
+_QUALITIES = frozenset({"low", "medium", "high", "xhigh", "max", "auto"})
 
 
 def _derive_size(prompt: str) -> str | None:
@@ -159,12 +203,71 @@ async def _run_image(
     if len(prompt) > 4000:
         return {"error": "prompt exceeds the 4000-character limit"}
 
-    # Size left unpinned by the operator → a prompt aspect hint ("16:9",
-    # "portrait") picks the closest size; a pinned size is never overridden.
-    if options.get("size") in (None, "", "auto"):
-        hinted = _derive_size(prompt)
-        if hinted:
-            options["size"] = hinted
+    # Composition: agent aspect_ratio / resolution / size args vs pinned
+    # binding options. A pinned pixel `size` is operator policy and
+    # suppresses all three (explicit pixels can't combine with tier/ratio
+    # upstream — providers 400). A pinned `resolution` tier suppresses the
+    # agent's resolution/size but still composes with aspect_ratio.
+    size_unpinned = options.get("size") in (None, "", "auto")
+    resolution_pinned = options.get("resolution") not in (None, "", "auto")
+
+    agent_size = str(args.get("size") or "").strip()
+    agent_res = str(args.get("resolution") or "").strip()
+    agent_ratio = str(args.get("aspect_ratio") or "").strip()
+    for label, val, allowed in (
+        ("size", agent_size, _PIXEL_SIZES),
+        ("resolution", agent_res, _RESOLUTIONS),
+        ("aspect_ratio", agent_ratio, _ASPECT_RATIOS),
+    ):
+        if val and val != "auto" and val not in allowed:
+            return {
+                "error": f"unsupported {label} {val!r} — choose from: " + ", ".join(sorted(allowed))
+            }
+
+    want_size = agent_size not in ("", "auto")
+    want_res = agent_res not in ("", "auto")
+    want_ratio = agent_ratio not in ("", "auto")
+
+    if size_unpinned and not resolution_pinned:
+        if want_size:
+            if want_res or want_ratio:
+                return {
+                    "error": "size (explicit pixels) cannot combine with "
+                    "resolution/aspect_ratio — pass one composition style"
+                }
+            options["size"] = agent_size
+        else:
+            if want_res:
+                options["resolution"] = agent_res
+            if want_ratio:
+                options["aspect_ratio"] = agent_ratio
+            if not (want_res or want_ratio):
+                hinted = _derive_size(prompt)
+                if hinted:
+                    options["size"] = hinted
+    elif size_unpinned:
+        # resolution pinned by the operator — tier composes with ratio but
+        # not with explicit pixels.
+        if want_size:
+            return {
+                "error": "the image binding pins a resolution tier — "
+                "explicit size cannot combine with it"
+            }
+        if want_ratio:
+            options["aspect_ratio"] = agent_ratio
+    # else: pinned pixel size suppresses every agent composition arg.
+
+    # Quality is independent of composition — a pinned binding quality is
+    # operator policy; otherwise the agent may pick a tier per call.
+    agent_quality = str(args.get("quality") or "").strip()
+    if agent_quality and agent_quality != "auto":
+        if agent_quality not in _QUALITIES:
+            return {
+                "error": f"unsupported quality {agent_quality!r} — choose from: "
+                + ", ".join(sorted(_QUALITIES - {"auto"}))
+            }
+        if options.get("quality") in (None, "", "auto"):
+            options["quality"] = agent_quality
 
     # Edit source — a workspace-contained image, required for image_edit.
     source: tuple[bytes, str] | None = None
@@ -316,7 +419,8 @@ async def _run_image(
             return {
                 "error": "image generation timed out — the provider call may still have been billed"
             }
-        return {"error": f"image generation failed: {type(error).__name__}"}
+        detail = str(error)[:300]
+        return {"error": f"image generation failed: {type(error).__name__}: {detail}"}
     if response is None:
         return {"error": "image generation returned no response"}
 

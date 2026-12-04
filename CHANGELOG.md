@@ -9,6 +9,52 @@ Each GitHub release attaches the same desktop artifacts: a macOS Apple Silicon
 and `latest.json` — the manifest the in-app updater polls to discover new
 versions.
 
+## [0.2.7] — 2026-12-04 "Agent Interaction & Continuity"
+
+### Added
+
+- Decision lifecycle: honest terminal states for approvals and elicitations,
+  bounded reminders while work waits, visible wait deadlines, safe elicitation
+  retry, explicit continuation, runs halted on expired HITL decisions, and
+  `needs_you` run states driven by real pending decisions.
+- Operator-editable HITL decision timeout in Settings.
+- Conversational scheduling: agents can `schedule_list`/`schedule_get`/
+  `schedule_propose`/`schedule_create`/`schedule_update` through granted
+  tools; proposals require exact-config confirmation before activation, and
+  the approval card renders the normalized schedule (trigger, next runs,
+  task, auto-approve scope, warnings). Ships as the `schedule-management`
+  built-in skill.
+- Autonomy picker per agent (Standard/YOLO) with gate provenance surfaced in
+  the UI; agent-requested review retained as an independent feature.
+- Agent-passable image composition args on `image_generate`/`image_edit`:
+  `aspect_ratio`, `resolution`, `size`, and `quality` (binding pins still
+  win; providers clamp enums).
+- Memory: reviewed notebook/identity separation adopted (W4).
+
+### Changed
+
+- Per-tool approval checkboxes govern Standard mode; the global YOLO mode
+  is removed — per-agent `yolo_mode` is now the only bypass, and persisted
+  global settings are ignored on load.
+- Delegated autonomy mode removed during review; legacy `autonomy_mode`
+  config fields are ignored without changing grants.
+- Run messages and syscall audit rows project tool payloads with bounded
+  strings; the trace inspector shows the same projection.
+
+### Fixed
+
+- Context input budget no longer reserves the provider catalog's
+  `max_output_tokens` ceiling — it uses the per-call output budget with a
+  small default, so large-ceiling models stop starving input space.
+- Image provider failures surface the real error detail instead of a bare
+  exception type; the OpenRouter `/images` path now forwards the binding
+  `format` option.
+- Scheduled-run SSE 404 made approval cards unreachable; runtime install
+  progress percentage was hidden.
+- "% cached" context figure now divides by the provider-reported input
+  token count instead of the local estimate (was exceeding 100%).
+- Generated images are centered in the preview panel.
+
 ## [0.2.6] — 2026-12-02 "Agent Rooms & Collaboration"
 
 ### Added

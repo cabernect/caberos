@@ -59,11 +59,25 @@ count và aggregate CSV/XLSX row đã lưu. `web_search` dùng DDGS hoặc dedic
 search service đã cấu hình.
 
 `image_generate` và `image_edit` là egress capability, mặc định cần approval;
-output được track dưới `artifacts/` của workspace đã pin. Dictation và Read
-Aloud là operator action, không phải capability để agent gọi.
+output được track dưới `artifacts/` của workspace đã pin. Agent có thể truyền
+tham số bố cục tùy chọn — `aspect_ratio`, `resolution`, `size` và `quality` —
+provider sẽ clamp theo khả năng từng model. Các option pin trên binding
+(Size, Resolution, Quality, Format) là chính sách của operator và được ưu tiên
+hơn tham số agent truyền vào. Dictation và Read Aloud là operator action,
+không phải capability để agent gọi.
 
 Xem [Workspace, Tools và speech](/vi/docs/guides/workspaces-and-tools/) để cấu
 hình search, image, speech và terminal local.
+
+## Lập lịch qua hội thoại
+
+Agent quản lý cùng scheduler bền vững với trang Schedules thông qua các tool
+được cấp quyền: `schedule_list` và `schedule_get` để xem, `schedule_propose`
+để dựng proposal đã validate (không áp dụng), `schedule_create` và
+`schedule_update` để áp dụng — hai tool cuối mặc định cần approval. Quy trình
+là propose → review → confirm: proposal hiển thị config chuẩn hóa, giờ chạy
+tiếp theo và cảnh báo trên approval card trước khi kích hoạt. Built-in skill
+`schedule-management` mô tả flow này cho agent.
 
 ## Chọn capability set
 

@@ -418,6 +418,118 @@ class TestSearchHistoryTool:
         assert "connection refused" in result["results"][0]["content"]
 
 
+class TestUnifiedSearchHistory:
+    """search_history merges messages + session summaries + durable entries."""
+
+    async def _seed(self, db):
+        from sqlalchemy import text
+
+        from agentos.memory import recall
+        from agentos.memory.episodic import index_message
+        from agentos.models.run import Message, Run
+
+        await _create_contact(db, "contact-1")
+        db.add(Session(id="sess-1", agent_id="test-agent", contact_id="contact-1"))
+        db.add(
+            Run(
+                id="run-1",
+                session_id="sess-1",
+                contact_id="contact-1",
+                agent_id="test-agent",
+                status="completed",
+            )
+        )
+        db.add(
+            Message(
+                id="msg-1",
+                run_id="run-1",
+                role="user",
+                content="deploy failed with ECONNREFUSED",
+                seq=0,
+            )
+        )
+        await index_message(
+            db,
+            message_id="msg-1",
+            run_id="run-1",
+            session_id="sess-1",
+            agent_id="test-agent",
+            content="deploy failed with ECONNREFUSED",
+        )
+        await db.execute(
+            text(
+                "INSERT INTO session_summaries_fts "
+                "(session_id, agent_id, contact_id, summary) "
+                "VALUES ('sess-1','test-agent','contact-1',"
+                "'Worked on deploy pipeline fixes')"
+            )
+        )
+        await recall.store_snippet(
+            db,
+            "contact-1",
+            "test-agent",
+            "deploy-pref",
+            "deploy strategy is blue-green",
+            run_id=None,
+        )
+        await recall.store_snippet(
+            db,
+            "contact-1",
+            "test-agent",
+            "scratch",
+            "deploy scratch note",
+            run_id="run-1",
+        )
+        await db.commit()
+
+    async def test_unified_sources_labeled(self, db):
+        from agentos.capabilities.tools.memory import search_history
+
+        await self._seed(db)
+        result = await search_history(
+            {"query": "deploy", "limit": 10},
+            db=db,
+            agent_id="test-agent",
+            contact_id="contact-1",
+        )
+        sources = {r["source"] for r in result["results"]}
+        assert sources == {"message", "session_summary", "memory"}
+        # Run-scoped scratch never surfaces as durable recall.
+        assert all(r.get("key") != "scratch" for r in result["results"])
+
+
+class TestRelevantEntries:
+    """Bounded durable-entry recall for context injection."""
+
+    async def test_excludes_scratch_and_bounds_chars(self, db):
+        from agentos.memory import recall
+
+        await _create_contact(db, "contact-1")
+        await recall.store_snippet(
+            db, "contact-1", "test-agent", "alpha", "deploy alpha fact", run_id=None
+        )
+        await recall.store_snippet(
+            db, "contact-1", "test-agent", "beta", "deploy beta fact", run_id=None
+        )
+        await recall.store_snippet(
+            db, "contact-1", "test-agent", "scratch", "deploy scratch note", run_id="run-x"
+        )
+        await db.commit()
+
+        hits = await recall.relevant_entries(
+            db, "contact-1", "test-agent", "deploy", limit=5, char_budget=1000
+        )
+        keys = {h["key"] for h in hits}
+        assert "scratch" not in keys
+        assert keys <= {"alpha", "beta"}
+
+        tight = await recall.relevant_entries(
+            db, "contact-1", "test-agent", "deploy", limit=5, char_budget=10
+        )
+        # Oversized hits are excluded rather than overflowing the budget.
+        assert tight == []
+
+
 class TestContextAssembly:
     """System prompt assembly — past sessions injection."""
 

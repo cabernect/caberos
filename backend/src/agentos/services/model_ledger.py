@@ -8,8 +8,11 @@ because its receipt couldn't be filed).
 """
 
 import logging
+import re
 from typing import Any
 
+from ..harness.memory_prompts import MEMORY_CREDENTIAL_ASSIGNMENT_PATTERN
+from ..redaction import redact_text
 from .call_accounting import CallRateSnapshot
 from .cost_assessment import assess_usage
 from .usage_receipts import normalize_usage, reported_amount
@@ -121,6 +124,18 @@ async def record_system_call(
             cached = response.cached_tokens
             thinking = response.thinking_tokens
             cost = response.cost or 0.0
+            if (detail or {}).get("operation") in ("session_close_summary", "memory_extract"):
+                output = getattr(response, "content", None)
+                if isinstance(output, str):
+                    # Rejected extraction proposals may contain credentials.
+                    # Never retain those as an inspectable model output.
+                    if re.search(
+                        MEMORY_CREDENTIAL_ASSIGNMENT_PATTERN,
+                        re.sub(r"""[\\'"]""", "", output),
+                    ):
+                        output = "[Output omitted: credential-like content]"
+                    output = redact_text(output, 12000)[0]
+                    detail = {**(detail or {}), "post_run_output": output}
             if getattr(response, "cost_source", None) is not None:
                 detail = {**(detail or {}), "cost_source": response.cost_source}
             receipt = getattr(response, "cost_receipt", None)

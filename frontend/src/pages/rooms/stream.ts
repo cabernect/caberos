@@ -92,6 +92,8 @@ function upsertTool(
     approval_id: data.approval_id ?? existing?.approval_id,
     approval_batch_id: data.approval_batch_id ?? existing?.approval_batch_id,
     approval_batch_size: data.approval_batch_size ?? existing?.approval_batch_size,
+    deadline_at: data.deadline_at ?? existing?.deadline_at ?? null,
+    gate_reason: data.gate_reason ?? existing?.gate_reason ?? null,
     elicitation_id: data.elicitation_id ?? existing?.elicitation_id,
   };
   toolCalls.set(data.id, tool);
@@ -161,6 +163,8 @@ function upsertSubTool(sub: SubAgentStream, data: Record<string, any>): SubAgent
     approval_id: data.approval_id ?? existing?.approval_id,
     approval_batch_id: data.approval_batch_id ?? existing?.approval_batch_id,
     approval_batch_size: data.approval_batch_size ?? existing?.approval_batch_size,
+    deadline_at: data.deadline_at ?? existing?.deadline_at ?? null,
+    gate_reason: data.gate_reason ?? existing?.gate_reason ?? null,
     elicitation_id: data.elicitation_id ?? existing?.elicitation_id,
   };
   toolCalls.set(data.id, tool);
@@ -214,12 +218,12 @@ export function applyRoomStreamEvent(
     const question = {
       id: data.id, question: data.question, options: data.options ?? null,
       multiSelect: Boolean(data.multi_select), toolCallId: data.tool_call_id,
-      subagentId,
+      subagentId, deadlineAt: data.deadline_at ?? null,
     };
     const questions = [...next.questions.filter((item) => item.id !== data.id), question];
     next = { ...next, questions, elicitation: questions[0] };
   } else if (event === "tool_call" &&
-      ["complete", "denied", "failed", "timeout", "interrupted"].includes(data.status)) {
+      ["complete", "denied", "failed", "timeout", "interrupted", "expired"].includes(data.status)) {
     for (const question of next.questions) {
       if (question.id === data.elicitation_id ||
           (question.toolCallId === data.id && question.subagentId === subagentId)) {

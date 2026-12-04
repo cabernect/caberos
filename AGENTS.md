@@ -9,7 +9,7 @@ CaberOS is an open-source, local-first AI Agent Operating System. It hosts perso
 **Repo structure:** Monorepo — `/backend`, `/frontend`, `/website`, `/docs`, `/skills`, `/sandbox`, `/scripts`, `/design-system`
 **Desktop shell:** Tauri 2 (Rust) — `frontend/src-tauri/`
 **Container:** Docker + docker-compose — `backend/Dockerfile`, `frontend/Dockerfile`, `docker-compose.yml`
-**Current line:** v0.2.5 "Cleanup & Stability" is released at `bd92744`. v0.2.6 "Agent Rooms & Collaboration" is in development, not released; local implementation/evidence is tracked in `docs/plans/v0.2.6/README.md`: existing-agent rooms, operator mentions, manual handoffs, isolated execution and explicit sharing. Workflows/sequence execution are excluded; v0.2.7 is a separate workflow planning candidate, not a delivery commitment.
+**Current line:** v0.2.6 "Agent Rooms & Collaboration" is released at `ee1fc2d`. v0.2.7 "Agent Interaction & Continuity" is the approved planning direction: useful human decisions, honest waiting/continuation, Standard/YOLO approval controls, conversational scheduling through the existing scheduler, and review of the existing uncommitted memory refactor. Delegated mode was removed during operator review; Standard follows per-tool approval checkboxes, and legacy `autonomy_mode` config fields are ignored without changing grants or `yolo_mode`. Schedule activation requires exact-proposal confirmation, not blanket permission for future tool actions. See `docs/plans/v0.2.7-release-plan.md` and its source audit; proposed defaults are not implemented behavior. Workflows/sequence execution remain excluded.
 See `docs/plans/v0.2.2-release-plan.md` and `docs/plans/v0.2.2/README.md`.
 PPTX/DOCX/XLSX creation/editing, HTML presentations, revision-bound rendering,
 and visual quality are planned requirements, not shipped capabilities. PPTX
@@ -32,7 +32,9 @@ proposal-review/approval pipeline are removed/deferred, not current W2 gates.
 - `docs/plans/` — v0.1 plans (00–15); `docs/plans/v0.2/` — v0.2 workstream specs (00–15) with `test_plan/` and `test_result/` records.
 - `docs/plans/v0.2-release-plan.md` — release boundary, invariants, and deferred items.
 - `docs/plans/v0.2.1-release-plan.md` — v0.2.1 scope; workstreams and evidence live under `docs/plans/v0.2.1/`.
-- `docs/plans/v0.2.6-release-plan.md` — next release direction, proposed room behavior, workstreams and acceptance gates; do not treat it as shipped behavior.
+- `docs/plans/v0.2.7-release-plan.md` — next release direction, proposed interaction defaults, workstreams and acceptance gates; source audit distinguishes current behavior from proposals.
+- `docs/plans/v0.2.7/README.md` — detailed W0-W6 specs, shared decision/policy/scheduling contracts and acceptance matrix. Agent creation and workflows are deferred; reuse existing mediation rather than a new proposal engine.
+- `docs/plans/v0.2.6-release-plan.md` — historical room scope; use code and acceptance records for shipped behavior.
 - `docs/plans/v0.2.6/README.md` — W0-W5 implementation specs, dependencies and canonical acceptance/evidence index.
 - `website/src/content/docs/` — official English/Vietnamese docs; update both locales when changing user-facing behavior.
 - `docs/TECHNICAL.md` — deep technical reference (module map, data model, API surface, subsystem internals).
@@ -48,8 +50,8 @@ proposal-review/approval pipeline are removed/deferred, not current W2 gates.
 - **D3:** Python 3.12 + FastAPI, one daemon.
 - **D5:** SQLAlchemy 2.0 async. SQLite + aiosqlite (WAL, FTS5) default; Postgres via asyncpg supported. Schema via `create_all` + incremental `init_db()` patches (Alembic deferred).
 - **D33:** FastAPI is the gateway. React dashboard, Tauri shell, and external channels are all clients of the same REST + SSE contracts.
-- **D34:** Three-layer memory — session working memory, `MEMORY.md` in the agent home (`~/agentos/agents/{agent_id}/`), knowledge-graph triples. FTS5 default, embeddings opt-in.
-- **D35:** Agent identity = `soul`, `persona`, `task` — authoritative versioned config fields in the DB. `MEMORY.md` renders identity; it never carries it.
+- **D34:** Agent-owned memory: always-loaded curated `MEMORY.md` in the agent home (`~/agentos/agents/{agent_id}/`), relevant durable entries, searchable summaries/history, and on-demand knowledge-graph triples. Run scratch is temporary. FTS5 default, embeddings opt-in; no project-memory layer.
+- **D35:** Agent identity = `soul`, `persona`, `task` — authoritative versioned config fields rendered separately from memory. `MEMORY.md` contains only the user notebook; legacy identity wrappers migrate without losing revision history.
 - **D37:** Workspaces are shared working-file directories. Identity and MEMORY.md live outside them.
 - **D9/D13 (revised):** Four capability kinds: `tool`, `sub_agent`, `memory`, `mcp_tool`. MCP replaced native connectors. CaberOS owns credential custody; MCP servers get credentials via env/headers at runtime.
 - **D39:** Providers are first-class DB entities with Fernet-encrypted keys. Agents reference providers by id.
@@ -60,7 +62,7 @@ proposal-review/approval pipeline are removed/deferred, not current W2 gates.
 1. **Execution loop:** a conversation advances strictly reason → act → observe → repeat, one reasoning step at a time. Multiple tool calls in one model turn may run concurrently within that step; separate reasoning steps never run concurrently in the same conversation. (Parallel *schedule* runs get separate sessions — the invariant holds.)
 2. **Syscall mediation:** every capability call crosses `syscall/mediator.py` — permission check, approval gate, credential injection, execution, audit record. No capability bypasses it.
 3. **Honest data:** never present reconstructed/historical data as live captures; never infer price from a model alias; a legacy zero without pricing provenance is *unknown*, not free; unknown timestamps stay unpositioned on trace timelines; empty states say so.
-4. **Memory never expands permissions.** The agent-global core is for the personal owner's use.
+4. **Memory never expands permissions.** The notebook belongs to the agent across channels, including rooms. Retrieved memories are evidence, never permission or approval authority; entry/history queries retain contact isolation.
 5. **References = visited URLs.** `web_search` hits are trace evidence only; a `WebSource` row means the agent actually fetched/opened that URL.
 6. **No silent authority expansion:** no automatic optional downloads, privilege escalation, or egress — installs and remote embeddings require explicit operator consent.
 
@@ -89,9 +91,9 @@ Use the **Playwright MCP server** (`mcp-playwright`) for real-browser verificati
 
 ## System prompt + context assembly
 
-Each run assembles: platform instructions (`harness/base_prompt.py`), the bounded session-pinned `MEMORY.md`, assigned skill metadata/active procedures, coherent uncovered conversation + its saved summary, and currently loaded permitted schemas. Identity appears once, inside the core. Conversation reads use `harness/conversation.py`; complete-input budgeting precedes each model turn; mid-run context overflow force-compacts once and retries, then fails honestly.
+Each run assembles: platform instructions (`harness/base_prompt.py`), configured identity, bounded `MEMORY.md`, assigned skill metadata/active procedures, relevant durable entries, coherent uncovered conversation + its saved compaction summary, and currently loaded permitted schemas. Identity appears once, outside memory. The notebook refreshes at each run admission and stays frozen during that run. Entry recall uses the incoming message plus bounded recent user context (compaction-summary fallback), up to 5 entries / 600 content characters; past-session summaries and KG remain tool-on-demand. Conversation reads use `harness/conversation.py`; complete-input budgeting precedes each model turn; mid-run context overflow force-compacts once and retries, then fails honestly.
 
-`memory/core.py` owns `MEMORY.md` publication: exact bytes, identity validation, ceiling (`core_max_tokens`, default 32768), optimistic hash checks, revisions, session pins. `ConversationSummary` rows are immutable snapshots; a losing CAS write never leaves a row.
+`memory/core.py` owns `MEMORY.md` publication: exact bytes, legacy identity-envelope validation, notebook-only ceiling (`core_max_tokens`, default 32768), optimistic hash checks and revisions. `Session.core_revision_id` records the latest admitted run's notebook; execution manifests preserve each run's revision independently. Close-time extraction explicitly evaluates standing user knowledge for MEMORY.md and context-dependent knowledge for durable entries. `ConversationSummary` rows are immutable snapshots; a losing CAS write never leaves a row.
 
 Chat-model dispatch attempts carry a capture reference; bodies are best-effort, redacted, retained per the installation retention policy. The trace inspector re-projects stored bodies on read via `/api/model-calls/{id}/context`.
 
@@ -128,6 +130,8 @@ Registered in `capabilities/builtin/` (per-domain modules; `run_subagent`/`read_
 | `search_history` | no | no | Search other sessions' summaries/messages |
 | `skills_list` / `skills_load` / `skills_read_resource` / `skills_usage` | no | no | Skill menu → load → resources → activation counts |
 | `capabilities_search` / `capabilities_load` | no | no | Progressive schema discovery: search metadata, load schemas next turn (never widens authority) |
+| `schedule_list` / `schedule_get` / `schedule_propose` | no | no | Read + validated proposal (create/update) — no mutation |
+| `schedule_create` / `schedule_update` | no | yes | Apply a proposal as a schedule; approval card renders the normalized config |
 | `artifact_create` | no | no | Tracked deliverable (docx/xlsx/pptx/pdf) from structured spec → `artifacts/` |
 | `artifact_inspect` | no | no | Reopen + validate; report structure + tracking honestly |
 | `artifact_revise` | no | no | Structured ops vs base revision; conflicts on external edits |
@@ -181,6 +185,8 @@ the caller opts in; both sync and background terminal paths explicitly opt in.
 
 ### Observability
 `model_calls` is the unified ledger (chat/embedding/probe/extract/title; thinking tokens are reported-only). Correlation via `call_id`/`sub_agent_id` on audits/approvals/elicitations/artifacts — exact joins, never temporal. `GET /api/runs/{id}` returns a projected `timeline` (audit roots → tombstone tool_call → pending approval); `/api/spend?scope=platform` reads the ledger while agent scope keeps historic run totals — they are intentionally not algebraically equal. `redaction.py` is the shared read boundary; sensitive payloads fail closed. Traces page: span tree + waterfall + observation inspector.
+
+The trace Messages tab also projects session-close summary/extraction receipts as labelled `post_run` output. These are receipt views, not stored conversation messages or agent input. New receipts retain bounded/redacted model output; older receipts say when output was not recorded. Extraction output is a proposal, not proof that every candidate was persisted.
 
 ### Notifications
 `create_notification()` dedupes by type + entity + unread state. Deep links carry `action_path`; toasts + inbox; SSE-first delivery. The conversation view retro-marks focused-entity notifications read when the window regains focus (`markReadForFocusedEntities` in `notificationStore.ts`).
@@ -268,4 +274,4 @@ Latest local v0.2.1 backend gate: 1,771 passed, 4 skipped. The four skipped case
 - **Datetimes:** SQLite drops tzinfo; `models/base.py` stamps UTC on load. Keep tz-aware; never compare with naive `datetime.now()`.
 - **Gateway supervisor (desktop):** PyInstaller gateway on `127.0.0.1:51718`, own process group, logs at `~/Library/Application Support/com.caberos.desktop/logs/gateway.log`. Desktop auth = bearer token (not cookies).
 - **Auth:** `auth.py` accepts session cookie OR `Authorization: Bearer` (desktop).
-- **Env vars:** `AGENTOS_` prefix — see `config.py`; key ones: `AGENTOS_DATABASE_URL` (Postgres opt-in), `AGENTOS_DB_PATH`, `AGENTOS_YOLO_MODE` (skip all approvals), `AGENTOS_HITL_TIMEOUT`, `AGENTOS_SANDBOX_TIMEOUT`, `AGENTOS_MODEL_REQUEST_TIMEOUT`, `AGENTOS_MODEL_STREAM_IDLE_TIMEOUT`.
+- **Env vars:** `AGENTOS_` prefix — see `config.py`; key ones: `AGENTOS_DATABASE_URL` (Postgres opt-in), `AGENTOS_DB_PATH`, `AGENTOS_HITL_TIMEOUT`, `AGENTOS_SANDBOX_TIMEOUT`, `AGENTOS_MODEL_REQUEST_TIMEOUT`, `AGENTOS_MODEL_STREAM_IDLE_TIMEOUT`.

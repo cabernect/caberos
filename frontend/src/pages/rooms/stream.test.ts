@@ -162,3 +162,68 @@ describe("room stream reducer", () => {
     expect(stream.questions.map((question) => question.id)).toEqual(["q1"]);
   });
 });
+
+describe("decision lifecycle fields", () => {
+  it("carries deadline_at through pending approval upserts", () => {
+    let stream = createRoomStream();
+    stream = applyRoomStreamEvent(stream, "tool_call", {
+      id: "call-1",
+      capability: "terminal",
+      args: { command: "ls" },
+      status: "pending_approval",
+      approval_id: "ap-1",
+      deadline_at: "2026-12-03T10:00:00+00:00",
+    });
+    expect(stream.streaming.toolCalls.get("call-1")?.deadline_at).toBe(
+      "2026-12-03T10:00:00+00:00",
+    );
+
+    // A later event without deadline_at must not erase it.
+    stream = applyRoomStreamEvent(stream, "tool_call", {
+      id: "call-1",
+      capability: "terminal",
+      args: { command: "ls" },
+      status: "pending_approval",
+      approval_id: "ap-1",
+    });
+    expect(stream.streaming.toolCalls.get("call-1")?.deadline_at).toBe(
+      "2026-12-03T10:00:00+00:00",
+    );
+  });
+
+  it("carries deadlineAt on clarifying questions", () => {
+    let stream = createRoomStream();
+    stream = applyRoomStreamEvent(stream, "clarifying_question", {
+      id: "el-1",
+      tool_call_id: "call-1",
+      question: "Which env?",
+      options: ["dev", "prod"],
+      multi_select: false,
+      deadline_at: "2026-12-03T10:00:00+00:00",
+    });
+    expect(stream.questions[0]?.deadlineAt).toBe("2026-12-03T10:00:00+00:00");
+  });
+
+  it("clears a pending question when its call expires", () => {
+    let stream = createRoomStream();
+    stream = applyRoomStreamEvent(stream, "clarifying_question", {
+      id: "el-1",
+      tool_call_id: "call-1",
+      question: "Which env?",
+      options: null,
+      multi_select: false,
+    });
+    expect(stream.questions).toHaveLength(1);
+
+    stream = applyRoomStreamEvent(stream, "tool_call", {
+      id: "call-1",
+      capability: "agent_ask_user",
+      args: {},
+      status: "expired",
+      result: { expired: true },
+      elicitation_id: "el-1",
+    });
+    expect(stream.questions).toHaveLength(0);
+    expect(stream.elicitation).toBeNull();
+  });
+});

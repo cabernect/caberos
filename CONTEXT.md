@@ -6,6 +6,46 @@ demonstrated outcomes.
 
 ## Language
 
+**Operator Decision**:
+A request for human judgment during agent work, either permission for a
+specific action or clarification of what the operator wants.
+_Avoid_: Treating every decision as a permission grant.
+
+**Action Approval**:
+Operator permission for an identified action under a stated scope.
+_Avoid_: Treating silence, an unrelated answer, or approval of a different
+action as consent.
+
+**Clarification**:
+An answer that resolves missing task information, not additional authority.
+_Avoid_: Treating a question timeout as an empty answer from the operator.
+
+**Approval Mode**:
+Standard follows the operator's per-tool approval settings. YOLO bypasses
+approval prompts, not capability permissions or sandbox restrictions.
+Delegated mode was removed during v0.2.7 review; old `autonomy_mode` fields
+are ignored without changing tool grants or the per-agent YOLO flag.
+
+**Continuation**:
+Explicitly requested follow-up work using an earlier conversation's context,
+with authority and action validity checked again.
+_Avoid_: Promising that a finished or interrupted run resumes its old execution.
+
+**Conversational Scheduling**:
+Creating and managing scheduled agent work through conversation, with explicit
+confirmation of when and what will run before activation.
+_Avoid_: Workflow orchestration or blanket approval of future actions.
+
+**Scheduled Occurrence**:
+One due execution of a schedule, distinct from its recurring definition and
+from any retry of an earlier occurrence.
+_Avoid_: Workflow step or an always-running conversation.
+
+**Schedule Proposal**:
+A validated, unapplied description of a schedule change — normalized config,
+fire-time preview and readiness — that the operator confirms before activation.
+_Avoid_: An active schedule or blanket approval of future actions.
+
 **Agent Room**:
 A persistent shared discussion where an operator brings existing agents
 together and explicitly addresses work to selected participants.

@@ -120,7 +120,7 @@ Guardrails occur before and after inference, but the syscall mediator is the exe
 | Capability grants | Model requesting unapproved classes of action | An over-broad grant remains broad authority |
 | Progressive disclosure | Unnecessary schema exposure and confused tool selection | Context reduction is not authorization by itself |
 | Subject injection | Model selecting a different contact ID | Depends on correct channel/contact/session mapping |
-| Approvals | Unreviewed configured operations | Can be disabled per grant, remembered, auto-approved by channel policy, or globally skipped by YOLO mode |
+| Approvals | Unreviewed configured operations | Can be disabled per grant, remembered, auto-approved by channel policy, or skipped by the agent's YOLO mode |
 | Strict file path validation | `..` and symlink escape through native file tools | Open mode permits absolute host paths |
 | Shell sandbox | Unauthorized writes/network and protected private-tree reads under the selected backend | Runtime-readable files and enforcement differ by platform; separate live verification is required |
 | Input/output redaction | Common credential patterns in messages and replies | Heuristic and incomplete; attachments and arbitrary tool results need separate care |
@@ -136,7 +136,7 @@ For a new installation:
 3. Keep agent sandbox mode **Strict**.
 4. Give each agent a narrow task and explicit capability list.
 5. Keep terminal, web, and consequential MCP operations on approval.
-6. Keep **YOLO Mode** disabled.
+6. Keep **YOLO mode** disabled on every agent.
 7. Use on-demand mode for large integrations.
 8. Use separate least-privilege provider, MCP, and bot credentials.
 9. Configure a secret on every public webhook.
@@ -214,7 +214,7 @@ Webhook routes are public by design. If no webhook secret is configured, the Cab
 If you suspect a credential or session leak:
 
 1. Disable affected agents, channels, and MCP servers.
-2. Turn off YOLO mode.
+2. Turn off YOLO mode on the affected agents.
 3. Revoke the credential at the provider or platform first.
 4. Replace the stored credential in CaberOS.
 5. Log out active operator sessions where possible and change the operator password.
