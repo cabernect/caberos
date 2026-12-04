@@ -7,9 +7,22 @@ source gates run on `feat/v0.2.7` @ `e933b34`+docs: ruff check/format clean,
 pytest 2137 passed/4 skipped, eslint warnings-only, vitest 387 passed,
 `npm run build` OK, `check-version.sh` OK (all 0.2.6 — bump is a W6.9
 release-prep decision), `git diff --check` clean; website build blocked by
-local Node v22.22.3 < required 22.23.4 (locale check passed); packaged
-smoke and fresh-candidate browser pass not yet run. Depends on completed
-W1-W5 exits and W0 contracts. Owns integrated A01-A25; primary A17-A18.
+local Node v22.22.3 < required 22.23.4 (locale check passed).
+
+W6.8 evidence added 2026-12-04 (candidate `5cf7bb3`+working tree):
+- **Isolated QA instance**: fresh `AGENTOS_DB_PATH` backend on :8082 +
+  Vite on :5174 (`VITE_API_PROXY`). Playwright pass: first-run login
+  (admin/admin → must-change-password gate → skip), welcome modal,
+  Today/Traces render, zero console errors. QA instances torn down after.
+- **Packaged macOS backend smoke**: `scripts/build-gateway.sh` PyInstaller
+  bundle built clean; `caberos-gateway` binary on :8083 with isolated data
+  dir — honest port-conflict refusal on :8081 verified, fresh-DB boot,
+  `/health` 200, `POST /api/auth/login` 200 (admin/admin seeded),
+  `/api/agents` returns seeded agents. Windows runtime untested.
+- Not yet run: full scripted interaction story on this candidate (W6.2–
+  W6.5), upgrade rehearsal (W6.6), version bump + release notes (W6.9).
+Depends on completed W1-W5 exits and W0 contracts. Owns integrated
+A01-A25; primary A17-A18.
 
 ## Operator Outcome
 
