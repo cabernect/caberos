@@ -20,10 +20,11 @@ action as consent.
 An answer that resolves missing task information, not additional authority.
 _Avoid_: Treating a question timeout as an empty answer from the operator.
 
-**Delegated Autonomy**:
-Agent discretion over work within operator-granted authority, while mandatory
-human decisions remain outside that discretion.
-_Avoid_: Unrestricted execution or model-controlled permission grants.
+**Approval Mode**:
+Standard follows the operator's per-tool approval settings. YOLO bypasses
+approval prompts, not capability permissions or sandbox restrictions.
+Delegated mode was removed during v0.2.7 review; old `autonomy_mode` fields
+are ignored without changing tool grants or the per-agent YOLO flag.
 
 **Continuation**:
 Explicitly requested follow-up work using an earlier conversation's context,

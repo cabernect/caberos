@@ -894,11 +894,6 @@ class Pipeline:
         # Update session activity
         session.last_activity_at = datetime.now(UTC)
 
-        # Drop run-scoped agent-requested review gates (W3.5).
-        from .syscall.approval_registry import approval_registry
-
-        approval_registry.clear_run(run.id)
-
         _maybe_schedule_session_title(session, run, agent_config, result)
 
         await self.db.commit()

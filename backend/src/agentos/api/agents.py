@@ -111,7 +111,6 @@ class UpdateAgentRequest(BaseModel):
     compaction: dict[str, Any] | None = None
     sandbox_mode: str | None = None
     yolo_mode: bool | None = None
-    autonomy_mode: str | None = None
     workspace: str | None = None
 
 
@@ -282,7 +281,6 @@ async def get_agent_route(
         "workspace_is_managed": wm.is_managed_root(agent_id, resolved_ws),
         "sandbox_mode": config.sandbox_mode,
         "yolo_mode": config.yolo_mode,
-        "autonomy_mode": config.autonomy_mode,
     }
 
 
@@ -351,12 +349,6 @@ async def update_agent_route(
         config.sandbox_mode = req.sandbox_mode
     if req.yolo_mode is not None:
         config.yolo_mode = req.yolo_mode
-    if req.autonomy_mode is not None:
-        if req.autonomy_mode not in ("standard", "delegated"):
-            raise HTTPException(
-                status_code=422, detail="autonomy_mode must be standard or delegated"
-            )
-        config.autonomy_mode = req.autonomy_mode  # type: ignore[assignment]
     if req.capabilities is not None:
         from ..config_schema import CapabilityGrant
 

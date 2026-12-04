@@ -4,6 +4,7 @@ import { api, workspaceBackend, type PreviewSource } from "@/lib/api";
 import { useObjectUrl } from "@/components/previews/useObjectUrl";
 import { DiffBlock } from "@/components/DiffBlock";
 import { ThinkingBlock } from "@/components/ThinkingBlock";
+import { ApprovalProposalBody } from "@/components/proposalCards";
 import { Select } from "@/components/ui/select";
 
 export interface ToolCallData {
@@ -34,7 +35,7 @@ export interface ToolCallData {
 function gateReasonLabel(reason: string | null | undefined): string | null {
   switch (reason) {
     case "delegated_mandatory":
-      return "Mandatory review — delegated autonomy never skips this gate";
+      return "Review requested under the former Delegated policy";
     case "agent_review":
       return "The agent asked for your review";
     case "channel_auto_approve":
@@ -520,11 +521,7 @@ export function ToolCallBlock({ call, subagentStream, onPreview }: ToolCallBlock
                   </>
                 )}
               </div>
-              {detail && (
-                <div className="mt-2 break-all rounded-[8px] border border-line bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink-muted">
-                  {detail}
-                </div>
-              )}
+              <ApprovalProposalBody capability={call.capability} args={call.args} detail={detail} />
               <div className="mt-2 flex items-center gap-2">
                 <span className="font-mono text-[11px] text-ink-muted">
                   {approvalState === "pending" && "Requires approval"}
@@ -787,6 +784,27 @@ function describeCall(
       return { label: "Inspect document", detail: trunc(a.doc_id ?? a.id ?? a.path) };
     case "search_history":
       return { label: "Search history", detail: trunc(a.query) };
+    case "schedule_list":
+      return { label: "List schedules" };
+    case "schedule_get":
+      return { label: "View schedule", detail: trunc(a.schedule_id) };
+    case "schedule_propose": {
+      const op = str(a.op);
+      return {
+        label: op === "update" ? "Propose schedule update" : "Propose new schedule",
+        detail: trunc(str(a.name) ?? a.schedule_id),
+      };
+    }
+    case "schedule_create":
+    case "schedule_update": {
+      const proposal = a.proposal as Record<string, unknown> | undefined;
+      const name = str(proposal?.name);
+      const paused = proposal?.enabled === false ? " (paused)" : "";
+      return {
+        label: capability === "schedule_create" ? "Create schedule" : "Update schedule",
+        detail: name ? trunc(`${name}${paused}`) : undefined,
+      };
+    }
     default: {
       // MCP tools and anything unregistered: humanize the name.
       const words = capability.replace(/^mcp[._]/, "").replace(/[._-]+/g, " ").trim();

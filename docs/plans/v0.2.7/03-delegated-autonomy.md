@@ -1,5 +1,31 @@
 # W3 - Delegated Autonomy Within Mandatory Gates
 
+## Superseding Operator Decision
+
+Delegated mode and Amendment A1 below are withdrawn after operator review.
+The original proposal is retained below as design history, not current scope.
+
+Current W3 scope:
+
+- Standard follows each tool's `require_approval` grant, including MCP server
+  grants and existing channel/session/schedule policy.
+- YOLO skips approval prompts, but not permissions, sandbox restrictions or
+  schedule proposal/scope validation.
+- Composer and agent settings share a Standard / YOLO picker backed only by
+  the existing per-agent `yolo_mode` flag.
+- Remove `autonomy_mode` from config/API/UI. Existing stored fields are ignored
+  by config loading; grants and `yolo_mode` remain unchanged. No DB rewrite is
+  needed, and historical audit/approval rows are preserved.
+- `gate_reason` audit provenance is retained; `agent_request_review` was
+  removed — approval prompts come only from per-tool grants, existing
+  policies, and YOLO. No routine/mandatory classifier exists.
+
+Regression coverage: legacy Delegated config follows explicit web-search/fetch
+approval checkboxes, YOLO still bypasses prompts, effect metadata does not add
+gates, and audit rows identify the actual Standard/YOLO policy path.
+
+## Historical Proposal (Withdrawn)
+
 Status: planned. Depends on W0 D02/D04 and W1 resolution.
 Owns A01-A03; policy compatibility in A17 and scheduling in A20/A23.
 
@@ -68,3 +94,35 @@ second approval engine, or permission expansion through memory/skills.
 - [ ] Agent escalation and exact-call binding reuse W1's decision semantics.
 - [ ] Scheduled and restricted execution cannot bypass effective authority.
 - [ ] Settings, audit reasons, focused tests and browser interaction agree.
+
+## Amendment A1 — mandatory classification is effects-only (operator review correction)
+
+Operator review of the shipped implementation found delegated mode nearly
+indistinguishable from standard: `_requires_mandatory_review` treated **any
+egress** as mandatory, and since every approval-gated built-in is
+egress-flavoured, the routine class was empty in practice — a placebo mode.
+
+Corrected classification:
+
+- Mandatory = capability `effects` intersect `{external_write, destructive,
+  authority_grant}`. Nothing else. Bare egress is no longer mandatory.
+- The effects taxonomy already covers the opaque-execution rule (W3.3) without
+  special-casing: `terminal` carries `external_write`/`destructive`,
+  `browser_act` carries `external_write`, unknown MCP tools default to
+  mutating (`DEFAULT_MUTATING`). `browser_act` stays fully gated even for
+  harmless clicks; per-action granularity is possible future work, not this
+  amendment.
+- Read-only egress — `web_search`, `web_fetch`, `browser_open/observe/extract`
+  — is **routine** under delegated and executes without a prompt. Accepted
+  risk: a narrow exfiltration channel (data encoded in a fetched URL); bounded
+  because writes/destruction stay gated, every call is audit-logged with
+  `gate_reason`, and exploitation requires a compromised or injected model.
+- Resulting ladder: Standard asks for every approval-gated call; Delegated
+  runs reads free and gates writes/terminal/mutations; YOLO gates nothing
+  except delegated-mandatory when combined with delegated (mandatory still
+  outranks yolo per contracts.md).
+
+Regression tests: `test_delegated_read_only_egress_is_routine` (read-only
+egress runs silent), `test_delegated_mandatory_external_write_still_prompts`
+(yolo cannot bypass), plus the updated allowlist/test-run mandatory coverage
+using an `external_write` capability instead of `web_search`.

@@ -9,7 +9,7 @@ Delivery evidence index: [acceptance matrix](acceptance-matrix.md).
 
 ## Release Boundary
 
-Deliver interaction/continuity, Delegated autonomy within mandatory gates,
+Deliver interaction/continuity, Standard/YOLO approval controls,
 reviewed memory changes and conversational access to the existing scheduler.
 AgentBuilder creating persistent agents, agent management tools, workflow
 definitions/execution and automatic multi-agent orchestration are deferred to
@@ -23,10 +23,11 @@ engine does not.
 | W0 | [Contracts and fixtures](00-contracts-fixtures.md) | Released baseline + source audit | Shared prerequisites; no product pass |
 | W1 | [Decision lifecycle](01-decision-lifecycle.md) | W0 D01-D03, D07 | A04-A07, A09; lifecycle part of A17 |
 | W2 | [Conversation continuity](02-conversation-continuity.md) | W1 contracts; integrate W3/W5 projections | A08, A10-A12; UX portions of A03-A09 |
-| W3 | [Delegated autonomy](03-delegated-autonomy.md) | W0 D02/D04; W1 resolution | A01-A03; policy part of A17/A20/A23 |
+| W3 | [Approval controls (Delegated withdrawn)](03-delegated-autonomy.md) | W0 D02/D04; W1 resolution | A01-A03; policy part of A17/A20/A23 |
 | W4 | [Memory review](04-memory-review.md) | W0 baseline inventory + D06 | A13-A16 |
 | W5 | [Conversational scheduling](05-conversational-scheduling.md) | W0 D05; W1 confirmation; W3 precedence | A19-A25 |
 | W6 | [Integration and release](06-integration-release.md) | W1-W5 exits | All scenarios; primary A17-A18 |
+| W7 | [Bug fixes](07-bug-fixes.md) | W6 candidate state | W7 regression tests; matrix additions |
 
 ## Execution Order
 

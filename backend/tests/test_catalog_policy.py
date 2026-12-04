@@ -121,6 +121,33 @@ def test_context_allocation_reserves_output_without_inventing_input_capacity():
     assert "max_context_tokens" not in metadata
 
 
+def test_catalog_output_ceiling_never_starves_the_input_budget():
+    """W7.1: a huge theoretical output ceiling (deepseek-v4.1-flash: 384k of
+    a 1M window) must not become the reserve — the documented default does,
+    capped by the ceiling only when the ceiling is genuinely smaller."""
+    from agentos.providers.catalog_policy import DEFAULT_OUTPUT_RESERVE, resolve_input_budget
+
+    budget = resolve_input_budget(
+        {"context_window_tokens": 1_048_576, "max_output_tokens": 384_000}
+    )
+    assert budget["tokens"] == 1_048_576 - DEFAULT_OUTPUT_RESERVE
+    assert budget["output_reserve"] == DEFAULT_OUTPUT_RESERVE
+
+    # A genuinely small ceiling still bounds the reserve — the provider can
+    # never emit more than it.
+    budget = resolve_input_budget({"context_window_tokens": 16000, "max_output_tokens": 4000})
+    assert budget["tokens"] == 12000
+    assert budget["output_reserve"] == 4000
+
+    # Operator-configured per-call budget still wins over both.
+    budget = resolve_input_budget(
+        {"context_window_tokens": 1_048_576, "max_output_tokens": 384_000},
+        output_tokens=16_000,
+    )
+    assert budget["tokens"] == 1_048_576 - 16_000
+    assert budget["output_reserve"] == 16_000
+
+
 def test_run_ceiling_caps_explicit_model_budget():
     from agentos.providers.catalog_policy import resolve_input_budget
 

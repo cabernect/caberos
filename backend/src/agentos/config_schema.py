@@ -99,15 +99,8 @@ class AgentConfig(BaseModel):
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     sandbox_mode: Literal["strict", "open"] = "strict"  # strict=workspace only, open=any path
     # Per-agent approval bypass — skips approval gates for THIS agent's runs
-    # (including its sub-agent calls). The global AGENTOS_YOLO_MODE / settings
-    # flag remains the ops-level override for every agent.
+    # (including its sub-agent calls).
     yolo_mode: bool = False
-    # "standard" = every require_approval call prompts (legacy). "delegated" =
-    # routine gated calls proceed inside the delegated scope while
-    # mandatory-review calls (external_write/destructive effects or any
-    # egress) still require an explicit operator decision — yolo, session
-    # grants, schedule auto-approve and test auto-resolve cannot bypass them.
-    autonomy_mode: Literal["standard", "delegated"] = "standard"
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump()

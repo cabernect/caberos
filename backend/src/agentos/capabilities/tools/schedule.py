@@ -6,7 +6,9 @@ no HTTP hop, no duplicated scheduling logic. Mutations are proposal-bound:
 proposal with a payload hash; the mutation tools accept only that exact
 proposal, re-verify the hash, re-check revision freshness at execute
 time, and record a durable ``ScheduleMutation`` receipt in the same
-transaction so retries deduplicate honestly.
+transaction so retries deduplicate honestly. Pause/resume are
+``schedule_propose``/``schedule_update`` with ``enabled`` — resume
+proposals disclose the missed-work window before approval.
 """
 
 import hashlib
@@ -20,9 +22,7 @@ from ...models.schedule import Schedule, ScheduleMutation, ScheduleOccurrence
 from ..catalog import is_capability_granted
 
 SCHEDULES_URL = "/scheduler"
-_MUTATION_CAPS = frozenset(
-    {"schedule_create", "schedule_update", "schedule_pause", "schedule_resume"}
-)
+_MUTATION_CAPS = frozenset({"schedule_create", "schedule_update"})
 _PROPOSAL_FIELDS = ("op", "schedule_id", "expected_revision", "name", "enabled", "config")
 
 
@@ -191,22 +191,6 @@ async def schedule_get(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     }
 
 
-async def schedule_preview(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    """Read-only: next instants for a trigger spec. Persists nothing and
-    grants nothing."""
-    trigger = args.get("trigger") or {}
-    cfg = svc.build_revision_config(trigger=trigger, task_prompt="preview")
-    errors = [e for e in svc.validate_config(cfg) if not e.startswith("task_prompt")]
-    if errors:
-        return _err("invalid trigger", errors=errors)
-    count = min(max(int(args.get("count") or 5), 1), 50)
-    return {
-        "ok": True,
-        "timezone": trigger.get("timezone") or svc.DEFAULT_TZ,
-        "occurrences": svc.preview_occurrences(trigger, count),
-    }
-
-
 # -- proposal -----------------------------------------------------------------
 
 
@@ -217,8 +201,8 @@ async def schedule_propose(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
     agent_config = kwargs["agent_config"]
     agent_id = kwargs["agent_id"]
     op = str(args.get("op") or "")
-    if op not in ("create", "update", "resume"):
-        return _err("op must be create|update|resume")
+    if op not in ("create", "update"):
+        return _err("op must be create|update")
 
     proposal: dict[str, Any] = {
         "op": op,
@@ -229,15 +213,27 @@ async def schedule_propose(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
         "config": None,
     }
 
-    if op in ("update", "resume"):
+    if op == "update":
+        if not args.get("schedule_id"):
+            return _err(
+                "schedule_id is required for update — get it from schedule_list or schedule_get"
+            )
         sched, err = await _owned_schedule(db, agent_id, args.get("schedule_id"), for_mutation=True)
         if err:
             return err
-        expected = args.get("expected_revision")
         current = await _revision_number(db, sched)
-        if expected is None or int(expected) != current:
+        expected = args.get("expected_revision")
+        if expected is None:
+            # Small models reliably omit this — pin the current revision
+            # and mark the proposal so the approval shows it wasn't
+            # verified against a fresh read. A stale explicit value still
+            # errors below; the execute-time recheck is unchanged.
+            proposal["revision_unverified"] = True
+        elif int(expected) != current:
             return _err(
-                "expected_revision does not match the schedule's current revision",
+                "expected_revision does not match the schedule's current "
+                f"revision — re-read with schedule_get and pass "
+                f"expected_revision={current}",
                 current_revision=current,
             )
         proposal["schedule_id"] = sched.id
@@ -247,17 +243,18 @@ async def schedule_propose(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
         proposal["enabled"] = bool(args.get("enabled", sched.enabled))
         base_cfg = svc._rev_config(rev) if rev else {}
 
-        if op == "resume":
-            proposal["enabled"] = True
+        # Re-enabling a paused schedule discloses the missed-work window
+        # the missed policy will materialize — same honesty resume had.
+        if proposal["enabled"] and not sched.enabled:
             proposal["missed_window"] = _missed_window(sched, base_cfg)
-        else:
-            cfg = _build_config_from_args(args, base_cfg)
-            errors = svc.validate_config(cfg)
-            errors += _check_auto_approve(agent_config, cfg.get("auto_approve") or [])
-            if errors:
-                return _err("invalid schedule config", errors=errors)
-            proposal["config"] = cfg
-            proposal["preview"] = svc.preview_occurrences(cfg["trigger"], 5)
+
+        cfg = _build_config_from_args(args, base_cfg)
+        errors = svc.validate_config(cfg)
+        errors += _check_auto_approve(agent_config, cfg.get("auto_approve") or [])
+        if errors:
+            return _err("invalid schedule config", errors=errors)
+        proposal["config"] = cfg
+        proposal["preview"] = svc.preview_occurrences(cfg["trigger"], 5)
     else:  # create
         cfg = _build_config_from_args(args, None)
         errors = svc.validate_config(cfg)
@@ -468,111 +465,6 @@ async def schedule_update(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]
             "enabled": sched.enabled,
             "revision_number": rev.revision_number if rev else current,
             "next_fire_at": _iso(sched.next_fire_at),
-            "schedules_url": SCHEDULES_URL,
-            "delivery": proposal.get("delivery"),
-        }
-        await _record_mutation(
-            db,
-            agent_id=agent_id,
-            op="update",
-            key=key,
-            payload_hash=proposal["payload_hash"],
-            schedule_id=sched.id,
-            result=result,
-            run_id=kwargs.get("run_id"),
-        )
-        await db.commit()
-    return result
-
-
-async def schedule_pause(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    """Freeze future fires without deleting anything. Safe direction —
-    no approval gate; still deduplicated and agent-scoped."""
-    db = kwargs["db"]
-    agent_id = kwargs["agent_id"]
-    key = str(args.get("idempotency_key") or "").strip()
-    if not key:
-        return _err("idempotency_key is required")
-    payload_hash = hashlib.sha256(
-        svc.canonical_config(
-            {"op": "pause", "schedule_id": str(args.get("schedule_id") or "")}
-        ).encode()
-    ).hexdigest()
-
-    async with kwargs.get("db_lock") or _null_lock():
-        prior = await _dedup_lookup(db, agent_id, key, payload_hash)
-        if prior is not None:
-            return prior
-        sched, err = await _owned_schedule(db, agent_id, args.get("schedule_id"), for_mutation=True)
-        if err:
-            return err
-        sched.enabled = False
-        await db.flush()
-        result = {
-            "ok": True,
-            "schedule_id": sched.id,
-            "enabled": False,
-            "next_fire_at": _iso(sched.next_fire_at),
-            "note": (
-                "Paused — the frozen fire time is kept; resume applies "
-                "the missed-run policy to the gap."
-            ),
-            "schedules_url": SCHEDULES_URL,
-        }
-        await _record_mutation(
-            db,
-            agent_id=agent_id,
-            op="pause",
-            key=key,
-            payload_hash=payload_hash,
-            schedule_id=sched.id,
-            result=result,
-            run_id=kwargs.get("run_id"),
-        )
-        await db.commit()
-    return result
-
-
-async def schedule_resume(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    db = kwargs["db"]
-    agent_id = kwargs["agent_id"]
-    key = str(args.get("idempotency_key") or "").strip()
-    if not key:
-        return _err("idempotency_key is required")
-    proposal, err = await _verified_proposal(args, "resume")
-    if err:
-        return err
-
-    async with kwargs.get("db_lock") or _null_lock():
-        prior = await _dedup_lookup(db, agent_id, key, proposal["payload_hash"])
-        if prior is not None:
-            return prior
-        sched, err = await _owned_schedule(
-            db, agent_id, proposal.get("schedule_id"), for_mutation=True
-        )
-        if err:
-            return err
-        current = await _revision_number(db, sched)
-        if current != int(proposal.get("expected_revision") or -1):
-            return _err(
-                "schedule changed since the proposal was made — call schedule_propose again",
-                current_revision=current,
-            )
-        was_enabled = sched.enabled
-        sched.enabled = True
-        # Frozen next_fire_at + now define the gap — the missed policy
-        # decides what actually launches. This is the same sweep the
-        # operator resume endpoint runs.
-        await svc._sweep_schedule(db, sched, svc._now())
-        await db.flush()
-        rev = await svc.current_revision(db, sched)
-        result = {
-            "ok": True,
-            "schedule_id": sched.id,
-            "enabled": True,
-            "was_enabled": was_enabled,
-            "revision_number": rev.revision_number if rev else current,
-            "next_fire_at": _iso(sched.next_fire_at),
             "missed_window": proposal.get("missed_window"),
             "schedules_url": SCHEDULES_URL,
             "delivery": proposal.get("delivery"),
@@ -580,7 +472,7 @@ async def schedule_resume(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]
         await _record_mutation(
             db,
             agent_id=agent_id,
-            op="resume",
+            op="update",
             key=key,
             payload_hash=proposal["payload_hash"],
             schedule_id=sched.id,

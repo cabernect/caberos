@@ -70,37 +70,37 @@ best-effort delivery of persisted state, not state authority; failure to notify
 cannot approve, extend or resolve a decision. Bound repeated model re-asking
 after expiry so the feature does not produce an approval/notification loop.
 
-## D04 - Effective Authority And Delegated Autonomy
+## D04 - Effective Authority And Approval Modes
 
 Enforcement order, independent of channel/client:
 
 1. Reject calls outside capability, subject/contact, sandbox, Plan Mode or
    restricted-execution constraints.
-2. Bind execution inputs and determine mandatory review requirements.
-3. Under Delegated, mandatory review outranks global/per-agent legacy YOLO,
-   channel auto-approval, session allowlists and schedule auto-approval.
-4. For other calls, apply the operator-configured scoped routine policy.
-   Unknown scope is not a safe scope.
-5. Agent-requested review can add a gate but cannot remove one.
+2. Bind execution inputs and read the operator's per-tool/server approval grant.
+3. Standard uses the existing channel policy, session allowlists, schedule
+   auto-approval and test-run policy. Otherwise, checked approvals prompt;
+   unchecked approvals do not.
+4. YOLO skips approval prompts, but never the constraints in step 1.
+5. Clarification (`agent_ask_user`) never becomes permission; tool grants
+   and channel/session/schedule policies stay server-side only.
 6. Execute only after effective authority and valid decision are established;
    record the reason and policy provenance.
 
-W0 must supply the concrete supported rule/scoping matrix before W3 enables
-Delegated. Existing effect metadata helps classify possibilities, not prove
-per-call intent. Arbitrary shell text, browser actions and MCP annotation hints
-cannot be downgraded by a guessed safety classifier.
-
-Preserve legacy agents' effective settings until deliberately changed. The
-legacy YOLO path must not leak into Delegated through inheritance. Always
-confirm security-sensitive configuration mutations introduced in this release.
-Restricted reflection/sub-agents cannot gain broader authority from this mode.
+Delegated mode was removed during operator review. Effect metadata does not
+override approval checkboxes. Old `autonomy_mode` fields are ignored when
+loading stored config; explicit grants and `yolo_mode` remain unchanged.
+Historical policy provenance is retained, not relabelled.
 
 ## D05 - Conversational Schedule Management
 
 Use existing scheduler definitions, immutable revisions and occurrences.
-Proposed tool surface: inspect/list, preview, create, edit, pause and resume.
-Final names are W0 output. Do not expose arbitrary agent IDs, `auto_approve`
-grants, heartbeat editing or credentials as unrestricted model arguments.
+Implemented tool surface (5): `schedule_list`, `schedule_get`,
+`schedule_propose`, `schedule_create`, `schedule_update`. Preview is folded
+into propose/get responses; pause and resume are `schedule_update` with
+`enabled` false/true — both approval-gated, and a resume proposal discloses
+the missed-work window before confirmation. Do not expose arbitrary agent
+IDs, `auto_approve` grants, heartbeat editing or credentials as unrestricted
+model arguments.
 
 Scheduling is a mediated capability, not direct calls to operator HTTP routes.
 W0 must resolve explicit opt-in/migration for existing agents whose omitted

@@ -21,6 +21,8 @@ import { ThinkingToggle } from "@/components/ThinkingToggle";
 import { Button } from "@/components/ui/button";
 import { FilterPills } from "@/components/ui/filter-pills";
 import { Select } from "@/components/ui/select";
+import { AutonomyPicker } from "@/components/AutonomyPicker";
+import { AUTONOMY_DESCRIPTIONS, type AutonomyLevel } from "@/lib/autonomy";
 
 interface SettingsOverlayProps {
   agent: Agent | null;
@@ -601,70 +603,33 @@ function CapabilitiesTab({
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [allCaps, setAllCaps] = useState<CapabilityInfo[]>(FALLBACK_CAPABILITIES);
-  // Per-agent YOLO — skips approval gates for this agent only. The global
-  // AGENTOS_YOLO_MODE / persisted flag is an ops override: when it's on,
-  // every agent bypasses approvals and this toggle is advisory.
+  // Per-agent YOLO — skips approval gates for this agent only.
   const [yoloMode, setYoloMode] = useState(agent?.yolo_mode ?? false);
-  const [globalYolo, setGlobalYolo] = useState(false);
-  // Delegated autonomy — routine gated calls proceed without prompts while
-  // mandatory-review calls (external writes, destructive effects, any
-  // egress) still require an explicit operator decision. Opt-in only.
-  const [autonomyMode, setAutonomyMode] = useState<
-    "standard" | "delegated"
-  >(agent?.autonomy_mode ?? "standard");
 
   useEffect(() => {
     setYoloMode(agent?.yolo_mode ?? false);
   }, [agent?.yolo_mode]);
 
-  useEffect(() => {
-    setAutonomyMode(agent?.autonomy_mode ?? "standard");
-  }, [agent?.autonomy_mode]);
+  const effectiveLevel: AutonomyLevel = yoloMode ? "yolo" : "standard";
 
-  useEffect(() => {
-    api.getYoloMode().then((r) => setGlobalYolo(r.yolo_mode)).catch(() => {});
-  }, []);
-
-  const toggleYolo = async () => {
-    if (!agent) return;
-    const next = !yoloMode;
-    setYoloMode(next);
+  const setAutonomy = async (level: AutonomyLevel) => {
+    if (!agent || level === effectiveLevel) return;
+    const prevYolo = yoloMode;
+    setYoloMode(level === "yolo");
     try {
-      await api.updateAgent(agent.id, { yolo_mode: next });
-      showSaved(next ? "YOLO mode ON — approvals disabled" : "YOLO mode OFF");
+      await api.updateAgent(agent.id, { yolo_mode: level === "yolo" });
+      showSaved(
+        level === "yolo"
+          ? "YOLO mode — approvals disabled"
+          : "Standard approvals restored",
+      );
       window.dispatchEvent(
         new CustomEvent("caberos:yolo-mode", {
-          detail: { agentId: agent.id, enabled: next },
+          detail: { agentId: agent.id, enabled: level === "yolo" },
         }),
       );
     } catch {
-      setYoloMode(!next); // revert on error
-    }
-  };
-
-  const setAutonomy = async (mode: "standard" | "delegated") => {
-    if (!agent || mode === autonomyMode) return;
-    const prev = autonomyMode;
-    setAutonomyMode(mode);
-    try {
-      await api.updateAgent(agent.id, { autonomy_mode: mode });
-      showSaved(
-        mode === "delegated"
-          ? "Delegated autonomy ON — routine actions proceed, mandatory gates remain"
-          : "Standard approvals restored",
-      );
-    } catch {
-      setAutonomyMode(prev); // revert on error
-    }
-  };
-
-  const disableGlobalYolo = async () => {
-    try {
-      await api.setYoloMode(false);
-      setGlobalYolo(false);
-      showSaved("Global YOLO override off");
-    } catch {
-      showSaved("Global override is env-pinned — unset AGENTOS_YOLO_MODE");
+      setYoloMode(prevYolo);
     }
   };
 
@@ -887,86 +852,23 @@ function CapabilitiesTab({
 
   return (
     <div className="space-y-3">
-      {/* YOLO mode banner — per-agent approval bypass */}
-      <div
-        className={`flex items-center justify-between rounded-lg border px-4 py-3 transition ${
-          yoloMode || globalYolo ? "border-danger bg-danger-tint" : "border-line"
-        }`}
-      >
-        <div>
-          <div className="flex items-center gap-2">
-            <span className="text-[13px] font-semibold text-ink">YOLO Mode</span>
-            {(yoloMode || globalYolo) && (
-              <span className="rounded-full bg-danger px-2 py-0.5 text-[9px] font-mono uppercase text-white">
-                Active
-              </span>
-            )}
-          </div>
-          <p className="mt-0.5 text-[11px] text-ink-3">
-            Skip approval gates for this agent only. Tools execute immediately without confirmation.
-          </p>
-          {globalYolo && (
-            <p className="mt-0.5 text-[11px] font-medium text-danger">
-              Forced on for all agents via the global YOLO setting.{" "}
-              <button
-                type="button"
-                onClick={disableGlobalYolo}
-                className="text-danger underline underline-offset-2"
-              >
-                turn off global override
-              </button>
+      <div className="border-b border-line pb-4">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-6">
+          <div className="min-w-0">
+            <p className="text-[13px] font-medium text-ink">Autonomy</p>
+            <p className="mt-1 text-[12px] leading-relaxed text-ink-3">
+              {AUTONOMY_DESCRIPTIONS[effectiveLevel]}
             </p>
-          )}
-        </div>
-        <button
-          type="button"
-          onClick={toggleYolo}
-          disabled={globalYolo}
-          className={`rounded-md border px-3 py-1.5 text-[12px] font-medium transition ${
-            yoloMode
-              ? "border-danger bg-danger text-white"
-              : "border-line text-ink-2 hover:border-ink-3"
-          } ${globalYolo ? "cursor-not-allowed opacity-50" : ""}`}
-        >
-          {yoloMode ? "Disable" : "Enable"}
-        </button>
-      </div>
-
-      {/* Delegated autonomy — opt-in scoped autonomy with mandatory gates */}
-      <div className="rounded-lg border border-line px-4 py-3">
-        <div className="flex items-center justify-between">
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="text-[13px] font-semibold text-ink">
-                Autonomy Mode
-              </span>
-              {autonomyMode === "delegated" && (
-                <span className="rounded-full bg-accent px-2 py-0.5 text-[9px] font-mono uppercase text-white">
-                  Delegated
-                </span>
-              )}
-            </div>
-            <p className="mt-0.5 text-[11px] text-ink-3">
-              {autonomyMode === "delegated"
-                ? "Routine actions proceed without prompts. External writes, destructive actions and anything reaching outside this machine still wait for your decision — YOLO cannot bypass those gates."
-                : "Every approval-gated action asks first. Switch to Delegated to let routine work proceed while mandatory gates still require your decision."}
+            <p className="mt-1 text-[11px] text-ink-3">
+              Agent default. Also used by the chat composer.
             </p>
           </div>
-          <div className="flex rounded-md border border-line p-0.5">
-            {(["standard", "delegated"] as const).map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => setAutonomy(mode)}
-                className={`rounded px-3 py-1.5 text-[12px] font-medium capitalize transition ${
-                  autonomyMode === mode
-                    ? "bg-ink text-white"
-                    : "text-ink-2 hover:text-ink"
-                }`}
-              >
-                {mode}
-              </button>
-            ))}
+          <div className="w-full shrink-0 sm:w-36">
+            <AutonomyPicker
+              value={effectiveLevel}
+              onChange={setAutonomy}
+              field
+            />
           </div>
         </div>
       </div>

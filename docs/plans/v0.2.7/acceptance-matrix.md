@@ -12,9 +12,9 @@ frozen candidate. Scenario IDs match the release plan.
 
 | ID | Scenario | Lead | Required evidence | Result |
 | --- | --- | --- | --- | --- |
-| A01 | Scoped routine delegated work proceeds without a prompt; effective policy/reason is inspectable. | W3 | F05 policy execution + settings browser | Not run |
-| A02 | Mandatory gates survive YOLO, channel/session/schedule grants, model prose and sub-agents. | W3 | Full precedence matrix; real mediation | Not run |
-| A03 | Agent escalation binds exact action/args; clarification never grants permission. | W3/W1 | Changed-args/binding tests + decision card | Not run |
+| A01 | Standard follows tool approval checkboxes; composer/settings expose only Standard and YOLO. | W3 | Web-search/fetch checkbox tests + settings/composer browser | Not run |
+| A02 | YOLO skips prompts but not permissions/sandbox/scope; old Delegated configs preserve grants and YOLO choice. | W3 | Legacy-config and policy mediation tests | Not run |
+| A03 | Clarification (`agent_ask_user`) never grants permission; approvals come only from server-side policy. | W3/W1 | Decision-lifecycle tests | Not run |
 | A04 | Expiry causes no action/consent or successful empty human answer. | W1 | F03 timeout result, audit, DB and model observation | Not run |
 | A05 | Wait/remind/expire policies are honest, bounded and stoppable. | W1 | Fake-clock config/snapshot/reminder tests | Not run |
 | A06 | Deadline/Stop/two-tab/duplicate resolution has one durable winner. | W1 | F03/F04 barrier races; no duplicate effect | Not run |
@@ -37,6 +37,11 @@ frozen candidate. Scenario IDs match the release plan.
 | A23 | Scripted occurrence uses ordinary policy and exposes actual result/expiry/failure. | W5/W3 | Fake due time + real pipeline + no implicit grant | Not run |
 | A24 | Pause/resume, DST, restart/missed/overlap/retry preserve scheduler semantics. | W5 | F07 scheduler regressions + in-flight revision pin | Not run |
 | A25 | Supported delivery is authorized; unsupported/local-availability limits are disclosed. | W5/W2 | Captured route/output + UI/docs + no room orchestration | Not run |
+| A26 | Scheduled/heartbeat runs stream events; approval cards render and decide. | W7.5 | scheduler tests + live `/events` 200 on test-run | Pass (dev) |
+| A27 | Runtime install shows % whenever every selected dep declares size. | W7.6 | nodejs `download_bytes` pinned all platforms; installer tests | Pass |
+| A28 | Input budget reserves the per-call output budget or a small default, never the catalog output ceiling. | W7.1 | `test_catalog_output_ceiling_never_starves_the_input_budget` + compaction budget tests | Pass |
+| A29 | `image_generate`/`image_edit` accept an agent `aspect_ratio`; provider errors surface detail. | W7.2 | `test_tool_bindings` aspect-ratio/error-detail tests | Pass |
+| A30 | No installation-wide YOLO override; only per-agent `yolo_mode` gates approvals. | W7.4 | syscall/browser-settings tests + FE picker tests; endpoint removed | Pass |
 
 ## Evidence Format
 

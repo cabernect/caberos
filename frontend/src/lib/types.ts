@@ -111,7 +111,6 @@ export interface Agent {
   workspace_is_managed?: boolean;
   sandbox_mode?: "strict" | "open";
   yolo_mode?: boolean;
-  autonomy_mode?: "standard" | "delegated";
 }
 
 export interface CapabilityGrant {
@@ -671,6 +670,9 @@ export interface SessionInfo {
   message_count: number;
   channel?: string | null;
   external_user_id?: string | null;
+  /** True when the session belongs to a non-dashboard contact (schedule,
+   * heartbeat, system) — viewable but not continuable from the dashboard. */
+  read_only?: boolean;
   active_run_id?: string | null;
   active_run_status?: string | null;
   /** Canonical root pinned at session creation — where this chat's files live. */

@@ -28,12 +28,9 @@ MCP_SERVER_GRANT_PREFIX = "mcp_server:"
 SCHEDULE_CAPABILITY_NAMES = (
     "schedule_list",
     "schedule_get",
-    "schedule_preview",
     "schedule_propose",
     "schedule_create",
     "schedule_update",
-    "schedule_pause",
-    "schedule_resume",
 )
 _OPT_IN_CAPABILITY_NAMES = frozenset(SCHEDULE_CAPABILITY_NAMES)
 

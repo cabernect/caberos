@@ -3,12 +3,12 @@
 Opt-in only: agents with ``capabilities=None`` never receive these —
 each requires an explicit CapabilityGrant (see catalog._OPT_IN_CAPABILITY_NAMES).
 
-Reads (list/get/preview/propose) are effect=read. Mutations that delegate
-future autonomous action declare ``authority_grant`` — a mandatory-review
-effect under delegated autonomy, so exact operator confirmation can never
-be skipped by yolo, allowlists, schedule auto-approve or test runs.
-Pause declares workspace_write and needs no approval (it only reduces
-future work); resume re-arms missed work, so it is gated like create.
+Reads (list/get/propose) are effect=read. Mutations that delegate
+future autonomous action declare ``authority_grant`` and are
+approval-gated. Proposal and scope validation still apply regardless
+of approval mode. Pause and resume are ``schedule_update`` with
+``enabled`` false/true — both gated, and a resume proposal discloses
+the missed-work window before approval.
 
 Tools reuse ``agentos.scheduler`` directly — the same service the
 operator API calls. No HTTP hop, no duplicated scheduling logic.
@@ -72,36 +72,6 @@ def register() -> None:
     )
     registry.register(
         CapabilityDef(
-            name="schedule_preview",
-            kind="tool",
-            effects=frozenset({"read"}),
-            description=(
-                "Preview the next fire instants (UTC) for a trigger spec — "
-                "once {at}, interval {every_seconds >= 60}, or cron "
-                "{cron, timezone IANA}. Read-only: persists nothing and "
-                "grants nothing. Use before proposing so the user sees "
-                "exactly when work will run."
-            ),
-            parameters_schema={
-                "type": "object",
-                "properties": {
-                    "trigger": {
-                        "type": "object",
-                        "description": (
-                            "{kind: once|interval|cron, at?: ISO datetime, "
-                            "every_seconds?: seconds, cron?: expression, "
-                            "timezone?: IANA name}"
-                        ),
-                    },
-                    "count": {"type": "integer", "description": "Instants to show (max 50)"},
-                },
-                "required": ["trigger"],
-            },
-            execute=schedule_tools.schedule_preview,
-        )
-    )
-    registry.register(
-        CapabilityDef(
             name="schedule_propose",
             kind="tool",
             effects=frozenset({"read"}),
@@ -110,10 +80,11 @@ def register() -> None:
                 "proposal — exact trigger/timezone, task, policies, "
                 "auto_approve scope, limits, next-occurrence preview and an "
                 "honest readiness note. Persists NOTHING and activates "
-                "NOTHING. For update/resume pass schedule_id and "
+                "NOTHING. For update pass schedule_id and, when known, "
                 "expected_revision (the revision_number from schedule_get); "
-                "resume also reports the missed-work window the resume "
-                "policy would materialize. Show the proposal to the user, "
+                "re-enabling a paused schedule (enabled=true) also reports "
+                "the missed-work window the missed policy would "
+                "materialize. Show the proposal to the user, "
                 "then call the matching mutation tool with it."
             ),
             parameters_schema={
@@ -121,16 +92,34 @@ def register() -> None:
                 "properties": {
                     "op": {
                         "type": "string",
-                        "enum": ["create", "update", "resume"],
-                        "description": "Which mutation this proposal is for",
+                        "enum": ["create", "update"],
+                        "description": (
+                            "Which mutation this proposal is for — update "
+                            "also covers pause (enabled=false) and resume "
+                            "(enabled=true on a paused schedule)"
+                        ),
                     },
-                    "schedule_id": {"type": "string"},
+                    "schedule_id": {
+                        "type": "string",
+                        "description": "Required for op=update",
+                    },
                     "expected_revision": {
                         "type": "integer",
-                        "description": "Current revision_number — required for update/resume",
+                        "description": (
+                            "op=update: the revision_number from schedule_get. "
+                            "Optional — when omitted the proposal pins the "
+                            "current revision and is marked revision_unverified"
+                        ),
                     },
                     "name": {"type": "string"},
-                    "enabled": {"type": "boolean"},
+                    "enabled": {
+                        "type": "boolean",
+                        "description": (
+                            "Update only: false pauses (freezes fires), "
+                            "true on a paused schedule resumes and "
+                            "discloses the missed-work window"
+                        ),
+                    },
                     "trigger": {"type": "object"},
                     "task_prompt": {
                         "type": "string",
@@ -193,10 +182,12 @@ def register() -> None:
             effects=frozenset({"authority_grant"}),
             require_approval=True,
             description=(
-                "Replace a schedule's config from an approved "
-                "schedule_propose(update) proposal. Writes a new immutable "
-                "revision — in-flight occurrences keep theirs. Stale "
-                "expected_revision is rejected, never silently applied."
+                "Apply a schedule change from an approved "
+                "schedule_propose(update) proposal — config edits, pause "
+                "(enabled=false) and resume (enabled=true) alike. Writes a "
+                "new immutable revision when config changes — in-flight "
+                "occurrences keep theirs. Stale expected_revision is "
+                "rejected, never silently applied."
             ),
             parameters_schema={
                 "type": "object",
@@ -207,52 +198,5 @@ def register() -> None:
                 "required": ["proposal", "idempotency_key"],
             },
             execute=schedule_tools.schedule_update,
-        )
-    )
-    registry.register(
-        CapabilityDef(
-            name="schedule_pause",
-            kind="tool",
-            effects=frozenset({"workspace_write"}),
-            description=(
-                "Pause a schedule — freezes future fires, keeps the "
-                "persisted fire time so resume can apply the missed-run "
-                "policy to the gap. Distinct from stopping a run: nothing "
-                "is cancelled, history is kept. No approval needed; "
-                "idempotency_key deduplicates retries."
-            ),
-            parameters_schema={
-                "type": "object",
-                "properties": {
-                    "schedule_id": {"type": "string"},
-                    "idempotency_key": {"type": "string"},
-                },
-                "required": ["schedule_id", "idempotency_key"],
-            },
-            execute=schedule_tools.schedule_pause,
-        )
-    )
-    registry.register(
-        CapabilityDef(
-            name="schedule_resume",
-            kind="tool",
-            effects=frozenset({"authority_grant"}),
-            require_approval=True,
-            description=(
-                "Resume a paused schedule from an approved "
-                "schedule_propose(resume) proposal. The approval shows the "
-                "missed-work window: how many occurrences were skipped and "
-                "what the missed policy will materialize. Requires "
-                "operator approval — resuming can launch real work."
-            ),
-            parameters_schema={
-                "type": "object",
-                "properties": {
-                    "proposal": _proposal_schema(),
-                    "idempotency_key": {"type": "string"},
-                },
-                "required": ["proposal", "idempotency_key"],
-            },
-            execute=schedule_tools.schedule_resume,
         )
     )

@@ -514,6 +514,21 @@ async def list_sessions(
     from ..memory.episodic import closing_session_ids
 
     closing = closing_session_ids()
+    # Sessions are contact-scoped: schedule/heartbeat/system contacts can't
+    # be continued from the dashboard — expose that so the UI can render
+    # them read-only instead of silently rerouting the send.
+    contact_ids = {sess.contact_id for sess, _ in rows}
+    contact_channels = (
+        dict(
+            (
+                await db.execute(
+                    select(Contact.id, Contact.channel).where(Contact.id.in_(contact_ids))
+                )
+            ).all()
+        )
+        if contact_ids
+        else {}
+    )
     sessions = []
     for sess, msg_count in rows:
         active_result = await db.execute(
@@ -537,6 +552,7 @@ async def list_sessions(
                 "message_count": msg_count,
                 "channel": sess.channel,
                 "external_user_id": sess.external_user_id,
+                "read_only": contact_channels.get(sess.contact_id) != "dashboard_chat",
                 "active_run_id": active_run.id if active_run else None,
                 "active_run_status": active_run.status if active_run else None,
                 "workspace_path": sess.workspace_path,

@@ -63,6 +63,7 @@ export function Conversation() {
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [contextTokens, setContextTokens] = useState<number | undefined>(undefined);
   const [cachedTokens, setCachedTokens] = useState<number | undefined>(undefined);
+  const [cachedBaseTokens, setCachedBaseTokens] = useState<number | undefined>(undefined);
   const [maxContextTokens, setMaxContextTokens] = useState<number | undefined>(undefined);
   const [compacted, setCompacted] = useState(false);
   // /compact outcomes are keyed by session — results land on the session
@@ -76,7 +77,6 @@ export function Conversation() {
   const compacting = compactStatus[activeSessionId ?? ""]?.state === "pending";
   const [hasMoreHistory, setHasMoreHistory] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const [yoloMode, setYoloMode] = useState(false);
   const [contextBreakdown, setContextBreakdown] = useState<{ system_prompt: number; conversation: number; tools: number } | undefined>(undefined);
   const [hasModelSelected, setHasModelSelected] = useState(false);
   const [previewSource, setPreviewSource] = useState<PreviewSource | null>(null);
@@ -188,35 +188,52 @@ export function Conversation() {
     }
   }, [searchParams, appliedPrompt]);
 
-  // YOLO mode banner — global flag fetched once; the per-agent flag lives on
-  // `agent` and is kept live by the CustomEvent from SettingsOverlay's toggle.
+  // Per-agent YOLO banner — kept live by the CustomEvent from
+  // SettingsOverlay's toggle.
   useEffect(() => {
-    api.getYoloMode().then((r) => setYoloMode(r.yolo_mode)).catch(() => {});
     const onYolo = (e: Event) => {
-      const d = (e as CustomEvent<{ agentId: string; enabled: boolean }>).detail;
+      const d = (
+        e as CustomEvent<{
+          agentId: string;
+          enabled: boolean;
+        }>
+      ).detail;
       setAgent((prev) =>
-        prev && prev.id === d.agentId ? { ...prev, yolo_mode: d.enabled } : prev,
+        prev && prev.id === d.agentId
+          ? {
+              ...prev,
+              yolo_mode: d.enabled,
+            }
+          : prev,
       );
     };
     window.addEventListener("caberos:yolo-mode", onYolo);
     return () => window.removeEventListener("caberos:yolo-mode", onYolo);
   }, []);
 
-  // Composer YOLO toggle — same write path as SettingsOverlay: optimistic
-  // per-agent flag, revert on failure, CustomEvent so other surfaces sync.
-  const toggleYolo = async () => {
-    if (!agent || yoloMode) return; // global override can't be undone per-agent
-    const next = !agent.yolo_mode;
-    setAgent((prev) => (prev ? { ...prev, yolo_mode: next } : prev));
+  // Composer and settings share the per-agent YOLO flag.
+  const setAutonomyLevel = async (level: "standard" | "yolo") => {
+    if (!agent) return;
+    const prevYolo = agent.yolo_mode;
+    setAgent((prev) =>
+      prev
+        ? {
+            ...prev,
+            yolo_mode: level === "yolo",
+          }
+        : prev,
+    );
     try {
-      await api.updateAgent(agent.id, { yolo_mode: next });
+      await api.updateAgent(agent.id, { yolo_mode: level === "yolo" });
       window.dispatchEvent(
         new CustomEvent("caberos:yolo-mode", {
-          detail: { agentId: agent.id, enabled: next },
+          detail: { agentId: agent.id, enabled: level === "yolo" },
         }),
       );
     } catch {
-      setAgent((prev) => (prev ? { ...prev, yolo_mode: !next } : prev));
+      setAgent((prev) =>
+        prev ? { ...prev, yolo_mode: prevYolo } : prev,
+      );
     }
   };
 
@@ -584,6 +601,7 @@ export function Conversation() {
 
       case "turn_complete":
         setCachedTokens(data.cached_tokens ?? undefined);
+        setCachedBaseTokens(data.tokens_in ?? undefined);
         // The breakdown is measured per dispatch — update the ring every
         // turn instead of waiting for message_complete at run end.
         if (data.context_breakdown) {
@@ -1316,10 +1334,12 @@ export function Conversation() {
     if (!agentId) return false;
 
     // Don't allow sending messages from the dashboard into channel sessions
-    // (Zalo, Telegram, etc.) — those are external conversations. The dashboard
-    // view of a channel session is read-only.
+    // (Zalo, Telegram, etc.) or non-dashboard contact sessions (schedule,
+    // heartbeat, system runs) — those belong to other contacts; a send
+    // would silently reroute to a different session. The dashboard view of
+    // those sessions is read-only.
     const activeSession = sessions.find((s) => s.id === activeSessionId);
-    if (activeSession?.channel) {
+    if (activeSession?.channel || activeSession?.read_only) {
       return false;
     }
 
@@ -1819,7 +1839,7 @@ export function Conversation() {
 
         {/* Messages */}
         <div className="relative flex min-h-0 flex-1 flex-col">
-        {(yoloMode || agent?.yolo_mode) && (
+        {agent?.yolo_mode && (
           <div className="flex items-center justify-center gap-2 border-b border-[var(--danger)]/30 bg-[rgba(239,68,68,0.06)] px-4 py-1.5 text-[12px] font-medium text-[var(--danger)]">
             <AlertCircle className="h-3.5 w-3.5" />
             YOLO mode is on — tools run without approval
@@ -2161,6 +2181,19 @@ export function Conversation() {
         )}
         {(() => {
           const activeSession = sessions.find((s) => s.id === activeSessionId);
+          if (activeSession?.read_only && !activeSession.channel) {
+            return (
+              <div
+                className="flex items-center justify-center gap-2 px-4 py-3 text-[13px] text-[var(--ink-3)]"
+                style={{ borderTop: "1px solid var(--border)" }}
+              >
+                <CalendarClock className="h-4 w-4" />
+                <span>
+                  This session was created by a scheduled or system run — it&apos;s read-only here. Start a new chat to continue.
+                </span>
+              </div>
+            );
+          }
           if (activeSession?.channel) {
             const channelName = { telegram: "Telegram", zalo_bot: "Zalo", discord: "Discord", zalo_oa: "Zalo OA" }[activeSession.channel] || activeSession.channel;
             return (
@@ -2211,9 +2244,10 @@ export function Conversation() {
               ref={inputBarRef}
               agentId={agentId || ""}
               agentName={agent?.name}
-              yoloMode={yoloMode || agent?.yolo_mode === true}
-              yoloLocked={yoloMode}
-              onToggleYolo={toggleYolo}
+              autonomyLevel={
+                agent?.yolo_mode === true ? "yolo" : "standard"
+              }
+              onAutonomyChange={setAutonomyLevel}
               model={composerModel}
               defaultProviderId={agent?.provider_id || null}
               defaultModelName={agent?.model || null}
@@ -2234,6 +2268,7 @@ export function Conversation() {
               onElicitationRespond={handleElicitationRespond}
               contextTokens={contextTokens}
               cachedTokens={cachedTokens}
+              cachedBaseTokens={cachedBaseTokens}
               maxContextTokens={maxContextTokens}
               compacted={compacted}
               contextBreakdown={contextBreakdown}
@@ -2317,4 +2352,3 @@ export function Conversation() {
     </div>
   );
 }
-

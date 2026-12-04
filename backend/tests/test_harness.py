@@ -2124,9 +2124,9 @@ async def test_restricted_cost_budget_denies_next_dispatch(db):
 
 
 @pytest.mark.asyncio
-async def test_expired_approval_stops_run(db):
-    """An unanswered approval must halt the run — the model cannot be handed
-    a denial it can route around (v0.2.7 D03 'expire safely')."""
+async def test_expired_approval_lets_run_continue(db):
+    """An expired approval feeds the model an honest 'Expired' denial and
+    the run continues — expiry is 'nobody decided', not a stop order."""
     config = AgentConfig(id="a1", name="A1", model=ModelConfig(provider_id="p", name="m"))
 
     class ExpiringHandler:
@@ -2146,7 +2146,7 @@ async def test_expired_approval_stops_run(db):
     model = ScriptedModel(
         [
             ScriptedResponse(tool_calls=[{"id": "c1", "name": "terminal", "args": {"cmd": "ls"}}]),
-            ScriptedResponse(content="must never be reached"),
+            ScriptedResponse(content="approval lapsed — skipping that step"),
         ]
     )
     handler = ExpiringHandler()
@@ -2160,17 +2160,18 @@ async def test_expired_approval_stops_run(db):
         ),
         timeout=10,
     )
-    assert result.status == "stopped"
-    assert result.error == "hitl_decision_expired"
-    assert not result.final_answer  # no synthesized reply — run just stops
+    assert result.status == "completed"
+    assert result.final_answer == "approval lapsed — skipping that step"
     assert handler.calls == ["c1"]
-    assert len(model.seen_calls) == 1  # no second model turn after expiry
+    assert len(model.seen_calls) == 2  # model saw the expiry and replied
+    tool_row = result.tool_calls_made[0]
+    assert tool_row["status"] == "expired"
 
 
 @pytest.mark.asyncio
-async def test_expired_elicitation_stops_run(db):
+async def test_expired_elicitation_lets_run_continue(db):
     """Elicitations report expiry as an allowed {"expired": True} output —
-    the run must still halt instead of letting the model re-ask forever."""
+    the model sees it and continues naturally."""
     config = AgentConfig(id="a1", name="A1", model=ModelConfig(provider_id="p", name="m"))
 
     class ExpiringQuestion:
@@ -2190,7 +2191,7 @@ async def test_expired_elicitation_stops_run(db):
             ScriptedResponse(
                 tool_calls=[{"id": "q1", "name": "agent_ask_user", "args": {"question": "?"}}]
             ),
-            ScriptedResponse(content="must never be reached"),
+            ScriptedResponse(content="no answer in time — proceeding with defaults"),
         ]
     )
     handler = ExpiringQuestion()
@@ -2204,9 +2205,9 @@ async def test_expired_elicitation_stops_run(db):
         ),
         timeout=10,
     )
-    assert result.status == "stopped"
-    assert result.error == "hitl_decision_expired"
-    assert len(model.seen_calls) == 1
+    assert result.status == "completed"
+    assert result.final_answer == "no answer in time — proceeding with defaults"
+    assert len(model.seen_calls) == 2
 
 
 @pytest.mark.asyncio

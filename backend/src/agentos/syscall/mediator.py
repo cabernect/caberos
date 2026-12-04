@@ -21,7 +21,7 @@ import json
 import logging
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -49,29 +49,12 @@ from .decision_lifecycle import (
 from .elicitation_registry import elicitation_registry
 from .protocol import ExecutionRestrictions, SyscallResult, ToolCall
 
-# W3/D04: under delegated autonomy these effect classes always require an
-# explicit operator decision. Egress is itself the risk for read-only
-# calls, so any egress capability gates too — local_execute alone
-# (e.g. close_terminal) and workspace writes stay routine. authority_grant
-# (W5 schedules) delegates future unattended action, so it can never be
-# skipped by delegated discretion either.
-_DELEGATED_MANDATORY_EFFECTS = frozenset({"external_write", "destructive", "authority_grant"})
-
 # W5: schedule mutations are operator-initiated conversation only — a
 # scheduled, heartbeat, reflection or sub-agent run can inspect schedules
-# but can never create, edit, pause or resume them (no recursive
-# authority, no impersonated confirmation).
-_SCHEDULE_MUTATION_CAPS = frozenset(
-    {"schedule_create", "schedule_update", "schedule_pause", "schedule_resume"}
-)
+# but can never create or edit them (no recursive authority, no
+# impersonated confirmation).
+_SCHEDULE_MUTATION_CAPS = frozenset({"schedule_create", "schedule_update"})
 _SCHEDULE_DENIED_TRIGGERS = frozenset({"schedule", "heartbeat", "reflection"})
-
-
-def _requires_mandatory_review(cap: Any) -> bool:
-    """Whether a capability needs an explicit operator decision under
-    delegated autonomy — trusted server-side classification, never
-    model- or instruction-controlled."""
-    return bool(cap.effects & _DELEGATED_MANDATORY_EFFECTS) or bool(cap.egress)
 
 
 class _SessionWriteLock:
@@ -318,92 +301,10 @@ class SyscallHandler:
                 start,
                 sub_agent_id,
             )
-        # Approval bypass — global flag (env/persisted) OR this agent's own
-        # yolo_mode. agent_config is always the parent AgentConfig, so the
-        # flag also covers the agent's sub-agent calls.
-        delegated = getattr(agent_config, "autonomy_mode", "standard") == "delegated"
-        mandatory_gate = delegated and _requires_mandatory_review(cap)
-        # W3.5: an agent-requested review adds a gate for covered calls —
-        # it can never remove one, and the review tool itself is exempt.
-        agent_review = call.name != "agent_request_review" and (
-            approval_registry.review_requested(run_id, call.name)
-        )
-        if mandatory_gate:
-            # Delegated mandatory review — fires for every mandatory-effects
-            # or egress call even when the grant did not set
-            # require_approval (e.g. run_subagent). Only an explicit
-            # operator decision releases it: session allowlist, schedule
-            # auto-approve, test auto-resolve, yolo and channel
-            # auto_approve are all skipped; a channel "deny" policy still
-            # denies because it is an operator prohibition, not a prompt
-            # shortcut.
-            if getattr(session, "channel", None):
-                policy = getattr(self, "_channel_approval_policy", None)
-                if policy is None:
-                    policy = await self._resolve_channel_policy(session, agent_config)
-                if policy == "deny":
-                    await _arrive(False)
-                    return await self._deny(
-                        run_id,
-                        call,
-                        agent_config,
-                        "denied by channel approval policy (deny)",
-                        start,
-                        sub_agent_id,
-                        gate_reason="channel_deny",
-                    )
-            gate_reason = "delegated_mandatory"
-            if getattr(self, "_is_test_run", False):
-                # Headless test run — nobody can answer. Record an honest
-                # test-attributed approval as evidence instead of parking
-                # the run forever; it never counts as a human decision.
-                await self._record_test_approval(call, run_id, sub_agent_id)
-            else:
-                approval_result = await self._await_approval(
-                    call=call,
-                    run_id=run_id,
-                    agent_config=agent_config,
-                    session_id=session.id,
-                    event_emitter=event_emitter,
-                    approval_batch=approval_batch,
-                    sub_agent_id=sub_agent_id,
-                    allow_session_grant=False,
-                    gate_reason="delegated_mandatory",
-                )
-                if approval_result != "approved":
-                    await _arrive(False)
-                    return await self._deny_decision(
-                        run_id,
-                        call,
-                        agent_config,
-                        approval_result,
-                        start,
-                        sub_agent_id,
-                        gate_reason="delegated_mandatory",
-                    )
-        elif needs_approval and delegated and not agent_review:
-            # Delegated routine call — proceeds without a prompt inside the
-            # delegated scope. A channel "deny" policy is still a hard
-            # prohibition and denies here too.
-            if getattr(session, "channel", None):
-                policy = getattr(self, "_channel_approval_policy", None)
-                if policy is None:
-                    policy = await self._resolve_channel_policy(session, agent_config)
-                if policy == "deny":
-                    await _arrive(False)
-                    return await self._deny(
-                        run_id,
-                        call,
-                        agent_config,
-                        "denied by channel approval policy (deny)",
-                        start,
-                        sub_agent_id,
-                        gate_reason="channel_deny",
-                    )
-            gate_reason = "delegated_routine"
-        elif (needs_approval or agent_review) and not (
-            settings.yolo_mode or getattr(agent_config, "yolo_mode", False)
-        ):
+        # Approval bypass — this agent's own yolo_mode. agent_config is
+        # always the parent AgentConfig, so the flag also covers the
+        # agent's sub-agent calls.
+        if needs_approval and not getattr(agent_config, "yolo_mode", False):
             # External channel sessions use a configurable approval policy
             # (v0.1.3: replaces the hardcoded channel bypass).
             if getattr(session, "channel", None):
@@ -434,9 +335,7 @@ class SyscallHandler:
                     )
                 elif policy == "operator":
                     # Create a pending approval for the dashboard operator
-                    gate_reason = (
-                        "agent_review" if agent_review and not needs_approval else "operator_review"
-                    )
+                    gate_reason = "operator_review"
                     approval_result = await self._await_approval(
                         call=call,
                         run_id=run_id,
@@ -486,9 +385,7 @@ class SyscallHandler:
                 # still applies) and keep going.
                 gate_reason = "test_run"
             else:
-                gate_reason = (
-                    "agent_review" if agent_review and not needs_approval else "operator_review"
-                )
+                gate_reason = "operator_review"
                 approval_result = await self._await_approval(
                     call=call,
                     run_id=run_id,
@@ -513,8 +410,8 @@ class SyscallHandler:
                         gate_reason=gate_reason,
                     )
                 # Approved — continue to execution
-        elif needs_approval or agent_review:
-            # yolo_mode (global or per-agent) skipped every prompt above.
+        elif needs_approval:
+            # yolo_mode skipped every prompt above.
             gate_reason = "yolo_bypass"
 
         await _arrive(True)
@@ -525,14 +422,6 @@ class SyscallHandler:
         if call.name == "agent_ask_user":
             return await self._handle_elicitation(
                 run_id, call, agent_config, session, start, sub_agent_id
-            )
-
-        # 5c. Agent-requested review — records a run-scoped gate for covered
-        # capabilities. It has no execute function; it only ever ADDS a
-        # prompt, never removes one.
-        if call.name == "agent_request_review":
-            return await self._handle_review_request(
-                run_id, call, agent_config, start, sub_agent_id
             )
 
         # 6. Handle MCP tool calls — resolve binding, inject credentials, forward
@@ -1011,46 +900,6 @@ class SyscallHandler:
                 _write, session, f"persist_approval_decision:{approval_id}"
             )
 
-    async def _record_test_approval(
-        self,
-        call: ToolCall,
-        run_id: str,
-        sub_agent_id: str | None,
-    ) -> None:
-        """Persist an approved/test ApprovalRequest for a mandatory-gate
-        call in a headless test run.
-
-        The delegated mandatory gate still fires — this records the
-        decision honestly (decided_by="test") as audit evidence instead of
-        parking on a prompt nobody can answer. It never counts as a human
-        approval.
-        """
-        from ..db import async_session_factory, retry_locked_transaction
-
-        approval_id = str(uuid.uuid4())
-        wait_policy, deadline_iso = snapshot_wait_policy(settings.hitl_timeout)
-        approval = ApprovalRequest(
-            id=approval_id,
-            run_id=run_id,
-            call_id=call.id,
-            sub_agent_id=sub_agent_id,
-            capability_name=call.name,
-            args=json.dumps(call.args),
-            status="approved",
-            decided_by="test",
-            decided_at=datetime.now(UTC),
-            wait_policy=wait_policy,
-            deadline_at=datetime.fromisoformat(deadline_iso) if deadline_iso else None,
-            gate_reason="delegated_mandatory",
-        )
-        async with async_session_factory() as session:
-
-            async def _write() -> None:
-                session.add(approval)
-                await session.commit()
-
-            await retry_locked_transaction(_write, session, f"create_approval:{approval_id}")
-
     async def _persist_elicitation_decision(
         self,
         elicitation_id: str,
@@ -1265,7 +1114,7 @@ class SyscallHandler:
         If the operator chose "remember for this session," the
         capability+args is added to the session allowlist so subsequent
         identical calls skip the gate. ``allow_session_grant=False``
-        (delegated mandatory review) disables that self-resolve — only an
+        disables that self-resolve — only an
         explicit operator decision on this exact request releases it.
         """
         approval_id = str(uuid.uuid4())
@@ -1485,56 +1334,6 @@ class SyscallHandler:
                     await result_emit
 
         return decision
-
-    async def _handle_review_request(
-        self,
-        run_id: str,
-        call: ToolCall,
-        agent_config: AgentConfig,
-        start: float,
-        sub_agent_id: str | None,
-    ) -> SyscallResult:
-        """Record an agent-requested review gate for this run (W3.5).
-
-        The request only ever ADDS prompts for covered capabilities — it
-        cannot remove a gate. Scoped to the run; cleared when the run
-        finishes.
-        """
-        reason = str(call.args.get("reason") or "").strip()
-        raw_cap = call.args.get("capability")
-        capability = (str(raw_cap).strip() or None) if raw_cap else None
-        if not reason:
-            return SyscallResult(
-                allowed=False,
-                status="error",
-                denied_reason="agent_request_review requires a non-empty reason",
-                latency_ms=int((time.monotonic() - start) * 1000),
-            )
-
-        entry = approval_registry.request_review(run_id, reason, capability)
-        elapsed = int((time.monotonic() - start) * 1000)
-        output = {
-            "review_requested": True,
-            "reason": reason,
-            "scope": "all" if entry["capabilities"] is None else sorted(entry["capabilities"]),
-        }
-        audit = AuditRecord(
-            id=str(uuid.uuid4()),
-            run_id=run_id,
-            agent_id=agent_config.id,
-            sub_agent_id=sub_agent_id,
-            call_id=call.id,
-            capability_name=call.name,
-            allowed=True,
-            outcome="ok",
-            denied_reason=None,
-            cost=0.0,
-            latency_ms=elapsed,
-            args=json.dumps(call.args),
-            result=json.dumps(output),
-        )
-        await self._write_audit(audit)
-        return SyscallResult(output=output, latency_ms=elapsed, audit_id=audit.id)
 
     async def _handle_elicitation(
         self,

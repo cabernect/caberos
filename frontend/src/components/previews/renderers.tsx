@@ -328,11 +328,13 @@ function ImageView({
   if (error) return <Note text={error} />;
   if (loading || !url) return <Loader2 className="h-5 w-5 animate-spin text-[var(--ink-3)]" />;
   return (
-    <img
-      src={url}
-      alt={name}
-      className={`${expanded ? "max-h-[82vh]" : "max-h-[70vh]"} max-w-full rounded-[5px] border border-[var(--border)] object-contain`}
-    />
+    <div className="flex w-full justify-center">
+      <img
+        src={url}
+        alt={name}
+        className={`${expanded ? "max-h-[82vh]" : "max-h-[70vh]"} max-w-full rounded-[5px] border border-[var(--border)] object-contain`}
+      />
+    </div>
   );
 }
 

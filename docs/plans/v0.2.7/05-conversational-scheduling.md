@@ -1,7 +1,16 @@
 # W5 - Conversational Scheduling
 
-Status: planned. Depends on W0 D05, W1 exact confirmation and W3 precedence.
+Status: implemented (commit ce8c797), tool surface reduced post-ship.
+Depends on W0 D05, W1 exact confirmation and W3 precedence.
 Owns A19-A25. Integrates confirmation/delivery UX with W2.
+
+> **Implementation note:** the shipped surface is 5 tools —
+> `schedule_list`, `schedule_get`, `schedule_propose`, `schedule_create`,
+> `schedule_update`. The separate preview/pause/resume tools were folded
+> in: preview lives in propose/get responses, and pause/resume are
+> `schedule_update` with `enabled` false/true (both approval-gated; a
+> resume proposal still discloses the missed-work window). The slices
+> below describe intent; D05 in `contracts.md` records the final surface.
 
 ## Operator Outcome
 

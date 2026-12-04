@@ -552,25 +552,89 @@ async def _execute(occurrence_id: str, *, is_test: bool = False) -> None:
     run_id: str | None = None
     cancelled = False
     try:
-        result = await run_agent(
-            agent_id=agent_id,
-            text=cfg.get("task_prompt", ""),
-            user_id="system",
-            is_test=is_test,
-            trigger=trigger,
-            channel=trigger,
-            new_session=True,
-            model_override=cfg.get("model_override"),
-            skill=cfg.get("skill"),
-            schedule_context={
-                "schedule_id": schedule_id,
-                "revision_id": revision_id,
-                "occurrence_id": occurrence_id,
-                "auto_approve": cfg.get("auto_approve") or [],
-                "max_cost": (cfg.get("limits") or {}).get("max_cost"),
-                "plan_revision_id": cfg.get("plan_revision_id"),
-            },
-        )
+        # Register the run in run_manager so /runs/{id}/events streams for
+        # scheduled runs too — without a RunContext the SSE endpoint 404s and
+        # approval cards can never render for schedule/heartbeat HITL.
+        from . import run_manager
+
+        buffered: list[tuple[str, dict]] = []
+        current_rid: str | None = None
+        ctx_holder: dict[str, run_manager.RunContext] = {}
+
+        async def _event_cb(event_type: str, payload: dict) -> None:
+            nonlocal current_rid
+            rid = payload.get("run_id") or current_rid
+            if event_type == "run_started" and payload.get("run_id"):
+                current_rid = payload["run_id"]
+                rid = current_rid
+                if rid not in run_manager._active_runs:
+                    ctx = run_manager.RunContext(
+                        run_id=rid,
+                        session_id=payload.get("session_id") or "",
+                        agent_id=agent_id,
+                        task=task,
+                    )
+                    run_manager._active_runs[rid] = ctx
+                    ctx_holder["ctx"] = ctx
+                    for et, pl in buffered:
+                        ctx.append_event(et, pl)
+                    buffered.clear()
+            ctx = run_manager._active_runs.get(rid) if rid else None
+            if ctx is None:
+                if len(buffered) < 1024:
+                    buffered.append((event_type, payload))
+                return
+            if event_type == "tool_call" and payload.get("run_status") in (
+                "running",
+                "awaiting_approval",
+            ):
+                ctx.status = payload["run_status"]
+            if event_type == "tool_call" and payload.get("status") == "pending_approval":
+                ctx.status = payload.get("run_status", "awaiting_approval")
+            if event_type == "message_complete":
+                ctx.status = payload.get("status", "completed")
+            ctx.append_event(event_type, payload)
+
+        async def _run() -> dict:
+            return await run_agent(
+                agent_id=agent_id,
+                text=cfg.get("task_prompt", ""),
+                user_id="system",
+                is_test=is_test,
+                trigger=trigger,
+                channel=trigger,
+                new_session=True,
+                model_override=cfg.get("model_override"),
+                skill=cfg.get("skill"),
+                event_callback=_event_cb,
+                schedule_context={
+                    "schedule_id": schedule_id,
+                    "revision_id": revision_id,
+                    "occurrence_id": occurrence_id,
+                    "auto_approve": cfg.get("auto_approve") or [],
+                    "max_cost": (cfg.get("limits") or {}).get("max_cost"),
+                    "plan_revision_id": cfg.get("plan_revision_id"),
+                },
+            )
+
+        task = asyncio.create_task(_run())
+
+        def _on_done(t: asyncio.Task) -> None:
+            ctx = ctx_holder.get("ctx")
+            if ctx is None:
+                return
+            if ctx.status == "running":
+                ctx.status = "completed"
+
+            async def _cleanup() -> None:
+                await asyncio.sleep(60)
+                run_manager._active_runs.pop(ctx.run_id, None)
+
+            asyncio.create_task(_cleanup())
+
+        task.add_done_callback(_on_done)
+
+        result = await task
         status = result.get("status", "failed")
         run_id = result.get("run_id") or None
         occ_status = "completed" if status == "completed" else "failed"

@@ -36,7 +36,6 @@ const baseAgent: Agent = {
 };
 
 function renderCapabilities(agent: Agent, caps: CapabilityInfo[] = [webSearch]) {
-  vi.spyOn(api, "getYoloMode").mockResolvedValue({ yolo_mode: false });
   vi.spyOn(api, "listCapabilities").mockResolvedValue(caps);
   render(
     <SettingsOverlay
@@ -151,7 +150,6 @@ describe("SettingsOverlay capabilities", () => {
 // --- Memory tab (bounded core) ---
 
 function renderMemoryTab() {
-  vi.spyOn(api, "getYoloMode").mockResolvedValue({ yolo_mode: false });
   vi.spyOn(api, "listCapabilities").mockResolvedValue([]);
   render(
     <SettingsOverlay agent={baseAgent} open onClose={vi.fn()} onSaved={vi.fn()} providers={[]} />,

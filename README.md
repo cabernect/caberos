@@ -351,7 +351,6 @@ All settings are env vars with the `AGENTOS_` prefix (see `backend/src/agentos/c
 | `AGENTOS_SKILLS_DIR` | `../skills` | System-level skills directory |
 | `AGENTOS_CONTROL_PLANE_HOST` | `127.0.0.1` | API server bind host |
 | `AGENTOS_CONTROL_PLANE_PORT` | `8081` | API server port |
-| `AGENTOS_YOLO_MODE` | `false` | Skip all approval gates (tools execute immediately) |
 | `AGENTOS_HITL_TIMEOUT` | `300` | Approval/elicitation timeout in seconds (0 = wait forever) |
 | `AGENTOS_SANDBOX_TIMEOUT` | `30` | Shell command timeout in seconds |
 | `AGENTOS_MODEL_REQUEST_TIMEOUT` | `120` | LLM request timeout in seconds |
@@ -361,7 +360,7 @@ For Docker, copy `.env.docker.example` to `.env.docker` and edit:
 
 ```bash
 cp .env.docker.example .env.docker
-# Edit CABEROS_PORT, AGENTOS_YOLO_MODE, etc.
+# Edit CABEROS_PORT, etc.
 ./scripts/docker.sh up
 ```
 

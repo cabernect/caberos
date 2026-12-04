@@ -318,7 +318,10 @@ class TestCompactionBudget:
         resolved = {"max_context_tokens": 272000, "max_output_tokens": 32000}
         assert get_model_max_tokens("openai/gpt-6", resolved_model=resolved) == 272000
         resolved2 = {"context_window_tokens": 272000, "max_output_tokens": 32000}
-        assert get_model_max_tokens("openai/gpt-6", resolved_model=resolved2) == 240000
+        # W7.1: the reserve is the documented default (8192), capped by the
+        # catalog ceiling only when the ceiling is smaller — never the
+        # ceiling itself.
+        assert get_model_max_tokens("openai/gpt-6", resolved_model=resolved2) == 263808
         assert get_model_max_tokens("openai/mystery", resolved_model=None) == 32768
         assert (
             get_model_max_tokens("openai/gpt-6", override=100000, resolved_model=resolved) == 100000

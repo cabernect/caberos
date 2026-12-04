@@ -526,7 +526,6 @@ export const api = {
       task?: string;
       sandbox_mode?: "strict" | "open";
       yolo_mode?: boolean;
-      autonomy_mode?: "standard" | "delegated";
       workspace?: string;
       capabilities?: CapabilityGrant[] | null;
       limits?: Limits;
@@ -1833,7 +1832,6 @@ export const api = {
     ),
 
   // Global settings
-  getYoloMode: () => request<{ yolo_mode: boolean }>("/api/settings/yolo"),
   getHitlTimeout: () =>
     request<{ hitl_timeout: number; pinned: boolean }>(
       "/api/settings/hitl-timeout",
@@ -1931,12 +1929,6 @@ export const api = {
   deleteBrowserProfile: (id: string) =>
     request<{ deleted: string }>(`/api/browser/profiles/${id}`, {
       method: "DELETE",
-    }),
-
-  setYoloMode: (enabled: boolean) =>
-    request<{ yolo_mode: boolean }>("/api/settings/yolo", {
-      method: "PUT",
-      body: JSON.stringify({ yolo_mode: enabled }),
     }),
 
   // Optional tools & runtimes (W11) — readiness reads only.

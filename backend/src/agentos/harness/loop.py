@@ -231,9 +231,6 @@ class _RunState:
     # a successful forced compaction, "stop" breaks the loop, "abort" returns
     # the failed result immediately.
     turn_outcome: str | None = None
-    # Name of a call whose HITL decision expired unanswered this turn — the
-    # run stops rather than let the model route around a decision nobody made.
-    expired_decision: str | None = None
     # Per-dispatch model-call bookkeeping for run()'s ok receipt.
     call_started: float = 0.0
     streamed_call: bool = False
@@ -385,15 +382,6 @@ class Harness:
             # Step 9: Process tool calls, or Step 10/11: final answer
             if response.tool_calls:
                 await self._mediate_tool_calls(ctx, response)
-                if ctx.expired_decision is not None:
-                    # A decision that expired unanswered stops the run —
-                    # nobody authorized continuing, so the model must not
-                    # get a denial it can work around. No synthesized
-                    # reply: the run just ends stopped. Explicit
-                    # continuation is a new run (D03).
-                    result.status = "stopped"
-                    result.error = "hitl_decision_expired"
-                    break
                 continue
 
             await self._finalize_answer(ctx, response)
@@ -1230,19 +1218,6 @@ class Harness:
                 }
             )
 
-            # An expired HITL decision halts the run after this batch:
-            # approvals surface status="expired"; elicitations return an
-            # allowed result carrying {"expired": True}.
-            if ctx.expired_decision is None and (
-                syscall_result.status == "expired"
-                or (
-                    syscall_result.allowed
-                    and isinstance(syscall_result.output, dict)
-                    and syscall_result.output.get("expired") is True
-                )
-            ):
-                ctx.expired_decision = call.name
-
             # Add tool result to history
             if syscall_result.allowed:
                 output = syscall_result.output
@@ -1288,6 +1263,7 @@ class Harness:
                 # policy decision, an error/timeout is a failure.
                 prefix = {
                     "denied": "Denied",
+                    "expired": "Expired",
                     "timeout": "Timed out",
                     "interrupted": "Interrupted",
                 }.get(syscall_result.status, "Error")

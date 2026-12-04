@@ -33,7 +33,7 @@ I navigate away, reconnect or return after the decision expired."
 - [ ] W2.7 Show bounded reminders and route inbox/toast actions to exact
   room/session/run/call origin. Scripted external channels provide an authorized
   dashboard route or an honest unsupported response, never an authority upgrade.
-- [ ] W2.8 Integrate Delegated mode explanations and schedule configuration
+- [ ] W2.8 Integrate Standard/YOLO approval explanations and schedule configuration
   previews into existing settings/cards. No new global attention dashboard.
 - [ ] W2.9 Verify keyboard focus after resolving a card, screen-reader status,
   mobile wrapping, IME, stream scrolling and Jump-to-latest. Preserve current

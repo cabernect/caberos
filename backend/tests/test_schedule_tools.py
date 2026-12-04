@@ -1,11 +1,11 @@
 """W5 conversational scheduling — opt-in grants, proposal-bound mutations,
-dedup receipts, freshness rechecks, recursion guard, delegated mandatory gate.
+dedup receipts, freshness rechecks, recursion guard and approval policy.
 """
 
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from agentos import scheduler as svc
 from agentos.capabilities.builtin import register_builtin_capabilities
@@ -86,22 +86,11 @@ class TestOptInGrant:
         config = _config(caps=["schedule_list", "schedule_create"])
         assert is_capability_granted(config, "schedule_list") is True
         assert is_capability_granted(config, "schedule_create") is True
-        assert is_capability_granted(config, "schedule_resume") is False
+        assert is_capability_granted(config, "schedule_get") is False
         assert is_capability_granted(config, "schedule_update") is False
 
 
 class TestProposalAndCreate:
-    async def test_preview_is_read_only(self, db):
-        config = await _seed_agent(db, caps=["schedule_preview"])
-        result = await tools.schedule_preview(
-            {"trigger": _interval_trigger(7200), "count": 3},
-            **_kwargs(db, config),
-        )
-        assert result["ok"] is True
-        assert len(result["occurrences"]) == 3
-        assert result["timezone"] == "UTC"
-        assert await db.scalar(select(func.count()).select_from(Schedule)) == 0
-
     async def test_propose_create_then_create_persists_exact_config(self, db):
         config = await _seed_agent(db, caps=["schedule_propose", "schedule_create"])
         proposed = await _propose_create(db, config)
@@ -230,15 +219,31 @@ class TestUpdateResumePause:
         assert "changed since" in stale["error"]
         assert stale["current_revision"] == 2
 
+    async def test_update_without_expected_revision_pins_current_and_marks(self, db):
+        config = await _seed_agent(
+            db, caps=["schedule_propose", "schedule_create", "schedule_update"]
+        )
+        schedule_id = await self._created(db, config)
+        proposed = await tools.schedule_propose(
+            {"op": "update", "schedule_id": schedule_id, "enabled": False},
+            **_kwargs(db, config),
+        )
+        assert proposed["ok"] is True
+        proposal = proposed["proposal"]
+        assert proposal["expected_revision"] == 1
+        assert proposal["revision_unverified"] is True
+
+        applied = await tools.schedule_update(
+            {"proposal": proposal, "idempotency_key": "u-norev"},
+            **_kwargs(db, config),
+        )
+        assert applied["ok"] is True
+        assert applied["enabled"] is False
+
     async def test_pause_then_resume_materializes_missed_work(self, db):
         config = await _seed_agent(
             db,
-            caps=[
-                "schedule_propose",
-                "schedule_create",
-                "schedule_pause",
-                "schedule_resume",
-            ],
+            caps=["schedule_propose", "schedule_create", "schedule_update"],
         )
         schedule_id = await self._created(db, config)
         sched = await db.get(Schedule, schedule_id)
@@ -246,28 +251,31 @@ class TestUpdateResumePause:
         sched.next_fire_at = svc._now() - timedelta(hours=3)
         await db.commit()
 
-        paused = await tools.schedule_pause(
-            {"schedule_id": schedule_id, "idempotency_key": "p1"},
+        async def _propose_update(**over):
+            rev = await svc.current_revision(db, sched)
+            args = {
+                "op": "update",
+                "schedule_id": schedule_id,
+                "expected_revision": rev.revision_number,
+            }
+            args.update(over)
+            return await tools.schedule_propose(args, **_kwargs(db, config))
+
+        paused_proposal = (await _propose_update(enabled=False))["proposal"]
+        paused = await tools.schedule_update(
+            {"proposal": paused_proposal, "idempotency_key": "p1"},
             **_kwargs(db, config),
         )
         assert paused["ok"] is True and paused["enabled"] is False
 
-        rev = await svc.current_revision(db, sched)
-        proposed = await tools.schedule_propose(
-            {
-                "op": "resume",
-                "schedule_id": schedule_id,
-                "expected_revision": rev.revision_number,
-            },
-            **_kwargs(db, config),
-        )
+        proposed = await _propose_update(enabled=True)
         assert proposed["ok"] is True
         window = proposed["proposal"]["missed_window"]
         assert window["missed_count"] >= 1
         assert window["policy"] == "run_once"
         assert window["will_materialize"] == 1
 
-        resumed = await tools.schedule_resume(
+        resumed = await tools.schedule_update(
             {
                 "proposal": proposed["proposal"],
                 "idempotency_key": "r1",
@@ -300,7 +308,7 @@ class TestUpdateResumePause:
         for sid in (foreign.id, managed.id, "missing-id"):
             result = await tools.schedule_propose(
                 {
-                    "op": "resume",
+                    "op": "update",
                     "schedule_id": sid,
                     "expected_revision": 1,
                 },
@@ -310,12 +318,24 @@ class TestUpdateResumePause:
 
     async def test_pause_deduplicates(self, db):
         config = await _seed_agent(
-            db, caps=["schedule_propose", "schedule_create", "schedule_pause"]
+            db, caps=["schedule_propose", "schedule_create", "schedule_update"]
         )
         schedule_id = await self._created(db, config)
-        args = {"schedule_id": schedule_id, "idempotency_key": "p1"}
-        first = await tools.schedule_pause(args, **_kwargs(db, config))
-        second = await tools.schedule_pause(args, **_kwargs(db, config))
+        sched = await db.get(Schedule, schedule_id)
+        rev = await svc.current_revision(db, sched)
+        proposed = await tools.schedule_propose(
+            {
+                "op": "update",
+                "schedule_id": schedule_id,
+                "expected_revision": rev.revision_number,
+                "enabled": False,
+            },
+            **_kwargs(db, config),
+        )
+        assert proposed["ok"] is True
+        args = {"proposal": proposed["proposal"], "idempotency_key": "p1"}
+        first = await tools.schedule_update(args, **_kwargs(db, config))
+        second = await tools.schedule_update(args, **_kwargs(db, config))
         assert first["ok"] and second.get("deduplicated") is True
 
 
@@ -364,12 +384,14 @@ class TestMediatorGuard:
         from agentos.syscall.mediator import SyscallHandler
         from agentos.syscall.protocol import ToolCall
 
-        config = _config("sched-agent", caps=["schedule_pause"])
+        config = _config("sched-agent", caps=["schedule_update"])
         handler = SyscallHandler(db=db, workspace_path=str(tmp_path / "ws"))
         session = SimpleNamespace(id="s1", contact_id="c1", channel=None)
         result = await handler.mediate(
             call=ToolCall(
-                id="c1", name="schedule_pause", args={"schedule_id": "x", "idempotency_key": "k"}
+                id="c1",
+                name="schedule_update",
+                args={"proposal": {}, "idempotency_key": "k"},
             ),
             session=session,
             agent_config=config,
@@ -379,10 +401,8 @@ class TestMediatorGuard:
         )
         assert result.allowed is False
 
-    async def test_delegated_mode_makes_schedule_create_mandatory(self, db, tmp_path):
-        """authority_grant is a mandatory-review effect — under delegated
-        autonomy the gate fires even though the call is not egress/destructive,
-        and a test run records an honest test decision instead of skipping."""
+    async def test_legacy_delegated_schedule_uses_normal_test_policy(self, db, tmp_path):
+        """Old configs retain the normal headless test approval policy."""
         from types import SimpleNamespace
 
         from agentos.models.audit import AuditRecord
@@ -391,7 +411,7 @@ class TestMediatorGuard:
 
         config = _config(
             "sched-agent",
-            caps=["schedule_create"],
+            capabilities=[CapabilityGrant(name="schedule_create", require_approval=True)],
             autonomy_mode="delegated",
         )
         handler = SyscallHandler(db=db, workspace_path=str(tmp_path / "ws"))
@@ -408,12 +428,11 @@ class TestMediatorGuard:
             run_id="run-del",
             trigger="user_message",
         )
-        # Test-attributed approval recorded, then the tool ran and honestly
-        # reported the missing proposal — the mandatory gate was not skipped.
+        # The tool ran and reported the missing proposal after test policy.
         assert result.allowed is True
         audits = (
             (await db.execute(select(AuditRecord).where(AuditRecord.run_id == "run-del")))
             .scalars()
             .all()
         )
-        assert audits and audits[0].gate_reason == "delegated_mandatory"
+        assert audits and audits[0].gate_reason == "test_run"

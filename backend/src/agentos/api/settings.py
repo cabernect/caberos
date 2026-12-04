@@ -1,4 +1,4 @@
-"""Global app settings API — runtime toggles like YOLO mode."""
+"""Global app settings API — runtime toggles like the HITL timeout."""
 
 import asyncio
 import json
@@ -16,38 +16,6 @@ from ..db import get_db
 from ..models.operator import Operator, OperatorAuditLog
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
-
-
-class YoloModeOut(BaseModel):
-    yolo_mode: bool
-
-
-class YoloModeUpdate(BaseModel):
-    yolo_mode: bool
-
-
-@router.get("/yolo")
-async def get_yolo_mode(
-    operator: Operator = Depends(require_operator),
-) -> YoloModeOut:
-    return YoloModeOut(yolo_mode=settings.yolo_mode)
-
-
-@router.put("/yolo")
-async def set_yolo_mode(
-    req: YoloModeUpdate,
-    operator: Operator = Depends(require_operator),
-) -> YoloModeOut:
-    from ..config import env_pinned, persist_setting
-
-    if env_pinned("yolo_mode"):
-        raise HTTPException(
-            status_code=409,
-            detail="yolo_mode is pinned by AGENTOS_YOLO_MODE — "
-            "remove it from the environment or .env to manage it here",
-        )
-    persist_setting("yolo_mode", req.yolo_mode)
-    return YoloModeOut(yolo_mode=settings.yolo_mode)
 
 
 # --- Human-in-the-loop timeout ----------------------------------------------
