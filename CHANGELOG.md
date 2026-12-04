@@ -9,7 +9,7 @@ Each GitHub release attaches the same desktop artifacts: a macOS Apple Silicon
 and `latest.json` — the manifest the in-app updater polls to discover new
 versions.
 
-## [0.2.7] — Unreleased "Agent Interaction & Continuity"
+## [0.2.7] — 2026-12-04 "Agent Interaction & Continuity"
 
 ### Added
 
