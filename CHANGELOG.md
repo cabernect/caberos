@@ -29,7 +29,16 @@ versions.
 - Agent-passable image composition args on `image_generate`/`image_edit`:
   `aspect_ratio`, `resolution`, `size`, and `quality` (binding pins still
   win; providers clamp enums).
-- Memory: reviewed notebook/identity separation adopted (W4).
+- Memory layers rework: `MEMORY.md` is now a curated agent-wide notebook;
+  soul/persona/task render once from versioned config outside memory
+  (legacy identity envelopes migrate on next run with original revisions
+  preserved). The notebook refreshes once per admitted run and stays frozen
+  mid-run; manifests keep per-run revision plus independent identity
+  provenance. Bounded durable-entry recall (≤5 entries / 600 chars,
+  durable-only, contact+agent scoped) is injected as labeled evidence, and
+  `search_history` unifies messages, session summaries and durable entries
+  with source labels. Close-time learning evaluates notebook vs durable
+  entries and projects a bounded, redacted post-run receipt in run detail.
 
 ### Changed
 

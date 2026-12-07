@@ -46,7 +46,11 @@ Adding a new integration (Notion, GitHub, Slack) is a new capability, not a new 
   approving the exact proposal, rendered as a readable card.
 - **Autonomy controls** — per-agent Standard/YOLO picker with approval
   provenance in the UI; the global YOLO mode is removed.
-- **Memory review** — reviewed notebook/identity separation adopted.
+- **Memory layers rework** — `MEMORY.md` becomes a curated agent-wide
+  notebook while soul/persona/task render once from versioned config;
+  legacy identity envelopes migrate automatically. Bounded durable-entry
+  recall, unified `search_history` across messages/summaries/entries, and
+  an honest post-run learning receipt.
 - **Interaction fixes** — context budget no longer reserves catalog output
   ceilings, image tools accept agent-chosen composition params, honest
   provider error detail, and trace payload projections consistent across
