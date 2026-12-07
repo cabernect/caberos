@@ -77,13 +77,9 @@ class Settings(BaseSettings):
     db_lock_retry_delay: float = 0.1
 
     # HITL timeout — how long (seconds) to wait for human approval/elicitation
-    # before auto-rejecting. 0 = wait forever (not recommended for production).
-    hitl_timeout: int = 300  # 5 minutes
-
-    # YOLO mode — skip all approval gates. Tools execute immediately without
-    # waiting for operator confirmation. Useful for local dev/trusted environments.
-    # Can be toggled at runtime via PUT /api/settings/yolo.
-    yolo_mode: bool = False
+    # before the decision expires unanswered. 0 = wait forever (not
+    # recommended for production).
+    hitl_timeout: int = 21600  # 6 hours
 
     # models.dev catalog auto-refresh — daily upstream fetch of model
     # metadata/rates. Enabled by default; the bundled snapshot and last
@@ -178,9 +174,9 @@ def _apply_persisted_overrides() -> None:
     }
     for key in (
         "browser_binary",
-        "yolo_mode",
         "model_catalog_auto_refresh",
         "web_private_allowlist",
+        "hitl_timeout",
         *capture_keys,
     ):
         if key not in saved or env_pinned(key):
@@ -196,6 +192,13 @@ def _apply_persisted_overrides() -> None:
         ):
             # Malformed persisted policy is ignored, not applied — the
             # settings default (or env pin) stands.
+            continue
+        if key == "hitl_timeout" and not (
+            isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 86400
+        ):
+            # Same contract as PUT /api/settings/hitl-timeout: seconds,
+            # 0 = wait forever, capped at 24h. Malformed values are
+            # ignored rather than applied.
             continue
         setattr(settings, key, value)
 

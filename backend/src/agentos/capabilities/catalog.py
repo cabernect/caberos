@@ -22,6 +22,18 @@ from .registry import CapabilityDef, registry
 DISCOVERY_CAPABILITY_NAMES = ("capabilities_search", "capabilities_load")
 MCP_SERVER_GRANT_PREFIX = "mcp_server:"
 
+# W5: schedule management is opt-in only. Agents with ``capabilities=None``
+# (the legacy all-tools grant) must NOT silently receive these — each one
+# requires an explicit CapabilityGrant in the agent config.
+SCHEDULE_CAPABILITY_NAMES = (
+    "schedule_list",
+    "schedule_get",
+    "schedule_propose",
+    "schedule_create",
+    "schedule_update",
+)
+_OPT_IN_CAPABILITY_NAMES = frozenset(SCHEDULE_CAPABILITY_NAMES)
+
 
 def mcp_server_grant_name(server_id: str) -> str:
     """Return the stable agent-config grant name for an MCP server."""
@@ -51,6 +63,11 @@ def _grant_for(config: AgentConfig, name: str, server_id: str | None = None) -> 
 
     if name in DISCOVERY_CAPABILITY_NAMES:
         return capability if has_discovery_access(config) else None
+
+    if name in _OPT_IN_CAPABILITY_NAMES and config.capabilities is None:
+        # Opt-in capabilities are never granted by the legacy all-tools
+        # default — an explicit grant is required.
+        return None
 
     if config.capabilities is None:
         return capability if capability.kind != "mcp_tool" else None

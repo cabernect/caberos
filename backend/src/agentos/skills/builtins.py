@@ -23,6 +23,7 @@ BUILTIN_SKILLS: frozenset[str] = frozenset(
         "doc-coauthoring",
         "frontend-design",
         "office-documents",
+        "schedule-management",
         "skill-creator",
         "evolve",
     }

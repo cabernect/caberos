@@ -39,7 +39,6 @@ async def test_parallel_approvals_serialize_run_persistence(tmp_path, monkeypatc
     factory = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(db_module, "engine", engine)
     monkeypatch.setattr(db_module, "async_session_factory", factory)
-    monkeypatch.setattr(settings, "yolo_mode", False)
     monkeypatch.setattr(settings, "hitl_timeout", 1)
     workspace = tmp_path / "ws"
     workspace.mkdir()

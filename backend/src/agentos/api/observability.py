@@ -674,6 +674,7 @@ async def get_run_detail(
     model_call_result = await db.execute(
         select(ModelCall).where(ModelCall.run_id == run_id).order_by(ModelCall.created_at)
     )
+    call_rows = model_call_result.scalars().all()
     model_calls = [
         ModelCallOut(
             id=m.id,
@@ -699,8 +700,38 @@ async def get_run_detail(
             error=_redact_str(m.error),
             created_at=m.created_at,
         )
-        for m in model_call_result.scalars().all()
+        for m in call_rows
     ]
+    # Trace-only views of the existing receipts, never conversation Messages
+    # or new agent input. Older receipts honestly report missing output.
+    for call in call_rows:
+        detail = call.detail if isinstance(call.detail, dict) else {}
+        operation = detail.get("operation")
+        if operation not in ("session_close_summary", "memory_extract"):
+            continue
+        label = "Session summary" if operation == "session_close_summary" else "Memory extraction"
+        output = detail.get("post_run_output")
+        if call.status != "ok":
+            body = f"Model call failed: {_redact_str(call.error) or call.status}."
+        elif not isinstance(output, str):
+            body = "Output was not recorded for this older model call."
+        elif operation == "memory_extract":
+            body = (
+                "Model proposal, not confirmation that every item was saved.\n\n"
+                f"```json\n{redact_text(output, 12000)[0]}\n```"
+            )
+        else:
+            body = redact_text(output, 12000)[0]
+        messages.append(
+            MessageOut(
+                id=f"post-run:{call.id}",
+                run_id=run.id,
+                role="post_run",
+                content=f"### {label}\n\n{body}",
+                seq=max((message.seq for message in messages), default=-1) + 1,
+                created_at=call.created_at,
+            )
+        )
 
     timeline = await build_run_timeline(db, run)
 

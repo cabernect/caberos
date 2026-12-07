@@ -69,10 +69,10 @@ When an interactive dashboard call requires approval:
 5. The operator reviews the capability and arguments.
 6. Approve persists the decision before waking the run.
 7. Reject returns a denied tool result to the model.
-8. No response before the configured timeout causes an automatic rejection.
+8. No response before the configured timeout expires the decision unanswered; the model receives an honest expired result and the run continues.
 9. The final capability decision is recorded in audit.
 
-The default human-in-the-loop timeout is five minutes. It can be configured with `AGENTOS_HITL_TIMEOUT`; setting it to zero waits indefinitely and is not recommended for unattended operation.
+The default human-in-the-loop timeout is six hours. It can be configured with `AGENTOS_HITL_TIMEOUT`; setting it to zero waits indefinitely and is not recommended for unattended operation.
 
 Rejecting one call does not necessarily cancel the entire run. The model can answer without the operation or request another permitted capability.
 
@@ -103,9 +103,19 @@ Unknown or missing policy fails closed in the mediator. Historical channel confi
 
 Use `deny` while testing. `auto_approve` is appropriate only when the agent, capability set, upstream account, and expected message senders are all tightly constrained.
 
-## YOLO mode
+## Standard and YOLO modes
 
-YOLO mode globally skips approval gates. It does not automatically:
+The composer and agent settings offer the same two choices:
+
+- **Standard** follows each tool's approval checkbox. Existing remembered,
+  channel and scheduled approval policies still apply.
+- **YOLO** skips approval prompts for that agent.
+
+Delegated mode is no longer available. Existing configs with that mode load
+as Standard unless their separate `yolo_mode` flag is enabled; tool permissions
+and approval checkboxes are unchanged.
+
+YOLO does not automatically:
 
 - grant an absent capability;
 - load an on-demand schema;
@@ -115,9 +125,7 @@ YOLO mode globally skips approval gates. It does not automatically:
 - change strict sandbox mode to open;
 - suppress audit records.
 
-YOLO mode is process-wide rather than agent-specific. Enabling it for one test affects every agent handled by that gateway.
-
-Keep it disabled outside an isolated trusted development environment.
+Enable YOLO only when you accept unattended execution within the agent's grants.
 
 ## Native file-tool containment
 
@@ -388,7 +396,7 @@ Stop the relevant process at the OS level and inspect descendants. Do not use th
 
 ### An external channel call never shows approval
 
-Check the channel’s effective approval policy and global YOLO mode. Existing migrated channels may use auto-approval.
+Check the channel’s effective approval policy and the agent’s YOLO mode. Existing migrated channels may use auto-approval.
 
 ### A prompt-injection warning appeared
 

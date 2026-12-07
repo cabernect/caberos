@@ -16,6 +16,7 @@ from . import (
     media,
     memory,
     misc,
+    schedule,
     shell,
     skills,
     web,
@@ -34,3 +35,4 @@ def register_builtin_capabilities() -> None:
     skills.register()
     artifacts.register()
     media.register()
+    schedule.register()

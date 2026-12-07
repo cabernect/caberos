@@ -5,6 +5,7 @@ import type {
   Agent,
   AgentVersion,
   Approval,
+  PendingElicitation,
   ArtifactRevisionInfo,
   AuditOut,
   PlatformSpendSummary,
@@ -1363,6 +1364,8 @@ export const api = {
   // Approvals
   listApprovals: (status = "pending") =>
     request<Approval[]>(`/api/approvals?status=${status}`),
+  getApproval: (id: string) =>
+    request<Approval>(`/api/approvals/${id}`),
   approveCall: (
     id: string,
     remember = false,
@@ -1383,6 +1386,8 @@ export const api = {
     }),
 
   // Elicitation
+  listElicitations: () =>
+    request<PendingElicitation[]>("/api/elicitation"),
   respondToElicitation: (id: string, response: string) =>
     request<{ status: string }>(`/api/elicitation/${id}/respond`, {
       method: "POST",
@@ -1827,7 +1832,15 @@ export const api = {
     ),
 
   // Global settings
-  getYoloMode: () => request<{ yolo_mode: boolean }>("/api/settings/yolo"),
+  getHitlTimeout: () =>
+    request<{ hitl_timeout: number; pinned: boolean }>(
+      "/api/settings/hitl-timeout",
+    ),
+  updateHitlTimeout: (seconds: number) =>
+    request<{ hitl_timeout: number; pinned: boolean }>(
+      "/api/settings/hitl-timeout",
+      { method: "PUT", body: JSON.stringify({ hitl_timeout: seconds }) },
+    ),
 
   // --- Global tool bindings (W5) ---
   listToolBindings: () =>
@@ -1916,12 +1929,6 @@ export const api = {
   deleteBrowserProfile: (id: string) =>
     request<{ deleted: string }>(`/api/browser/profiles/${id}`, {
       method: "DELETE",
-    }),
-
-  setYoloMode: (enabled: boolean) =>
-    request<{ yolo_mode: boolean }>("/api/settings/yolo", {
-      method: "PUT",
-      body: JSON.stringify({ yolo_mode: enabled }),
     }),
 
   // Optional tools & runtimes (W11) — readiness reads only.

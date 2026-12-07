@@ -17,7 +17,7 @@
           "archive_format": "tar.gz",
           "roots": ["node-v24.21.0-darwin-arm64"],
           "executables": {"node": "bin/node", "npm": "bin/npm", "npx": "bin/npx"},
-          "download_bytes": null
+          "download_bytes": 52909993
         },
         "darwin-x64": {
           "url": "https://nodejs.org/dist/v24.21.0/node-v24.21.0-darwin-x64.tar.gz",
@@ -25,7 +25,7 @@
           "archive_format": "tar.gz",
           "roots": ["node-v24.21.0-darwin-x64"],
           "executables": {"node": "bin/node", "npm": "bin/npm", "npx": "bin/npx"},
-          "download_bytes": null
+          "download_bytes": 54203979
         },
         "windows-arm64": {
           "url": "https://nodejs.org/dist/v24.21.0/node-v24.21.0-win-arm64.zip",
@@ -33,7 +33,7 @@
           "archive_format": "zip",
           "roots": ["node-v24.21.0-win-arm64"],
           "executables": {"node": "node.exe", "npm": "npm.cmd", "npx": "npx.cmd"},
-          "download_bytes": null
+          "download_bytes": 33679608
         },
         "windows-x64": {
           "url": "https://nodejs.org/dist/v24.21.0/node-v24.21.0-win-x64.zip",
@@ -41,7 +41,7 @@
           "archive_format": "zip",
           "roots": ["node-v24.21.0-win-x64"],
           "executables": {"node": "node.exe", "npm": "npm.cmd", "npx": "npx.cmd"},
-          "download_bytes": null
+          "download_bytes": 37618919
         }
       }
     },

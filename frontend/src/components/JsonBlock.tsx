@@ -1,8 +1,9 @@
 /** Minimal syntax-tinted JSON viewer — recursive, so values render as real
- * JSON (strings truncated past 140 chars with an honest char-count hint,
- * matching the trace mockups' `…" (1,074 chars)` treatment). */
+ * JSON (strings truncated past 512 chars with an honest char-count hint —
+ * just above the server-side projection ceiling, so projected payloads
+ * render in full). */
 
-const STR_CAP = 140;
+const STR_CAP = 512;
 
 function JStr({ v }: { v: string }) {
   const cut = v.length > STR_CAP;

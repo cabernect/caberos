@@ -21,7 +21,7 @@ import json
 import logging
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -39,8 +39,22 @@ from ..models.elicitation import ElicitationRequest
 from ..models.mcp import McpServer
 from ..notifications import create_notification
 from .approval_registry import approval_registry
+from .decision_lifecycle import (
+    SYSTEM_STOP,
+    SYSTEM_TIMEOUT,
+    reminder_offsets,
+    resolve_approval,
+    snapshot_wait_policy,
+)
 from .elicitation_registry import elicitation_registry
 from .protocol import ExecutionRestrictions, SyscallResult, ToolCall
+
+# W5: schedule mutations are operator-initiated conversation only — a
+# scheduled, heartbeat, reflection or sub-agent run can inspect schedules
+# but can never create or edit them (no recursive authority, no
+# impersonated confirmation).
+_SCHEDULE_MUTATION_CAPS = frozenset({"schedule_create", "schedule_update"})
+_SCHEDULE_DENIED_TRIGGERS = frozenset({"schedule", "heartbeat", "reflection"})
 
 
 class _SessionWriteLock:
@@ -196,6 +210,27 @@ class SyscallHandler:
             await _arrive(False)
             return await self._deny(run_id, call, agent_config, "not granted", start, sub_agent_id)
 
+        # W5: schedule mutations require an operator-initiated conversation.
+        # Scheduled/heartbeat/reflection runs and sub-agents may inspect
+        # schedules but can never mutate them — no recursive authority and
+        # no impersonated human confirmation. Pause is denied too: a
+        # recurring run silently disarming future work is still a mutation
+        # the operator did not ask for in this conversation.
+        if call.name in _SCHEDULE_MUTATION_CAPS and (
+            is_sub_agent or trigger in _SCHEDULE_DENIED_TRIGGERS
+        ):
+            await _arrive(False)
+            return await self._deny(
+                run_id,
+                call,
+                agent_config,
+                "schedule changes require an operator conversation, "
+                "not a scheduled or delegated run",
+                start,
+                sub_agent_id,
+                gate_reason="schedule_scope_guard",
+            )
+
         # 2b. Tool binding (W5) — resolved once at admission, before any
         # approval wait, so the approved destination is the one executed.
         # An unconfigured model-backed tool fails here rather than
@@ -253,6 +288,9 @@ class SyscallHandler:
         # None (all tools), which carries require_approval itself.
         grant = _grant_for(agent_config, call.name, server_id)
         needs_approval = grant.require_approval if grant else cap.require_approval
+        # W3.8: policy provenance recorded on the audit row — which gate
+        # path authorized or denied this call. None = no gate applied.
+        gate_reason: str | None = None
         if needs_approval and self.restrictions is not None:
             await _arrive(False)
             return await self._deny(
@@ -263,10 +301,10 @@ class SyscallHandler:
                 start,
                 sub_agent_id,
             )
-        # Approval bypass — global flag (env/persisted) OR this agent's own
-        # yolo_mode. agent_config is always the parent AgentConfig, so the
-        # flag also covers the agent's sub-agent calls.
-        if needs_approval and not (settings.yolo_mode or getattr(agent_config, "yolo_mode", False)):
+        # Approval bypass — this agent's own yolo_mode. agent_config is
+        # always the parent AgentConfig, so the flag also covers the
+        # agent's sub-agent calls.
+        if needs_approval and not getattr(agent_config, "yolo_mode", False):
             # External channel sessions use a configurable approval policy
             # (v0.1.3: replaces the hardcoded channel bypass).
             if getattr(session, "channel", None):
@@ -281,7 +319,9 @@ class SyscallHandler:
                 ):
                     # auto_approve policy, or the operator's session
                     # allowlist covers this call — skip the prompt.
-                    pass
+                    gate_reason = (
+                        "channel_auto_approve" if policy == "auto_approve" else "session_allowlist"
+                    )
                 elif policy == "deny":
                     await _arrive(False)
                     return await self._deny(
@@ -291,9 +331,11 @@ class SyscallHandler:
                         "denied by channel approval policy (deny)",
                         start,
                         sub_agent_id,
+                        gate_reason="channel_deny",
                     )
                 elif policy == "operator":
                     # Create a pending approval for the dashboard operator
+                    gate_reason = "operator_review"
                     approval_result = await self._await_approval(
                         call=call,
                         run_id=run_id,
@@ -302,16 +344,18 @@ class SyscallHandler:
                         event_emitter=event_emitter,
                         approval_batch=approval_batch,
                         sub_agent_id=sub_agent_id,
+                        gate_reason=gate_reason,
                     )
-                    if not approval_result:
+                    if approval_result != "approved":
                         await _arrive(False)
-                        return await self._deny(
+                        return await self._deny_decision(
                             run_id,
                             call,
                             agent_config,
-                            "approval denied by operator",
+                            approval_result,
                             start,
                             sub_agent_id,
+                            gate_reason=gate_reason,
                         )
                 else:
                     # Unknown or missing policy — default to deny for safety
@@ -323,23 +367,25 @@ class SyscallHandler:
                         "denied by channel approval policy (default: deny)",
                         start,
                         sub_agent_id,
+                        gate_reason="channel_deny",
                     )
             # Check session-scoped allowlist first — if the operator previously
             # approved this exact capability+args with "remember for this session",
             # skip the approval gate.
             elif approval_registry.is_session_approved(session.id, call.name, call.args):
-                pass  # Auto-approved for this session
+                gate_reason = "session_allowlist"
             elif call.name in getattr(self, "_schedule_auto_approve", ()):
                 # W8: a schedule may pre-approve capabilities inside the agent
                 # ceiling — the permission check above already ran; only the
                 # operator prompt is skipped.
-                pass
+                gate_reason = "schedule_auto_approve"
             elif getattr(self, "_is_test_run", False):
                 # Scripted test runs are headless — an approval prompt would
                 # park the run forever. Auto-approve (the ceiling check above
                 # still applies) and keep going.
-                pass
+                gate_reason = "test_run"
             else:
+                gate_reason = "operator_review"
                 approval_result = await self._await_approval(
                     call=call,
                     run_id=run_id,
@@ -348,19 +394,25 @@ class SyscallHandler:
                     event_emitter=event_emitter,
                     approval_batch=approval_batch,
                     sub_agent_id=sub_agent_id,
+                    gate_reason=gate_reason,
                 )
-                if not approval_result:
-                    # Denied (or rejected by operator)
+                if approval_result != "approved":
+                    # Not approved — rejected, expired, cancelled or the run
+                    # died while the decision was pending.
                     await _arrive(False)
-                    return await self._deny(
+                    return await self._deny_decision(
                         run_id,
                         call,
                         agent_config,
-                        "approval denied by operator",
+                        approval_result,
                         start,
                         sub_agent_id,
+                        gate_reason=gate_reason,
                     )
                 # Approved — continue to execution
+        elif needs_approval:
+            # yolo_mode skipped every prompt above.
+            gate_reason = "yolo_bypass"
 
         await _arrive(True)
 
@@ -383,6 +435,7 @@ class SyscallHandler:
                 subject_contact_id=subject_contact_id,
                 start=start,
                 sub_agent_id=sub_agent_id,
+                gate_reason=gate_reason,
             )
 
         # 7. Execute under timeout
@@ -431,6 +484,7 @@ class SyscallHandler:
             extra_kwargs["session_id"] = getattr(session, "id", None)
             extra_kwargs["agent_config"] = agent_config
             extra_kwargs["db_lock"] = getattr(self, "_db_lock", None)
+            extra_kwargs["session_channel"] = getattr(session, "channel", None)
             if cap.subject_scoped:
                 extra_kwargs["contact_id"] = subject_contact_id
 
@@ -468,6 +522,19 @@ class SyscallHandler:
             extra_kwargs["agent_id"] = agent_config.id
             extra_kwargs["run_id"] = run_id
             extra_kwargs["session_id"] = getattr(session, "id", None)
+
+        # Schedule tools (W5): DB + agent scope + run provenance. Mutations
+        # additionally carry the trigger so scheduled/delegated contexts are
+        # already denied upstream; the tool re-verifies agent ownership.
+        if call.name.startswith("schedule_"):
+            extra_kwargs["db"] = self.db
+            extra_kwargs["agent_id"] = agent_config.id
+            extra_kwargs["agent_config"] = agent_config
+            extra_kwargs["run_id"] = run_id
+            extra_kwargs["session_id"] = getattr(session, "id", None)
+            extra_kwargs["db_lock"] = getattr(self, "_db_lock", None)
+            extra_kwargs["session_channel"] = getattr(session, "channel", None)
+            extra_kwargs["trigger"] = trigger
 
         # Artifact tools: DB + provenance (run/message linkage on revisions).
         if call.name.startswith(("artifact_", "media_", "image_")):
@@ -534,6 +601,7 @@ class SyscallHandler:
                 allowed=True,
                 outcome="ok",
                 denied_reason=None,
+                gate_reason=gate_reason,
                 cost=0.0,
                 latency_ms=elapsed,
                 args=json.dumps(call.args),
@@ -560,6 +628,7 @@ class SyscallHandler:
                 outcome="interrupted",
                 start=start,
                 sub_agent_id=sub_agent_id,
+                gate_reason=gate_reason,
             )
             raise
         except Exception as e:
@@ -576,6 +645,7 @@ class SyscallHandler:
                 allowed=False,
                 outcome=status,
                 denied_reason=f"execution error: {e}",
+                gate_reason=gate_reason,
                 cost=0.0,
                 latency_ms=elapsed,
                 args=json.dumps(call.args),
@@ -600,6 +670,7 @@ class SyscallHandler:
         subject_contact_id: str | None,
         start: float,
         sub_agent_id: str | None,
+        gate_reason: str | None = None,
     ) -> SyscallResult:
         """Execute an MCP tool call — resolve binding, inject creds, forward."""
         import json as _json
@@ -691,6 +762,7 @@ class SyscallHandler:
                 allowed=True,
                 outcome="ok",
                 denied_reason=None,
+                gate_reason=gate_reason,
                 cost=0.0,
                 latency_ms=elapsed,
                 args=json.dumps(call.args),
@@ -714,6 +786,7 @@ class SyscallHandler:
                 outcome="interrupted",
                 start=start,
                 sub_agent_id=sub_agent_id,
+                gate_reason=gate_reason,
             )
             raise
         except Exception as e:
@@ -731,6 +804,7 @@ class SyscallHandler:
                 allowed=False,
                 outcome=status,
                 denied_reason=f"MCP tool error: {e}",
+                gate_reason=gate_reason,
                 cost=0.0,
                 latency_ms=elapsed,
                 args=json.dumps(call.args),
@@ -746,6 +820,170 @@ class SyscallHandler:
                 status=status,
             )
 
+    def _schedule_decision_reminders(
+        self,
+        pending_event: asyncio.Event,
+        offsets: list[float],
+        *,
+        notification_type: str,
+        title: str,
+        message: str,
+        action_path: str,
+        entity_id: str,
+        agent_id: str,
+    ) -> asyncio.Task | None:
+        """Bounded re-notifications while a decision waits (W1.6).
+
+        At most ``len(offsets)`` reminders, each on its own session; the
+        caller cancels the task the moment the decision resolves, so a
+        resolved wait never emits a stale reminder.
+        """
+        if not offsets:
+            return None
+
+        async def _loop() -> None:
+            from ..db import async_session_factory
+
+            elapsed = 0.0
+            for offset in offsets:
+                await asyncio.sleep(offset - elapsed)
+                elapsed = offset
+                if pending_event.is_set():
+                    return
+                try:
+                    async with async_session_factory() as remind_session:
+                        await create_notification(
+                            remind_session,
+                            notification_type=notification_type,
+                            severity="warning",
+                            title=title,
+                            message=message,
+                            action_path=action_path,
+                            entity_id=entity_id,
+                            entity_type="run",
+                            agent_id=agent_id,
+                        )
+                        await remind_session.commit()
+                except Exception:
+                    logging.getLogger(__name__).exception(
+                        "Failed to persist %s notification", notification_type
+                    )
+
+        return asyncio.create_task(_loop())
+
+    async def _persist_decision(
+        self,
+        approval_id: str,
+        *,
+        status: str,
+        decided_by: str,
+    ) -> None:
+        """Write a non-operator approval decision on its own session.
+
+        Pending-only conditional update — an operator decision that landed
+        first always wins; this can never overwrite it.
+        """
+        from ..db import async_session_factory, retry_locked_transaction
+
+        async with async_session_factory() as session:
+
+            async def _write() -> None:
+                await resolve_approval(
+                    session,
+                    approval_id,
+                    status=status,
+                    decided_by=decided_by,
+                )
+                await session.commit()
+
+            await retry_locked_transaction(
+                _write, session, f"persist_approval_decision:{approval_id}"
+            )
+
+    async def _persist_elicitation_decision(
+        self,
+        elicitation_id: str,
+        *,
+        status: str,
+        responded_by: str,
+        response: str | None = None,
+    ) -> None:
+        """Write an elicitation terminal state on its own session.
+
+        Pending-only conditional update — an operator answer committed first
+        always wins; this can never overwrite it.
+        """
+        from ..db import async_session_factory, retry_locked_transaction
+        from .decision_lifecycle import resolve_elicitation
+
+        async with async_session_factory() as session:
+
+            async def _write() -> None:
+                await resolve_elicitation(
+                    session,
+                    elicitation_id,
+                    status=status,
+                    response=response,
+                    responded_by=responded_by,
+                )
+                await session.commit()
+
+            await retry_locked_transaction(
+                _write, session, f"persist_elicitation_decision:{elicitation_id}"
+            )
+
+    async def _deny_decision(
+        self,
+        run_id: str,
+        call: ToolCall,
+        agent_config: AgentConfig,
+        decision: str,
+        start: float,
+        sub_agent_id: str | None = None,
+        gate_reason: str | None = None,
+    ) -> SyscallResult:
+        """Deny a gated call with an audit outcome matching the decision.
+
+        rejected → denied, expired → expired, cancelled/interrupted →
+        interrupted. The reason names the actual terminal state so the
+        audit trail never claims an operator rejected what they never saw.
+        """
+        reason = {
+            "rejected": "approval denied by operator",
+            "expired": "approval expired — no decision before the deadline",
+            "cancelled": "run stopped while awaiting approval",
+            "interrupted": "run ended before the approved action executed",
+        }.get(decision, f"approval {decision}")
+        outcome = {
+            "rejected": "denied",
+            "expired": "expired",
+        }.get(decision, "interrupted")
+        elapsed = int((time.monotonic() - start) * 1000)
+        audit = AuditRecord(
+            id=str(uuid.uuid4()),
+            run_id=run_id,
+            agent_id=agent_config.id,
+            sub_agent_id=sub_agent_id,
+            call_id=call.id,
+            capability_name=call.name,
+            allowed=False,
+            outcome=outcome,
+            denied_reason=reason,
+            gate_reason=gate_reason,
+            cost=0.0,
+            latency_ms=elapsed,
+            args=json.dumps(call.args),
+        )
+        await self._write_audit(audit)
+        return SyscallResult(
+            output=None,
+            allowed=False,
+            denied_reason=reason,
+            cost=0.0,
+            latency_ms=elapsed,
+            status=outcome,
+        )
+
     async def _deny(
         self,
         run_id: str,
@@ -754,6 +992,7 @@ class SyscallHandler:
         reason: str,
         start: float,
         sub_agent_id: str | None = None,
+        gate_reason: str | None = None,
     ) -> SyscallResult:
         elapsed = int((time.monotonic() - start) * 1000)
         audit = AuditRecord(
@@ -766,6 +1005,7 @@ class SyscallHandler:
             allowed=False,
             outcome="denied",
             denied_reason=reason,
+            gate_reason=gate_reason,
             cost=0.0,
             latency_ms=elapsed,
             args=json.dumps(call.args),
@@ -790,6 +1030,7 @@ class SyscallHandler:
         outcome: str,
         start: float,
         sub_agent_id: str | None = None,
+        gate_reason: str | None = None,
     ) -> None:
         """Write an audit row for a call that ended without a result.
 
@@ -809,6 +1050,7 @@ class SyscallHandler:
                 allowed=False,
                 outcome=outcome,
                 denied_reason=None,
+                gate_reason=gate_reason,
                 cost=0.0,
                 latency_ms=elapsed,
                 args=json.dumps(call.args),
@@ -862,14 +1104,22 @@ class SyscallHandler:
         event_emitter: Any = None,
         approval_batch: Any = None,
         sub_agent_id: str | None = None,
-    ) -> bool:
+        allow_session_grant: bool = True,
+        gate_reason: str | None = None,
+    ) -> str:
         """Create an ApprovalRequest, emit pending_approval, and block until decided.
 
-        Returns True if approved, False if rejected.
-        If the operator chose "remember for this session," the capability+args
-        is added to the session allowlist so subsequent identical calls skip the gate.
+        Returns the terminal decision: "approved", "rejected", "expired",
+        "cancelled" or "interrupted" (approved but the run died first).
+        If the operator chose "remember for this session," the
+        capability+args is added to the session allowlist so subsequent
+        identical calls skip the gate. ``allow_session_grant=False``
+        disables that self-resolve — only an
+        explicit operator decision on this exact request releases it.
         """
         approval_id = str(uuid.uuid4())
+        wait_policy, deadline_iso = snapshot_wait_policy(settings.hitl_timeout)
+        deadline_at = datetime.fromisoformat(deadline_iso) if deadline_iso else None
         approval = ApprovalRequest(
             id=approval_id,
             run_id=run_id,
@@ -878,6 +1128,18 @@ class SyscallHandler:
             capability_name=call.name,
             args=json.dumps(call.args),
             status="pending",
+            wait_policy=wait_policy,
+            deadline_at=deadline_at,
+            gate_reason=gate_reason,
+        )
+        # Register the waiter BEFORE persisting the row — a committed pending
+        # row must always have a live waiter, or the respond endpoint would
+        # accept an answer nothing can receive. Cleaned up if persist fails.
+        pending = approval_registry.register(
+            approval_id,
+            session_id=session_id,
+            capability=call.name,
+            args=call.args,
         )
         # Use a separate session to avoid "Session is already flushing" errors
         # when the event emitter's persistence layer triggers a flush concurrently.
@@ -888,29 +1150,28 @@ class SyscallHandler:
         async with self._db_lock:
             await self.db.commit()
 
-        async with async_session_factory() as session:
+        try:
+            async with async_session_factory() as session:
 
-            async def _persist_approval() -> None:
-                session.add(approval)
-                await session.commit()
+                async def _persist_approval() -> None:
+                    session.add(approval)
+                    await session.commit()
 
-            await retry_locked_transaction(
-                _persist_approval,
-                session,
-                f"create_approval:{approval_id}",
-            )
-
-        # Register the asyncio.Event so the API can resolve it
-        pending = approval_registry.register(
-            approval_id,
-            session_id=session_id,
-            capability=call.name,
-            args=call.args,
-        )
+                await retry_locked_transaction(
+                    _persist_approval,
+                    session,
+                    f"create_approval:{approval_id}",
+                )
+        except Exception:
+            approval_registry.cleanup(approval_id)
+            raise
         # A "remember" grant may have landed while this approval row was
         # being persisted — the sibling sweep already ran, so re-check the
         # allowlist and self-resolve instead of parking on a stale prompt.
-        if approval_registry.is_session_approved(session_id, call.name, call.args):
+        # Mandatory review disables this: session grants never release it.
+        if allow_session_grant and approval_registry.is_session_approved(
+            session_id, call.name, call.args
+        ):
             approval_registry.resolve(approval_id, "approved", "session_allowlist")
 
         # Emit pending_approval event so the frontend shows approve/deny buttons
@@ -925,21 +1186,38 @@ class SyscallHandler:
                     "approval_id": approval_id,
                     "approval_batch_id": approval_batch.id if approval_batch else None,
                     "approval_batch_size": approval_batch.size if approval_batch else 1,
+                    "deadline_at": deadline_iso,
+                    "gate_reason": gate_reason,
                 },
             )
             if hasattr(result_emit, "__await__"):
                 await result_emit
 
-        # Block until the operator decides, or timeout (auto-reject)
+        # Block until the operator decides. Timeout expires the wait — it is
+        # never a rejection and never becomes consent. Stop cancels it.
+        # Long waits get bounded re-notifications so an absent operator is
+        # surfaced again before the deadline, never silently timed out.
         timeout = settings.hitl_timeout
+        timed_out = False
+        reminder_task = self._schedule_decision_reminders(
+            pending.event,
+            reminder_offsets(timeout) if timeout > 0 else [],
+            notification_type="approval_reminder",
+            title="Approval still waiting",
+            message=(f"Approval for `{call.name}` is still waiting for your decision."),
+            action_path=f"/agents/{agent_config.id}/chat?session={session_id}",
+            entity_id=run_id,
+            agent_id=agent_config.id,
+        )
         try:
             if timeout > 0:
                 await asyncio.wait_for(pending.event.wait(), timeout=timeout)
             else:
                 await pending.event.wait()
         except TimeoutError:
-            # Auto-reject on timeout — the run continues with a denied result
-            approval_registry.resolve(approval_id, "rejected", "system_timeout")
+            timed_out = True
+            # Expire, don't reject — the operator never answered.
+            approval_registry.resolve(approval_id, "expired", SYSTEM_TIMEOUT)
             if event_emitter:
                 result_emit = event_emitter(
                     "tool_call",
@@ -947,14 +1225,14 @@ class SyscallHandler:
                         "id": call.id,
                         "capability": call.name,
                         "args": call.args,
-                        "status": "denied",
-                        "result": {"error": "Approval timed out — auto-rejected"},
+                        "status": "timeout",
+                        "result": {"error": "Approval expired — no decision before the deadline"},
                     },
                 )
                 if hasattr(result_emit, "__await__"):
                     await result_emit
 
-            # Notify the operator that the approval timed out
+            # Notify the operator that the approval expired
             try:
                 async with async_session_factory() as notify_session:
 
@@ -963,9 +1241,9 @@ class SyscallHandler:
                             notify_session,
                             notification_type="approval_timeout",
                             severity="warning",
-                            title="Approval timed out",
+                            title="Approval expired",
                             message=(
-                                f"Approval for `{call.name}` timed out — "
+                                f"Approval for `{call.name}` expired unanswered — "
                                 "the run continued without it."
                             ),
                             action_path=f"/agents/{agent_config.id}/chat?session={session_id}",
@@ -983,9 +1261,19 @@ class SyscallHandler:
                 logging.getLogger(__name__).exception(
                     "Failed to persist approval-timeout notification"
                 )
+        except asyncio.CancelledError:
+            # Run stopped while parked — cancel the decision honestly, then
+            # let the cancellation propagate.
+            approval_registry.resolve(approval_id, "cancelled", SYSTEM_STOP)
+            await self._persist_decision(approval_id, status="cancelled", decided_by=SYSTEM_STOP)
+            approval_registry.cleanup(approval_id)
+            raise
+        finally:
+            if reminder_task is not None:
+                reminder_task.cancel()
 
         # Read the decision
-        decision = pending.decision or "rejected"
+        decision = pending.decision or ("expired" if timed_out else "rejected")
         approval_registry.cleanup(approval_id)
 
         # If approved with "remember for this session", add to session allowlist
@@ -1003,46 +1291,49 @@ class SyscallHandler:
 
         # Update the ApprovalRequest row in a separate session
         # (the approval was created in a separate session above, so we
-        # can't update it via self.db which may be mid-flush)
-        from ..db import async_session_factory, retry_locked_transaction
+        # can't update it via self.db which may be mid-flush).
+        # The API persists operator decisions before waking this task; this
+        # pending-only conditional write covers every other resolver
+        # (timeout, stop, session allowlist, test/operator registry calls)
+        # and is a no-op when the API already committed — it can never
+        # overwrite an operator's decision.
+        await self._persist_decision(
+            approval_id,
+            status=decision,
+            decided_by=pending.decided_by
+            or (SYSTEM_TIMEOUT if decision == "expired" else "system"),
+        )
 
-        async with async_session_factory() as upd_session:
+        # An approved decision never authorizes replay on a dead run — if the
+        # run reached a terminal state while the operator was deciding, the
+        # approval stays as evidence but the gated call must not execute.
+        if decision == "approved":
+            from ..models.run import Run
 
-            async def _persist_timeout_decision() -> None:
-                result = await upd_session.execute(
-                    select(ApprovalRequest).where(ApprovalRequest.id == approval_id)
+            async with self._db_lock:
+                run_row = await self.db.get(Run, run_id)
+            if run_row is not None and run_row.status in (
+                "completed",
+                "failed",
+                "stopped",
+                "interrupted",
+            ):
+                return "interrupted"
+            if event_emitter:
+                result_emit = event_emitter(
+                    "tool_call",
+                    {
+                        "id": call.id,
+                        "capability": call.name,
+                        "args": call.args,
+                        "status": "running",
+                        "approval_id": approval_id,
+                    },
                 )
-                ap = result.scalar_one_or_none()
-                # The approval API persists operator decisions before waking this
-                # task. Only write here for timeout/cancellation decisions that
-                # still leave the row pending.
-                if ap and ap.status == "pending":
-                    ap.status = decision
-                    ap.decided_by = pending.decided_by
-                    ap.decided_at = datetime.now(UTC)
-                    await upd_session.commit()
+                if hasattr(result_emit, "__await__"):
+                    await result_emit
 
-            await retry_locked_transaction(
-                _persist_timeout_decision,
-                upd_session,
-                f"persist_approval_decision:{approval_id}",
-            )
-
-        if decision == "approved" and event_emitter:
-            result_emit = event_emitter(
-                "tool_call",
-                {
-                    "id": call.id,
-                    "capability": call.name,
-                    "args": call.args,
-                    "status": "running",
-                    "approval_id": approval_id,
-                },
-            )
-            if hasattr(result_emit, "__await__"):
-                await result_emit
-
-        return decision == "approved"
+        return decision
 
     async def _handle_elicitation(
         self,
@@ -1079,6 +1370,8 @@ class SyscallHandler:
                     )
 
         elicitation_id = str(uuid.uuid4())
+        wait_policy, deadline_iso = snapshot_wait_policy(settings.hitl_timeout)
+        deadline_at = datetime.fromisoformat(deadline_iso) if deadline_iso else None
         elicitation = ElicitationRequest(
             id=elicitation_id,
             run_id=run_id,
@@ -1087,39 +1380,45 @@ class SyscallHandler:
             question=question,
             options=json.dumps(options) if options else None,
             status="pending",
+            wait_policy=wait_policy,
+            deadline_at=deadline_at,
         )
-        # Use a separate session to avoid "database is locked" errors.
-        # Commit the main session first to release any pending write lock.
+        # Register the waiter BEFORE persisting — a committed pending row
+        # must always have a live waiter (same rule as approvals).
         from ..db import async_session_factory, retry_locked_transaction
 
-        async with self._db_lock:
-            await self.db.commit()
-
-        async with async_session_factory() as el_session:
-
-            async def _persist_elicitation() -> None:
-                el_session.add(elicitation)
-                await create_notification(
-                    el_session,
-                    notification_type="elicitation_required",
-                    severity="warning",
-                    title="Agent needs your input",
-                    message=question,
-                    action_path=f"/agents/{agent_config.id}/chat?session={session.id}",
-                    entity_id=run_id,
-                    entity_type="run",
-                    agent_id=agent_config.id,
-                )
-                await el_session.commit()
-
-            await retry_locked_transaction(
-                _persist_elicitation,
-                el_session,
-                f"create_elicitation:{elicitation_id}",
-            )
-
-        # Register the asyncio.Event so the API can resolve it
         pending = elicitation_registry.register(elicitation_id)
+        try:
+            # Use a separate session to avoid "database is locked" errors.
+            # Commit the main session first to release any pending write lock.
+            async with self._db_lock:
+                await self.db.commit()
+
+            async with async_session_factory() as el_session:
+
+                async def _persist_elicitation() -> None:
+                    el_session.add(elicitation)
+                    await create_notification(
+                        el_session,
+                        notification_type="elicitation_required",
+                        severity="warning",
+                        title="Agent needs your input",
+                        message=question,
+                        action_path=f"/agents/{agent_config.id}/chat?session={session.id}",
+                        entity_id=run_id,
+                        entity_type="run",
+                        agent_id=agent_config.id,
+                    )
+                    await el_session.commit()
+
+                await retry_locked_transaction(
+                    _persist_elicitation,
+                    el_session,
+                    f"create_elicitation:{elicitation_id}",
+                )
+        except Exception:
+            elicitation_registry.cleanup(elicitation_id)
+            raise
 
         if getattr(self, "_is_test_run", False):
             # Headless test run — nobody can answer. Resolve immediately with
@@ -1138,6 +1437,7 @@ class SyscallHandler:
                     "question": question,
                     "options": options,
                     "multi_select": multi_select,
+                    "deadline_at": deadline_iso,
                 },
             )
             if hasattr(result_emit, "__await__"):
@@ -1158,16 +1458,28 @@ class SyscallHandler:
             if hasattr(result_emit, "__await__"):
                 await result_emit
 
-        # Block until the user responds, or timeout (auto-respond with empty)
+        # Block until the user responds. Timeout expires the question
+        # unanswered — it must never be persisted as an empty "answer".
         timeout = settings.hitl_timeout
+        expired = False
+        reminder_task = self._schedule_decision_reminders(
+            pending.event,
+            reminder_offsets(timeout) if timeout > 0 else [],
+            notification_type="elicitation_reminder",
+            title="Agent still waiting for input",
+            message=question,
+            action_path=f"/agents/{agent_config.id}/chat?session={session.id}",
+            entity_id=run_id,
+            agent_id=agent_config.id,
+        )
         try:
             if timeout > 0:
                 await asyncio.wait_for(pending.event.wait(), timeout=timeout)
             else:
                 await pending.event.wait()
         except TimeoutError:
-            # Auto-respond on timeout — the run continues with an empty response
-            elicitation_registry.resolve(elicitation_id, "", "system_timeout")
+            expired = True
+            elicitation_registry.resolve(elicitation_id, "", SYSTEM_TIMEOUT, resolution="expired")
             if self._event_emitter:
                 result_emit = self._event_emitter(
                     "tool_call",
@@ -1175,34 +1487,59 @@ class SyscallHandler:
                         "id": call.id,
                         "capability": call.name,
                         "args": call.args,
-                        "status": "complete",
-                        "result": {"response": "", "error": "Elicitation timed out"},
+                        "status": "expired",
+                        "result": {
+                            "response": None,
+                            "expired": True,
+                            "expired_reason": "timeout",
+                        },
                     },
                 )
                 if hasattr(result_emit, "__await__"):
                     await result_emit
+        except asyncio.CancelledError:
+            # Run stopped while parked — cancel the question honestly.
+            elicitation_registry.resolve(elicitation_id, "", SYSTEM_STOP, resolution="cancelled")
+            await self._persist_elicitation_decision(
+                elicitation_id, status="cancelled", responded_by=SYSTEM_STOP
+            )
+            elicitation_registry.cleanup(elicitation_id)
+            raise
+        finally:
+            if reminder_task is not None:
+                reminder_task.cancel()
 
+        resolution = pending.resolution or "answered"
         response = pending.response or ""
         responded_by = pending.responded_by
         elicitation_registry.cleanup(elicitation_id)
 
-        # Update the ElicitationRequest row in a separate session
-        from ..db import async_session_factory
-
-        async with async_session_factory() as upd_session:
-            result = await upd_session.execute(
-                select(ElicitationRequest).where(ElicitationRequest.id == elicitation_id)
+        # Persist the terminal state — pending-only, so an operator answer
+        # that already committed always wins over this write. For "answered"
+        # the API already persisted; this covers the is_test path and any
+        # resolution that bypassed the endpoint.
+        if resolution == "answered":
+            await self._persist_elicitation_decision(
+                elicitation_id,
+                status="answered",
+                response=response,
+                responded_by=responded_by or "unknown",
             )
-            el = result.scalar_one_or_none()
-            if el:
-                el.status = "answered"
-                el.response = response
-                el.responded_by = responded_by
-                el.responded_at = datetime.now(UTC)
-                await upd_session.commit()
+        elif resolution == "expired":
+            await self._persist_elicitation_decision(
+                elicitation_id,
+                status="expired",
+                responded_by=SYSTEM_TIMEOUT,
+            )
+        elif resolution == "cancelled":
+            await self._persist_elicitation_decision(
+                elicitation_id,
+                status="cancelled",
+                responded_by=pending.responded_by or SYSTEM_STOP,
+            )
 
-        # Emit tool_call complete event
-        if self._event_emitter:
+        # Emit tool_call terminal event
+        if self._event_emitter and not expired:
             result_emit = self._event_emitter(
                 "tool_call",
                 {
@@ -1218,7 +1555,7 @@ class SyscallHandler:
 
         elapsed = int((time.monotonic() - start) * 1000)
 
-        # Write audit record
+        # Write audit record — an expired question is not a successful answer.
         audit = AuditRecord(
             id=str(uuid.uuid4()),
             run_id=run_id,
@@ -1227,17 +1564,23 @@ class SyscallHandler:
             call_id=call.id,
             capability_name=call.name,
             allowed=True,
-            outcome="ok",
+            outcome="expired" if expired else "ok",
             denied_reason=None,
             cost=0.0,
             latency_ms=elapsed,
             args=json.dumps(call.args),
-            result=json.dumps({"response": response}),
+            result=json.dumps(
+                {"response": response, "expired": True} if expired else {"response": response}
+            ),
         )
         await self._write_audit(audit)
 
         return SyscallResult(
-            output={"response": response},
+            output=(
+                {"response": None, "expired": True, "expired_reason": "timeout"}
+                if expired
+                else {"response": response}
+            ),
             allowed=True,
             denied_reason=None,
             cost=0.0,

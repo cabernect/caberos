@@ -10,6 +10,8 @@ is the same — only the SQL differs.
 """
 
 import hashlib
+import re
+from collections.abc import Sequence
 from typing import Any
 
 from sqlalchemy import text
@@ -82,11 +84,62 @@ async def recall_snippets(
     agent_id: str,
     query: str,
     limit: int = 5,
+    durable_only: bool = False,
 ) -> list[dict[str, Any]]:
-    """Recall snippets matching the query. Subject-scoped (D10)."""
+    """Recall snippets matching the query. Subject-scoped (D10).
+
+    durable_only excludes run-scoped scratch — used by context injection
+    and unified recall so ephemeral working notes never surface as
+    long-term memory."""
     if _is_postgres():
-        return await _recall_postgres(db, contact_id, agent_id, query, limit)
-    return await _recall_fts5(db, contact_id, agent_id, query, limit)
+        return await _recall_postgres(db, contact_id, agent_id, query, limit, durable_only)
+    return await _recall_fts5(db, contact_id, agent_id, query, limit, durable_only)
+
+
+async def relevant_entries(
+    db: AsyncSession,
+    contact_id: str,
+    agent_id: str,
+    query: str,
+    *,
+    limit: int = 5,
+    char_budget: int = 600,
+) -> list[dict[str, Any]]:
+    """Bounded durable-entry recall for system-prompt injection.
+
+    Returns {key, value} dicts whose combined size stays under
+    char_budget — the caller renders them verbatim."""
+    snippets = await recall_snippets(
+        db, contact_id, agent_id, query, limit=limit, durable_only=True
+    )
+    out: list[dict[str, Any]] = []
+    used = 0
+    for s in snippets:
+        size = len(s["key"]) + len(s["value"])
+        if used + size > char_budget:
+            continue
+        out.append({"key": s["key"], "value": s["value"]})
+        used += size
+    return out
+
+
+def retrieval_query(
+    message: str,
+    history: Sequence[dict[str, Any]] = (),
+    summary: str | None = None,
+) -> str:
+    """Bound retrieval to the latest topic without importing tool output.
+
+    User turns establish the topic; assistant/tool text must not redirect
+    automatic recall. A compaction summary is a fallback for covered turns.
+    """
+    previous = [
+        row["content"][-400:]
+        for row in history[-12:]
+        if row.get("role") == "user" and isinstance(row.get("content"), str)
+    ][-2:]
+    context = "\n".join(previous) if previous else (summary or "")[-800:]
+    return "\n".join(part for part in (context, message[-1200:]) if part)
 
 
 async def _recall_fts5(
@@ -95,6 +148,7 @@ async def _recall_fts5(
     agent_id: str,
     query: str,
     limit: int,
+    durable_only: bool = False,
 ) -> list[dict[str, Any]]:
     """FTS5 recall (SQLite)."""
     # Sanitize to quoted terms — raw input can contain FTS5 syntax
@@ -109,7 +163,8 @@ async def _recall_fts5(
             "JOIN memory_entries m ON m.id = f.entry_id "
             "WHERE f.contact_id = :cid AND f.agent_id = :aid "
             "AND m.revoked_at IS NULL "
-            "AND memory_fts MATCH :q "
+            + ("AND m.run_id IS NULL " if durable_only else "")
+            + "AND memory_fts MATCH :q "
             "ORDER BY rank LIMIT :limit"
         ),
         {"cid": contact_id, "aid": agent_id, "q": safe_query, "limit": limit},
@@ -134,19 +189,25 @@ async def _recall_postgres(
     agent_id: str,
     query: str,
     limit: int,
+    durable_only: bool = False,
 ) -> list[dict[str, Any]]:
-    """tsvector recall (Postgres). Uses plainto_tsquery for safe user input."""
+    """tsvector recall (Postgres), with OR terms like SQLite recall."""
+    terms = re.findall(r"\w+", query)
+    if not terms:
+        return []
+    safe_query = " OR ".join(terms)
     result = await db.execute(
         text(
             "SELECT id, key, value, tags "
             "FROM memory_entries "
             "WHERE contact_id = :cid AND agent_id = :aid "
             "AND revoked_at IS NULL "
-            "AND search_vector @@ plainto_tsquery('english', :q) "
-            "ORDER BY ts_rank(search_vector, plainto_tsquery('english', :q)) DESC "
+            + ("AND run_id IS NULL " if durable_only else "")
+            + "AND search_vector @@ websearch_to_tsquery('english', :q) "
+            "ORDER BY ts_rank(search_vector, websearch_to_tsquery('english', :q)) DESC "
             "LIMIT :limit"
         ),
-        {"cid": contact_id, "aid": agent_id, "q": query, "limit": limit},
+        {"cid": contact_id, "aid": agent_id, "q": safe_query, "limit": limit},
     )
     rows = result.fetchall()
     import json

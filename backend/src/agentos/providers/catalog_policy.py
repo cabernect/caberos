@@ -56,6 +56,13 @@ _MODEL_FIELDS = (
 )
 
 
+# Per-call output reserve when the operator hasn't configured model.max_tokens:
+# a small documented default, capped by the catalog's true output ceiling —
+# never the ceiling itself, which can consume most of the context window
+# (observed: deepseek-v4.1-flash reserved 384k of 1,048,576).
+DEFAULT_OUTPUT_RESERVE = 8192
+
+
 def resolve_input_budget(
     metadata: dict | None,
     *,
@@ -76,7 +83,13 @@ def resolve_input_budget(
             raise ValueError("Configured token budgets must be positive integers")
     inputs = positive(fields.get("max_context_tokens"))
     context = positive(fields.get("context_window_tokens"))
-    reserve = output_tokens or positive(fields.get("max_output_tokens")) or 4096
+    catalog_output = positive(fields.get("max_output_tokens"))
+    if output_tokens is not None:
+        reserve = output_tokens
+    elif catalog_output is not None:
+        reserve = min(catalog_output, DEFAULT_OUTPUT_RESERVE)
+    else:
+        reserve = DEFAULT_OUTPUT_RESERVE
     if model_override is not None:
         tokens, source = model_override, "user_model_budget"
     elif context is not None:

@@ -6,6 +6,7 @@ These are called by the syscall mediator with extra_kwargs:
 - contact_id: str (for subject-scoped caps, resolved from session — D10)
 """
 
+import asyncio
 from typing import Any
 
 from ...memory import recall, triples
@@ -14,8 +15,8 @@ from ...memory import recall, triples
 async def memory_recall(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     """Recall conversation snippets + archived core paragraphs.
 
-    Contact snippets stay subject-scoped; the core archive is agent-global
-    (owner audience) and returns bounded, labeled curated paragraphs from
+    Contact snippets stay subject-scoped; the notebook archive is agent-global
+    across channels and returns bounded, labeled curated paragraphs from
     older revisions — managed identity and the currently pinned paragraphs
     are excluded so recall never echoes live core back."""
     db = kwargs["db"]
@@ -97,9 +98,8 @@ async def memory_query_facts(args: dict[str, Any], **kwargs: Any) -> dict[str, A
 async def memory_update(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     """Update the curated portion of MEMORY.md (agent-scoped).
 
-    Goes through update_core like every writer: the managed identity comes
-    from the DB active config (never from the file), the session-pinned
-    curated hash is the default CAS base, and conflicts report the current
+    Goes through update_core like every writer. Configured identity is
+    separate; the run's notebook hash is the default CAS base. Conflicts report the current
     hash instead of silently stomping concurrent work.
     """
     db = kwargs["db"]
@@ -112,7 +112,12 @@ async def memory_update(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     from ...agent_service import get_active_config
     from ...memory.core import CoreConflict, update_core
     from ...models.core import CoreRevision
+    from ...models.execution_manifest import ExecutionManifest
     from ...models.session import Session
+
+    session = await db.get(Session, session_id) if session_id else None
+    if session is not None and session.agent_id != agent_id:
+        return {"updated": False, "error": "Session does not belong to this agent"}
 
     config = await get_active_config(db, agent_id)
     if config is None:
@@ -121,14 +126,15 @@ async def memory_update(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         return {"updated": False, "error": "agent not configured"}
 
     expected_hash = args.get("expected_hash")
-    if expected_hash is None and session_id:
-        # Default CAS base = the session-pinned revision's WHOLE-FILE hash,
-        # only when the pinned revision validates (published, hash intact).
-        session = await db.get(Session, session_id)
-        if session is not None and session.agent_id != agent_id:
-            return {"updated": False, "error": "Session does not belong to this agent"}
-        if session is not None and session.core_revision_id:
-            rev = await db.get(CoreRevision, session.core_revision_id)
+    if expected_hash is None and session is not None:
+        from sqlalchemy import select
+
+        manifest = await db.scalar(
+            select(ExecutionManifest).where(ExecutionManifest.run_id == kwargs.get("run_id"))
+        )
+        revision_id = manifest.core_revision_id if manifest else session.core_revision_id
+        if revision_id:
+            rev = await db.get(CoreRevision, revision_id)
             if (
                 rev is not None
                 and rev.agent_id == agent_id
@@ -157,13 +163,20 @@ async def memory_update(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 
 
 async def search_history(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    """Search raw message history via FTS5 (episodic — exact recall).
+    """Unified episodic recall — raw messages, session summaries, and
+    durable memory entries in one query, each result labeled by source.
 
-    This is the safety net for when MEMORY.md, KG, and session summaries
-    don't have the specific detail the agent needs (error messages, config
-    values, exact quotes).
+    This is the safety net for when MEMORY.md doesn't have the specific
+    detail the agent needs (error messages, config values, exact quotes,
+    or what past sessions covered).
     """
-    from ...memory.episodic import search_scoped_history as _search
+    from ...memory import recall as _recall
+    from ...memory.episodic import (
+        search_scoped_history as _search,
+    )
+    from ...memory.episodic import (
+        search_session_summaries as _search_summaries,
+    )
     from ...memory.history_queries import read_frozen_evidence
 
     db = kwargs["db"]
@@ -196,7 +209,48 @@ async def search_history(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     if any(name in args for name in selectors):
         raise ValueError("History paging requires a frozen evidence scope")
 
-    results = await _search(db, agent_id, contact_id, query, limit=limit)
+    messages, summaries, entries = await asyncio.gather(
+        _search(db, agent_id, contact_id, query, limit=limit),
+        _search_summaries(db, agent_id, contact_id, query, limit=limit),
+        _recall.recall_snippets(db, contact_id, agent_id, query, limit=limit, durable_only=True),
+    )
+    queues = [
+        [
+            {
+                "source": "message",
+                "message_id": m["message_id"],
+                "run_id": m["run_id"],
+                "session_id": m["session_id"],
+                "content": m["content"],
+            }
+            for m in messages
+        ],
+        [
+            {
+                "source": "session_summary",
+                "session_id": s["session_id"],
+                "content": s["summary"],
+            }
+            for s in summaries
+        ],
+        [
+            {
+                "source": "memory",
+                "id": e["id"],
+                "key": e["key"],
+                "value": e["value"],
+                "tags": e["tags"],
+                "content": e["value"],
+            }
+            for e in entries
+        ],
+    ]
+    # Round-robin so one dominant source can't starve the others.
+    results: list[dict[str, Any]] = []
+    while len(results) < limit and any(queues):
+        for queue in queues:
+            if queue and len(results) < limit:
+                results.append(queue.pop(0))
     return {
         "query": query,
         "results": results,

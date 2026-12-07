@@ -22,7 +22,7 @@ import { JsonBlock } from "@/components/JsonBlock";
 import { Markdown } from "@/components/Markdown";
 import { FilterPills } from "@/components/ui/filter-pills";
 
-type Filter = "all" | "user" | "agent" | "tools";
+type Filter = "all" | "user" | "agent" | "tools" | "post-run";
 
 const CAP_ICONS: [RegExp, typeof Globe][] = [
   [/^skills_/, Sparkles],
@@ -87,6 +87,7 @@ export function RunMessages({
   tabs: React.ReactNode;
 }) {
   const [filter, setFilter] = useState<Filter>("all");
+  const [raw, setRaw] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const agentName = run.agent_name ?? run.agent_id;
 
@@ -97,13 +98,14 @@ export function RunMessages({
   }, [run.audit_records]);
 
   const counts = useMemo(() => {
-    let user = 0, agent = 0, tools = 0;
+    let user = 0, agent = 0, tools = 0, postRun = 0;
     for (const m of run.messages) {
       if (m.role === "user") user++;
       else if (m.role === "tool_call") tools++;
+      else if (m.role === "post_run") postRun++;
       else agent++;
     }
-    return { user, agent, tools };
+    return { user, agent, tools, postRun };
   }, [run.messages]);
 
   const visible = useMemo(
@@ -111,7 +113,8 @@ export function RunMessages({
       run.messages.filter((m) => {
         if (filter === "user") return m.role === "user";
         if (filter === "tools") return m.role === "tool_call";
-        if (filter === "agent") return m.role !== "user" && m.role !== "tool_call";
+        if (filter === "post-run") return m.role === "post_run";
+        if (filter === "agent") return m.role !== "user" && m.role !== "tool_call" && m.role !== "post_run";
         return true;
       }),
     [run.messages, filter],
@@ -143,10 +146,20 @@ export function RunMessages({
               { key: "user", label: "You", count: counts.user },
               { key: "agent", label: agentName, count: counts.agent },
               { key: "tools", label: "Tool calls", count: counts.tools },
+              { key: "post-run", label: "Post-run", count: counts.postRun },
             ]}
             active={filter}
             onChange={(k) => setFilter(k as Filter)}
           />
+          <button
+            type="button"
+            onClick={() => setRaw((v) => !v)}
+            aria-pressed={raw}
+            className="flex h-7 items-center rounded-md border px-2.5 text-[11px] font-medium"
+            style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--ink-2)", cursor: "pointer" }}
+          >
+            {raw ? "Rendered" : "Raw"}
+          </button>
           <button
             type="button"
             onClick={() => setExpanded(allExpanded ? new Set() : new Set(toolIds))}
@@ -177,6 +190,7 @@ export function RunMessages({
               <MessageCard
                 m={m}
                 agentName={agentName}
+                raw={raw}
                 auditFor={(callId) => auditByCallId.get(callId)}
                 expanded={expanded.has(m.id)}
                 onToggle={() => toggle(m.id)}
@@ -195,28 +209,32 @@ export function RunMessages({
 function MessageCard({
   m,
   agentName,
+  raw,
   auditFor,
   expanded,
   onToggle,
 }: {
   m: MessageOut;
   agentName: string;
+  raw: boolean;
   auditFor: (callId: string) => AuditOut | undefined;
   expanded: boolean;
   onToggle: () => void;
 }) {
   const isUser = m.role === "user";
   const isTool = m.role === "tool_call";
+  const isPostRun = m.role === "post_run";
   const payload: ToolPayload | null = isTool ? (asObj(safeJson(m.content)) as ToolPayload | null) : null;
   const capability = payload?.capability ?? "tool_call";
-  const Icon = isUser ? User : isTool ? capIcon(capability) : Bot;
-  const name = isUser ? "You" : isTool ? capability : m.role === "thinking" ? `${agentName} · thinking` : agentName;
+  const Icon = isUser ? User : isPostRun ? Brain : isTool ? capIcon(capability) : Bot;
+  const name = isPostRun ? "Post-run · session learning" : isUser ? "You" : isTool ? capability : m.role === "thinking" ? `${agentName} · thinking` : agentName;
   const audit = payload?.id ? auditFor(payload.id) : undefined;
   const status = audit ? toolEventStatus(audit.outcome) : (payload?.status ?? null);
   const latencyMs = audit?.latency_ms ?? null;
   const args = payload?.args;
   const result = payload?.result;
   const expandable = isTool && (args != null || result != null);
+  const CardHeader = isTool ? "button" : "div";
   const host = hostOf((asObj(args)?.url as string | undefined) ?? (asObj(result)?.url as string | undefined));
 
   return (
@@ -227,8 +245,8 @@ function MessageCard({
         background: "var(--surface)",
       }}
     >
-      <button
-        type="button"
+      <CardHeader
+        type={isTool ? "button" : undefined}
         onClick={expandable ? onToggle : undefined}
         className="flex w-full items-start gap-2.5 px-3.5 py-3 text-left"
         style={{ cursor: expandable ? "pointer" : "default", background: "none", border: "none" }}
@@ -237,7 +255,7 @@ function MessageCard({
           className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md"
           style={{ background: "var(--ground)", color: "var(--ink-2)" }}
         >
-          {isTool || isUser ? (
+          {isTool || isUser || isPostRun ? (
             <Icon className="h-3.5 w-3.5" />
           ) : (
             <span className="text-[10px] font-semibold">{agentName.slice(0, 1).toUpperCase()}</span>
@@ -267,11 +285,13 @@ function MessageCard({
             )}
           </div>
           <div
-            className="mt-0.5 break-words text-[12px]"
+            className="mt-0.5 min-w-0 overflow-x-auto break-words text-[12px]"
             style={{ color: m.role === "thinking" ? "var(--ink-3)" : "var(--ink-2)", fontStyle: m.role === "thinking" ? "italic" : undefined }}
           >
             {isTool && payload ? (
               <p className="whitespace-pre-wrap">{describeCall(capability, args, result)}</p>
+            ) : raw ? (
+              <pre className="whitespace-pre-wrap break-words font-mono text-[11px]">{m.content}</pre>
             ) : (
               <Markdown>{m.content}</Markdown>
             )}
@@ -296,7 +316,7 @@ function MessageCard({
               ))}
           </div>
         )}
-      </button>
+      </CardHeader>
 
       {expanded && expandable && (
         <div className="border-t px-3.5 pb-3 pt-2.5" style={{ borderColor: "var(--border)" }}>

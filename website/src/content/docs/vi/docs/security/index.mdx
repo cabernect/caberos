@@ -56,7 +56,7 @@ Guardrail là heuristic; syscall mediator là execution boundary. Warning có th
 3. Giữ sandbox **Strict**.
 4. Mỗi agent có task hẹp và explicit capability list.
 5. Bật approval cho terminal, web và consequential MCP.
-6. Tắt **YOLO Mode**.
+6. Tắt **YOLO mode** trên mọi agent.
 7. Dùng On demand cho integration lớn.
 8. Dùng credential least privilege.
 9. Đặt secret cho mọi public webhook.
@@ -76,7 +76,7 @@ Provider key, MCP/OAuth và bot token được mã hóa bằng local Fernet key.
 Nếu nghi credential hoặc session leak:
 
 1. Disable agent/channel/MCP bị ảnh hưởng.
-2. Tắt YOLO.
+2. Tắt YOLO trên các agent bị ảnh hưởng.
 3. Revoke credential ở upstream trước.
 4. Thay credential trong CaberOS.
 5. Logout session và đổi operator password.

@@ -1,5 +1,6 @@
 import { useState, useRef, useEffect, useImperativeHandle, useCallback, forwardRef } from "react";
-import { Paperclip, FileText, Image as ImageIcon, Link, Wrench, ArrowUp, HelpCircle, Check, Sparkles, Square, Flame, Mic, Loader2 } from "lucide-react";
+import { Paperclip, FileText, Image as ImageIcon, Link, Wrench, ArrowUp, HelpCircle, Check, Sparkles, Square, Mic, Loader2 } from "lucide-react";
+import { AutonomyPicker } from "@/components/AutonomyPicker";
 import { ModelPicker, type SelectedModel } from "@/components/ModelPicker";
 import { ThinkingToggle } from "@/components/ThinkingToggle";
 import { AttachmentCard } from "@/components/AttachmentCard";
@@ -48,17 +49,17 @@ export interface ActiveElicitation {
   question: string;
   options: ElicitationOption[] | null;
   multiSelect: boolean;
+  /** ISO deadline — the question expires unanswered at this time. */
+  deadlineAt?: string | null;
 }
 
 interface ChatInputBarProps {
   agentId: string;
   /** Display name for the "Ask {name} anything…" placeholder. */
   agentName?: string;
-  /** YOLO mode — tools run without approval. Effective per-agent + global. */
-  yoloMode?: boolean;
-  /** Locked on by the global override — per-agent toggle can't undo it. */
-  yoloLocked?: boolean;
-  onToggleYolo?: () => void;
+  /** Standard follows tool approval settings; YOLO skips approval prompts. */
+  autonomyLevel?: "standard" | "yolo";
+  onAutonomyChange?: (level: "standard" | "yolo") => void;
   /** Selected model — the composer's own selector emits via onModelChange. */
   model?: SelectedModel | null;
   defaultProviderId: string | null;
@@ -79,6 +80,9 @@ interface ChatInputBarProps {
   onElicitationRespond?: (response: string) => void;
   contextTokens?: number;
   cachedTokens?: number;
+  /** Provider-reported prompt tokens for the same call — the honest
+      denominator for the cache-hit %. Falls back to contextTokens. */
+  cachedBaseTokens?: number;
   maxContextTokens?: number;
   compacted?: boolean;
   contextBreakdown?: { system_prompt: number; conversation: number; tools: number };
@@ -88,9 +92,8 @@ interface ChatInputBarProps {
 export const ChatInputBar = forwardRef<ChatInputBarHandle, ChatInputBarProps>(function ChatInputBar({
   agentId,
   agentName,
-  yoloMode,
-  yoloLocked,
-  onToggleYolo,
+  autonomyLevel = "standard",
+  onAutonomyChange,
   model: controlledModel,
   defaultProviderId,
   defaultModelName,
@@ -104,6 +107,7 @@ export const ChatInputBar = forwardRef<ChatInputBarHandle, ChatInputBarProps>(fu
   onElicitationRespond,
   contextTokens,
   cachedTokens,
+  cachedBaseTokens,
   maxContextTokens,
   compacted,
   contextBreakdown,
@@ -694,6 +698,14 @@ export const ChatInputBar = forwardRef<ChatInputBarHandle, ChatInputBarProps>(fu
             </div>
           </div>
 
+          {/* Wait deadline — an unanswered question expires, it is never
+              silently treated as consent. */}
+          {activeElicitation.deadlineAt && (
+            <div className="px-3 pt-2 text-[11px]" style={{ color: "var(--ink-3)" }}>
+              Expires {new Date(activeElicitation.deadlineAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} if unanswered
+            </div>
+          )}
+
           {/* Options list */}
           {activeElicitation.options && activeElicitation.options.length > 0 && (
             <div className="py-1">
@@ -997,27 +1009,13 @@ export const ChatInputBar = forwardRef<ChatInputBarHandle, ChatInputBarProps>(fu
 
         {/* Toolbar row — model/thinking controls + send hint + send,
             laid out below the full-width textarea via flex order. */}
-        {!isElicitation && onToggleYolo && (
-          <button
-            type="button"
-            onClick={onToggleYolo}
-            disabled={yoloLocked}
-            title={
-              yoloLocked
-                ? "YOLO mode is forced on for all agents — turn off the global override in Settings → General"
-                : yoloMode
-                  ? "YOLO mode on — tools execute immediately without approval. Click to restore approval gates."
-                  : "YOLO mode — skip approval gates for this agent. Tools execute immediately without confirmation."
-            }
-            className={`order-3 flex items-center gap-1.5 rounded-[8px] border px-2.5 py-1.5 text-[12px] font-medium transition-colors ${
-              yoloMode
-                ? "border-danger/50 bg-danger-tint text-danger"
-                : "border-line bg-surface text-ink-muted hover:text-ink"
-            } ${yoloLocked ? "cursor-not-allowed opacity-70" : "cursor-pointer"}`}
-          >
-            <Flame className="h-3.5 w-3.5" />
-            YOLO
-          </button>
+        {!isElicitation && onAutonomyChange && (
+          <div className="order-3">
+            <AutonomyPicker
+              value={autonomyLevel}
+              onChange={onAutonomyChange}
+            />
+          </div>
         )}
         {!isElicitation && (
           <div className="order-3 flex items-center gap-1.5">
@@ -1034,6 +1032,7 @@ export const ChatInputBar = forwardRef<ChatInputBarHandle, ChatInputBarProps>(fu
               <ContextCircle
                 contextTokens={contextTokens}
                 cachedTokens={cachedTokens}
+                cachedBaseTokens={cachedBaseTokens}
                 maxContextTokens={maxContextTokens}
                 compacted={compacted}
                 breakdown={contextBreakdown}
@@ -1251,12 +1250,14 @@ function ContextMenuItem({
 function ContextCircle({
   contextTokens,
   cachedTokens,
+  cachedBaseTokens,
   maxContextTokens,
   compacted,
   breakdown,
 }: {
   contextTokens: number;
   cachedTokens?: number;
+  cachedBaseTokens?: number;
   maxContextTokens: number;
   compacted?: boolean;
   breakdown?: { system_prompt: number; conversation: number; tools: number };
@@ -1264,6 +1265,15 @@ function ContextCircle({
   const [showTooltip, setShowTooltip] = useState(false);
   const pct = Math.min(100, (contextTokens / maxContextTokens) * 100);
   const ratio = contextTokens / maxContextTokens;
+  // Cache-hit % uses the provider's own prompt-token count when known —
+  // our context_tokens estimate can undercount vs the provider's tokenizer,
+  // which previously rendered >100% cached.
+  const cachedDenom =
+    cachedBaseTokens != null && cachedBaseTokens > 0 ? cachedBaseTokens : contextTokens;
+  const cachedPct =
+    cachedTokens != null && cachedDenom > 0
+      ? Math.min(100, Math.round((cachedTokens / cachedDenom) * 100))
+      : null;
   const isWarning = ratio > 0.7;
   const color = isWarning ? "var(--warning)" : "var(--brand-2)";
   const trackColor = "var(--border)";
@@ -1367,8 +1377,7 @@ function ContextCircle({
                   <span style={{ color: "var(--ink-2)" }}>Total Used</span>
                   <span className="tabular-nums font-medium" style={{ color: isWarning ? color : "var(--ink)" }}>
                     {contextTokens.toLocaleString()}
-                    {cachedTokens != null && contextTokens > 0 &&
-                      ` (${Math.round((cachedTokens / contextTokens) * 100)}% cached)`}
+                    {cachedPct != null && ` (${cachedPct}% cached)`}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
@@ -1385,8 +1394,7 @@ function ContextCircle({
                 <span>Used</span>
                 <span className="tabular-nums" style={{ color: isWarning ? color : "var(--ink)" }}>
                   {contextTokens.toLocaleString()} tokens
-                  {cachedTokens != null && contextTokens > 0 &&
-                    ` (${Math.round((cachedTokens / contextTokens) * 100)}% cached)`}
+                  {cachedPct != null && ` (${cachedPct}% cached)`}
                 </span>
               </div>
               <div className="flex justify-between">

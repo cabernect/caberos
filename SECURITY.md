@@ -60,7 +60,7 @@ Shell commands run inside a process sandbox:
 | macOS | `sandbox-exec` (seatbelt) | Write access limited to workspace; read access to system dirs; no network in strict mode |
 | Linux | `bubblewrap` (bwrap) | `--unshare-all` (network, PID, IPC, mount); read-only system dirs; write only to workspace |
 
-**YOLO mode** (`AGENTOS_YOLO_MODE=true`) bypasses all approval gates and sandbox restrictions. Use only in trusted environments. Disabled by default.
+**YOLO mode** (per-agent `yolo_mode`) bypasses all approval gates for that agent's runs. Use only in trusted environments. Disabled by default.
 
 ### Approval flow
 
@@ -158,7 +158,7 @@ chmod -R 700 data/  # local dev
 
 ### Don't enable YOLO mode in shared environments
 
-YOLO mode (`AGENTOS_YOLO_MODE=true`) skips all approval gates. Only use it on a trusted machine where you're the only operator.
+YOLO mode skips all approval gates for the agent it's enabled on. Only use it on a trusted machine where you're the only operator.
 
 ### Keep your encryption key safe
 

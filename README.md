@@ -31,11 +31,35 @@ An operating system's job is identity, permissions, resource accounting, mediate
 
 Adding a new integration (Notion, GitHub, Slack) is a new capability, not a new subsystem. The design doesn't change.
 
-## v0.2.6 — Agent Rooms & Collaboration (In Development)
+## v0.2.7 — Agent Interaction & Continuity
 
-*Implemented on `feat/v0.2.6`, not released. Integrated acceptance and
-packaged/platform checks remain open; see the
-[implementation status](docs/plans/v0.2.6/README.md).*
+*Released 2026-12-04. See the
+[changelog](CHANGELOG.md) and the
+[v0.2.7 plan](docs/plans/v0.2.7-release-plan.md) for scope and evidence.*
+
+- **Decision lifecycle** — honest terminal states for approvals and
+  questions, bounded reminders while work waits, visible deadlines,
+  expired-decision run halts, and `needs_you` states driven by real pending
+  decisions; operator-editable HITL timeout.
+- **Conversational scheduling** — agents propose, create, inspect, pause,
+  resume and edit schedules through granted tools; activation requires
+  approving the exact proposal, rendered as a readable card.
+- **Autonomy controls** — per-agent Standard/YOLO picker with approval
+  provenance in the UI; the global YOLO mode is removed.
+- **Memory layers rework** — `MEMORY.md` becomes a curated agent-wide
+  notebook while soul/persona/task render once from versioned config;
+  legacy identity envelopes migrate automatically. Bounded durable-entry
+  recall, unified `search_history` across messages/summaries/entries, and
+  an honest post-run learning receipt.
+- **Interaction fixes** — context budget no longer reserves catalog output
+  ceilings, image tools accept agent-chosen composition params, honest
+  provider error detail, and trace payload projections consistent across
+  inspector, messages and syscalls.
+
+## v0.2.6 — Agent Rooms & Collaboration
+
+*Released 2026-12-02. See the
+[changelog](CHANGELOG.md) and [release plan](docs/plans/v0.2.6-release-plan.md).*
 
 - **Persistent rooms** — bring existing agents together, manage members and
   archive history. Click a room avatar to edit its image, name and description.
@@ -51,8 +75,7 @@ packaged/platform checks remain open; see the
   remembered session approvals, concurrent delivery-report handling, and shared
   dictation/jump-to-latest controls in rooms and direct chat.
 
-Start with the [Rooms guide](website/src/content/docs/docs/guides/rooms-and-collaboration.mdx)
-or read the [release plan](docs/plans/v0.2.6-release-plan.md).
+Start with the [Rooms guide](website/src/content/docs/docs/guides/rooms-and-collaboration.mdx).
 Rooms do not introduce autonomous agent-to-agent workflows or pooled authority.
 
 ## What's new in v0.2.1 — *Honest Vault, Workspace & Tools*
@@ -83,13 +106,13 @@ and [v0.2.1 release plan](docs/plans/v0.2.1-release-plan.md).*
 
 ### Roadmap
 
-- **Current development: v0.2.6** — Agent Rooms & Collaboration, built on the
-  v0.2.5 Cleanup & Stability baseline.
-- **Later candidate: v0.2.7** — workflow planning only; no committed workflow
-  engine, automatic sequence runner or delivery date.
+- **Current release: v0.2.7** — Agent Interaction & Continuity, built on
+  the released v0.2.6 Agent Rooms & Collaboration baseline.
+- **Later candidate** — workflows/sequence execution remain uncommitted; no
+  workflow engine, automatic sequence runner or delivery date.
 - **Release history and boundaries** — see the [changelog](CHANGELOG.md) and
   [product roadmap](docs/PRODUCT.md#roadmap). Remote terminals, realtime voice,
-  video generation and agent-authored apps are not part of v0.2.6.
+  video generation and agent-authored apps are not part of v0.2.7.
 
 ## Features
 
@@ -109,7 +132,7 @@ and [v0.2.1 release plan](docs/plans/v0.2.1-release-plan.md).*
 - **Rollback** — revert to any previous agent version
 - **Duplicate** — clone an agent with a new ID
 
-### Agent Rooms & Collaboration (v0.2.6 development)
+### Agent Rooms & Collaboration (v0.2.6)
 
 - **Notes versus assignments** — a note makes no model call; selected recipients
   determine which agents run. Agent output never dispatches another agent.
@@ -351,7 +374,6 @@ All settings are env vars with the `AGENTOS_` prefix (see `backend/src/agentos/c
 | `AGENTOS_SKILLS_DIR` | `../skills` | System-level skills directory |
 | `AGENTOS_CONTROL_PLANE_HOST` | `127.0.0.1` | API server bind host |
 | `AGENTOS_CONTROL_PLANE_PORT` | `8081` | API server port |
-| `AGENTOS_YOLO_MODE` | `false` | Skip all approval gates (tools execute immediately) |
 | `AGENTOS_HITL_TIMEOUT` | `300` | Approval/elicitation timeout in seconds (0 = wait forever) |
 | `AGENTOS_SANDBOX_TIMEOUT` | `30` | Shell command timeout in seconds |
 | `AGENTOS_MODEL_REQUEST_TIMEOUT` | `120` | LLM request timeout in seconds |
@@ -361,7 +383,7 @@ For Docker, copy `.env.docker.example` to `.env.docker` and edit:
 
 ```bash
 cp .env.docker.example .env.docker
-# Edit CABEROS_PORT, AGENTOS_YOLO_MODE, etc.
+# Edit CABEROS_PORT, etc.
 ./scripts/docker.sh up
 ```
 

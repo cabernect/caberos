@@ -12,6 +12,7 @@ Classes form a coarse ladder:
     local_execute    executes local processes (terminal)
     external_write   mutates state outside this machine (email, POST, publish)
     destructive      irreversible loss: deletes or overwrites data
+    authority_grant  delegates future autonomous action (schedules, recurring work)
 
 A capability may declare several classes — the honest set of what a call
 can cause. `read` alone means read-only; anything else is mutating.
@@ -25,10 +26,18 @@ CapabilityEffect = Literal[
     "local_execute",
     "external_write",
     "destructive",
+    "authority_grant",
 ]
 
 ALL_EFFECTS: frozenset[str] = frozenset(
-    {"read", "workspace_write", "local_execute", "external_write", "destructive"}
+    {
+        "read",
+        "workspace_write",
+        "local_execute",
+        "external_write",
+        "destructive",
+        "authority_grant",
+    }
 )
 
 READ_ONLY: frozenset[str] = frozenset({"read"})

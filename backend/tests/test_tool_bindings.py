@@ -840,6 +840,235 @@ async def test_image_generate_prompt_hint_picks_size_when_auto(db, workspace, mo
     assert calls["size"] == "1024x1024"
 
 
+async def test_image_generate_agent_aspect_ratio_reaches_provider(db, workspace, monkeypatch):
+    """Agent aspect_ratio → OpenRouter body, and no pixel size alongside it
+    (providers 400 on the pair). Pinned binding size still wins."""
+    from agentos.capabilities.tools.media import image_generate
+
+    _, kwargs = await _bound_image(db, workspace, options={}, provider_type="openrouter")
+    posts: dict = {}
+
+    async def fake_post(self, url, **kw):
+        posts.update(kw)
+        return _or_response(
+            200,
+            {
+                "data": [{"b64_json": base64.b64encode(_png_bytes()).decode()}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.001},
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    out = await image_generate({"prompt": "a cat", "aspect_ratio": "16:9"}, workspace, **kwargs)
+    assert out.get("artifact_id"), out
+    assert posts["json"]["aspect_ratio"] == "16:9"
+    assert "size" not in posts["json"]
+
+    # Pinned binding size is policy — the agent ratio is not sent at all.
+    kwargs["tool_binding"].options = {"size": "1024x1024"}
+    posts.clear()
+    out = await image_generate({"prompt": "a cat", "aspect_ratio": "16:9"}, workspace, **kwargs)
+    assert out.get("artifact_id"), out
+    assert posts["json"]["size"] == "1024x1024"
+    assert "aspect_ratio" not in posts["json"]
+
+
+async def test_image_generate_resolution_and_ratio_compose(db, workspace, monkeypatch):
+    """resolution tier + aspect_ratio are the composable pair upstream —
+    both reach the OpenRouter body together."""
+    from agentos.capabilities.tools.media import image_generate
+
+    _, kwargs = await _bound_image(db, workspace, options={}, provider_type="openrouter")
+    posts: dict = {}
+
+    async def fake_post(self, url, **kw):
+        posts.update(kw)
+        return _or_response(
+            200,
+            {
+                "data": [{"b64_json": base64.b64encode(_png_bytes()).decode()}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.001},
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    out = await image_generate(
+        {"prompt": "a cat", "resolution": "2K", "aspect_ratio": "4:5"},
+        workspace,
+        **kwargs,
+    )
+    assert out.get("artifact_id"), out
+    assert posts["json"]["resolution"] == "2K"
+    assert posts["json"]["aspect_ratio"] == "4:5"
+    assert "size" not in posts["json"]
+
+
+async def test_image_generate_agent_pixel_size_is_authoritative(db, workspace, monkeypatch):
+    """Explicit pixel size reaches the provider alone — mixing it with
+    resolution/aspect_ratio is an honest pre-dispatch error (providers 400)."""
+    import litellm
+
+    from agentos.capabilities.tools.media import image_generate
+
+    _, kwargs = await _bound_image(db, workspace, options={}, provider_type="openrouter")
+    posts: dict = {}
+
+    async def fake_post(self, url, **kw):
+        posts.update(kw)
+        return _or_response(
+            200,
+            {
+                "data": [{"b64_json": base64.b64encode(_png_bytes()).decode()}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.001},
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    out = await image_generate({"prompt": "a cat", "size": "1536x1024"}, workspace, **kwargs)
+    assert out.get("artifact_id"), out
+    assert posts["json"]["size"] == "1536x1024"
+    assert "resolution" not in posts["json"] and "aspect_ratio" not in posts["json"]
+
+    out = await image_generate(
+        {"prompt": "a cat", "size": "1536x1024", "aspect_ratio": "16:9"},
+        workspace,
+        **kwargs,
+    )
+    assert "cannot combine" in out["error"]
+
+    # Off-enum values are refused before any provider call.
+    async def boom(**kw):
+        raise AssertionError("must not dispatch on invalid args")
+
+    monkeypatch.setattr(litellm, "aimage_generation", boom)
+    out = await image_generate({"prompt": "x", "resolution": "9K"}, workspace, **kwargs)
+    assert "unsupported resolution" in out["error"]
+
+
+async def test_image_generate_agent_quality_when_unpinned(db, workspace, monkeypatch):
+    """Agent quality applies only when the binding leaves it auto — a pinned
+    binding quality is operator policy and wins."""
+    from agentos.capabilities.tools.media import image_generate
+
+    _, kwargs = await _bound_image(db, workspace, options={}, provider_type="openrouter")
+    posts: dict = {}
+
+    async def fake_post(self, url, **kw):
+        posts.update(kw)
+        return _or_response(
+            200,
+            {
+                "data": [{"b64_json": base64.b64encode(_png_bytes()).decode()}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.001},
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    out = await image_generate({"prompt": "a cat", "quality": "high"}, workspace, **kwargs)
+    assert out.get("artifact_id"), out
+    assert posts["json"]["quality"] == "high"
+
+    kwargs["tool_binding"].options = {"quality": "low"}
+    posts.clear()
+    out = await image_generate({"prompt": "a cat", "quality": "high"}, workspace, **kwargs)
+    assert out.get("artifact_id"), out
+    assert posts["json"]["quality"] == "low"
+
+    out = await image_generate({"prompt": "x", "quality": "ultra"}, workspace, **kwargs)
+    assert "unsupported quality" in out["error"]
+
+
+async def test_image_generate_pinned_resolution_still_allows_ratio(db, workspace, monkeypatch):
+    """Operator-pinned resolution tier suppresses agent resolution/size but
+    composes with aspect_ratio — the only legal mix for a pinned tier."""
+    from agentos.capabilities.tools.media import image_generate
+
+    _, kwargs = await _bound_image(
+        db, workspace, options={"resolution": "2K"}, provider_type="openrouter"
+    )
+    posts: dict = {}
+
+    async def fake_post(self, url, **kw):
+        posts.update(kw)
+        return _or_response(
+            200,
+            {
+                "data": [{"b64_json": base64.b64encode(_png_bytes()).decode()}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.001},
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    out = await image_generate(
+        {"prompt": "a cat", "resolution": "4K", "aspect_ratio": "16:9"},
+        workspace,
+        **kwargs,
+    )
+    assert out.get("artifact_id"), out
+    assert posts["json"]["resolution"] == "2K"  # pinned wins over the agent arg
+    assert posts["json"]["aspect_ratio"] == "16:9"
+
+    out = await image_generate({"prompt": "a cat", "size": "1024x1024"}, workspace, **kwargs)
+    assert "cannot combine" in out["error"]
+
+
+async def test_media_image_openrouter_forwards_output_format(db, workspace, monkeypatch):
+    """The binding's format option maps to OpenRouter's output_format — the
+    dedicated path previously dropped it (litellm path already mapped it)."""
+    from agentos.capabilities.tools.media import image_generate
+
+    _, kwargs = await _bound_image(
+        db, workspace, options={"format": "webp"}, provider_type="openrouter"
+    )
+    posts: dict = {}
+
+    async def fake_post(self, url, **kw):
+        posts.update(kw)
+        return _or_response(
+            200,
+            {
+                "data": [{"b64_json": base64.b64encode(_png_bytes()).decode()}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.001},
+            },
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    out = await image_generate({"prompt": "a cat"}, workspace, **kwargs)
+    assert out.get("artifact_id"), out
+    assert posts["json"]["output_format"] == "webp"
+
+
+async def test_image_generate_rejects_unknown_aspect_ratio(db, workspace, monkeypatch):
+    """An off-enum ratio is an honest tool error before any provider call."""
+    import litellm
+
+    from agentos.capabilities.tools.media import image_generate
+
+    _, kwargs = await _bound_image(db, workspace, options={})
+
+    async def boom(**kw):
+        raise AssertionError("must not dispatch on invalid ratio")
+
+    monkeypatch.setattr(litellm, "aimage_generation", boom)
+    out = await image_generate({"prompt": "x", "aspect_ratio": "7:3"}, workspace, **kwargs)
+    assert "unsupported aspect_ratio" in out["error"]
+
+
+async def test_media_image_error_surfaces_provider_detail(db, workspace, monkeypatch):
+    """The tool error carries the provider's own message, not just the
+    exception type — 'RuntimeError' alone is undiagnosable."""
+    from agentos.capabilities.tools.media import image_generate
+
+    _, kwargs = await _bound_image(db, workspace, provider_type="openrouter")
+
+    async def fake_post(self, url, **kw):
+        return _or_response(400, {"error": {"message": "model does not support images"}})
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    out = await image_generate({"prompt": "x"}, workspace, **kwargs)
+    assert "model does not support images" in out["error"]
+
+
 async def test_image_generate_rejects_source_arg(db, workspace):
     """source_image on a generate call is an honest error pointing at
     image_edit — never silently ignored, never silently switched."""

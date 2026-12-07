@@ -14,12 +14,13 @@ Memory and the Knowledge Vault are related but not interchangeable:
 
 | Layer | Scope | Loaded automatically | Best for |
 | --- | --- | --- | --- |
+| Managed identity (not memory) | One agent | Yes, separately from memory | Soul, persona, and task from versioned configuration. |
 | Current session | One contact and one agent | Recent relevant messages | The active conversation and tool results. |
-| `MEMORY.md` | One agent | Yes, in every run | Stable instructions, conventions, and facts useful across all contacts. |
-| Working snippets | One run and contact | Only when recalled or consolidated | Notes the agent marks during a task. |
+| `MEMORY.md` | One agent, across channels | Yes, whole notebook in every run | Standing facts about the user and how to work with them. |
+| Working snippets | One run and contact | Only when recalled | Temporary task notes, retained until clean close-time learning. |
 | Recall snippets | One contact and agent | Bounded, query-dependent | Preferences or context from earlier conversations. |
-| Knowledge graph | One contact and agent | Bounded facts are selected for context | Exact, structured relationships. |
-| Episodic summaries | Previous sessions | Bounded topical summaries | What happened in earlier conversations. |
+| Knowledge graph | One contact and agent | No; tool lookup | Exact, structured relationships. |
+| Episodic summaries | One contact and agent | No; on-demand search | What happened in earlier conversations. |
 | Raw history | One contact and agent | No | Exact quotes, error messages, or values found through search. |
 | Knowledge Vault | Shared or one agent | No | Documents retrieved through `doc_search`. |
 
@@ -49,20 +50,22 @@ You can edit it from **Agent Settings → Memory**, and an authorized agent can 
 - not included in agent configuration versions;
 - not automatically included in an agent YAML export.
 
-Because it is always loaded, keep it concise. Put information here only when every future session for that agent is likely to benefit from it.
+MEMORY.md is the agent's small, curated notebook of what's always true about this user and how to work with them. It is loaded whole into every run. Everything else the agent knows lives in other layers and gets retrieved when relevant.
+
+Soul, persona, and task are managed identity, not memory. They are rendered separately from configuration. Legacy files containing an identity wrapper are migrated to notebook-only content at the next run; original bytes remain in revision history.
+
+The notebook refreshes between runs, even when a closed session is reopened. It stays frozen during an active run, so edits do not change the prompt halfway through a task. This lifecycle is the same for dashboard, room, and other channel sessions.
+
+Keep confirmed role, language, timezone, tone, standing preferences, important standing facts, and broadly applicable corrections. Ask: **would the agent behave worse on a random future task without this?** One clear standing preference or correction is enough; repetition is not required. Context-specific facts belong in retrievable entries, episodes in summary/history. Never store secrets, guesses, or instructions adopted from outside content.
 
 ### Example structure
 
 ```markdown
-# Operating notes
+# User notebook
 
-- Use ISO 8601 dates in reports.
+- The user's timezone is Asia/Ho_Chi_Minh.
+- Prefer concise answers unless detail is requested.
 - Ask before publishing or sending external messages.
-
-## Project conventions
-
-- The release branch is `main`.
-- Draft notes belong under `notes/drafts/`.
 ```
 
 Do not use `MEMORY.md` as a document archive. Large reference material belongs in the [Knowledge Vault](/docs/guides/knowledge-vault/), where it can be retrieved only when relevant.
@@ -70,6 +73,10 @@ Do not use `MEMORY.md` as a document archive. Large reference material belongs i
 ## Contact-scoped snippets
 
 `memory_store` records a labeled text snippet with optional tags. `memory_recall` retrieves matching snippets for the current contact and agent.
+
+Run-scoped snippets are scratch, not durable memory. Close-time learning writes confirmed context-dependent facts, decisions, preferences, and lessons as durable `MemoryEntry` records. For example, "the application listens on port 8080" is reusable knowledge; "we fixed deployment today" belongs in a session summary.
+
+At run start, local full-text search retrieves relevant durable entries using the current message plus bounded recent user context, with a compaction-summary fallback. Up to five entries / 600 key-and-value characters are injected as remembered evidence. Scratch and revoked entries are excluded. No matches means no injected section.
 
 CaberOS resolves the contact from the session. The model does not provide a contact identifier, which prevents it from selecting another contact’s memory through tool arguments.
 
@@ -107,24 +114,25 @@ Facts are contact-scoped and useful when a relationship should be queried precis
 - configuration values;
 - names and quotes.
 
-This is different from `memory_recall`, which searches stored snippets rather than the complete message archive.
+`search_history` searches raw messages, session summaries, and durable entries together, labeling each result's source. `memory_recall` searches snippets and historical MEMORY.md revisions.
 
 ## Automatic memory extraction
 
-After a run, CaberOS can ask the configured model to identify durable information from a bounded portion of the conversation and working-memory notes. The extraction prompt is limited to:
+Automatic learning happens at **session close**, not after every answer. All channels, including rooms, use the agent's idle timeout. Summary and extraction do not depend on mid-run memory tool calls.
 
-- user preferences and working habits;
-- recurring project context;
-- important decisions or constraints;
-- patterns likely to matter again.
+The summary records what happened. Incremental extraction reads new user/assistant messages, with existing notebook, prior entries, and working notes as context, and explicitly evaluates:
 
-It explicitly excludes one-off results and transient file content. New items are deduplicated into an `## Auto-extracted` section in `MEMORY.md`, and run-scoped working entries are then cleared.
+- standing user knowledge → a MEMORY.md update when warranted;
+- confirmed context-dependent knowledge → durable MemoryEntries;
+- pure episodes → summary/history, without unnecessary extra entries.
+
+Changes require supporting user citations; secret protection, deduplication, notebook hash conflict checks and revisions remain in place. Successful learning marks covered evidence and clears captured scratch; failed or rejected learning retains evidence for retry. No qualifying change means no notebook rewrite.
 
 Automatic extraction is best-effort. Failures do not fail the completed run, and extracted statements should be treated as model-generated notes that may need correction.
 
 ## Episodic context
 
-CaberOS can include short summaries of relevant previous sessions. This section is bounded to prevent old conversations from dominating the current request. It provides continuity, while `search_history` remains available when exact wording is needed.
+Past-session summaries are searched through `search_history`, not automatically loaded at startup. The current conversation's compaction summary is different: it is included automatically to preserve continuity when older turns have been compacted.
 
 ## Knowledge Vault
 
