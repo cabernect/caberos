@@ -557,6 +557,9 @@ async def list_sessions(
                 "active_run_status": active_run.status if active_run else None,
                 "workspace_path": sess.workspace_path,
                 "learning": sess.id in closing,
+                # Close-time learning receipt — what the session summary
+                # recorded. NULL on open/legacy sessions (v0.2.8).
+                "summary": sess.summary,
             }
         )
     return sessions

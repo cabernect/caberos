@@ -661,6 +661,17 @@ export interface Message {
   citations?: Citation[];
 }
 
+export interface MemoryEntry {
+  id: string;
+  contact_id: string | null;
+  key: string;
+  value: string;
+  tags: string[];
+  source_refs: string[];
+  revoked_at: string | null;
+  created_at: string;
+}
+
 export interface SessionInfo {
   id: string;
   title: string;
@@ -678,6 +689,8 @@ export interface SessionInfo {
   /** Canonical root pinned at session creation — where this chat's files live. */
   workspace_path?: string | null;
   learning?: boolean;
+  /** Close-time learning summary — what this session taught the agent. */
+  summary?: string | null;
 }
 
 // Transient session-activity frame (close-time learning indicator)
@@ -837,6 +850,7 @@ export interface Schedule {
   plan_revision_id: string | null;
   model_override: Record<string, string> | null;
   skill: string | null;
+  result_destination: ScheduleResultDestination | null;
   next_fire_at: string | null;
   last_fired_at: string | null;
   last_status: string | null;
@@ -846,6 +860,11 @@ export interface Schedule {
   created_at: string | null;
   preview?: string[];
   occurrences?: ScheduleOccurrence[];
+}
+
+export interface ScheduleResultDestination {
+  channel_config_id: string;
+  chat_id: string;
 }
 
 export interface ScheduleOccurrence {
@@ -860,6 +879,8 @@ export interface ScheduleOccurrence {
   started_at: string | null;
   finished_at: string | null;
   error: string | null;
+  delivery_status: string | null;
+  delivery_error: string | null;
 }
 
 export interface SchedulePayload {
@@ -876,6 +897,7 @@ export interface SchedulePayload {
   plan_revision_id?: string | null;
   model_override?: Record<string, string> | null;
   skill?: string | null;
+  result_destination?: ScheduleResultDestination | null;
 }
 
 export interface McpServerInfo {
@@ -938,6 +960,8 @@ export interface ChannelInfo {
   extra_config: Record<string, unknown> | null;
   /** null = anyone may message the agent; a list (even empty) = only these chat IDs */
   allowed_chat_ids: string[] | null;
+  /** Chats linked for decision replies (approve/reject/answer <ref>) */
+  decision_chat_ids: string[] | null;
 }
 
 // Observability (Ticket 09)

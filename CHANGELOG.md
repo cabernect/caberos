@@ -9,6 +9,26 @@ Each GitHub release attaches the same desktop artifacts: a macOS Apple Silicon
 and `latest.json` — the manifest the in-app updater polls to discover new
 versions.
 
+## [0.2.8] — Unreleased "Reliable Everyday Automation"
+
+### Added
+
+- Scheduled result delivery: a schedule can pin an optional channel
+  destination (`channel_config_id` + `chat_id`). Each completed occurrence's
+  final answer is delivered through the channel adapter, with
+  `sent`/`failed`/`uncertain` recorded on the occurrence and a resend action
+  that never reruns the work. The destination must be an enabled channel
+  owned by the same agent whose allow-list already contains the chat.
+- Text-based HITL on channels: chats explicitly linked for decisions receive
+  pending approval/question prompts and can reply `approve <ref>`,
+  `reject <ref>` or `answer <ref> …`. Replies resolve through the same
+  decision lifecycle as the dashboard — the first valid response wins across
+  surfaces, and channel approvals cannot create session grants.
+- Memory visibility: Agent Settings → Memory lists learned durable entries
+  with a forget action (soft-revoke; original conversations and notebook
+  revisions are kept), and closed sessions show what they taught the agent.
+- Desktop update checks now poll hourly instead of every four hours.
+
 ## [0.2.7] — 2026-12-04 "Agent Interaction & Continuity"
 
 ### Added

@@ -41,6 +41,21 @@ One due execution of a schedule, distinct from its recurring definition and
 from any retry of an earlier occurrence.
 _Avoid_: Workflow step or an always-running conversation.
 
+**Result Delivery**:
+Sending an already-produced scheduled result to an explicitly chosen
+destination, separately from doing the scheduled work.
+_Avoid_: Completion notification, task rerun or proof the recipient read it.
+
+**Channel Decision Reply**:
+A human response to an identified approval or clarification through a messaging
+channel, subject to the same authority and validity as other decision surfaces.
+_Avoid_: Treating arbitrary chat text as consent.
+
+**Session Learning**:
+The recorded summary and memory contributions attributable to a conversation,
+not a separate private copy of everything the agent remembers.
+_Avoid_: Session-owned notebook or reconstructed learning history.
+
 **Schedule Proposal**:
 A validated, unapplied description of a schedule change — normalized config,
 fire-time preview and readiness — that the operator confirms before activation.

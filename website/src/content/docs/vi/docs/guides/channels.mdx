@@ -88,6 +88,22 @@ CaberOS resolve contact theo platform, bot/agent binding và external user ID. H
 
 Policy thiếu/không rõ fail closed thành deny. Policy chỉ ảnh hưởng call đã được grant nhưng cần approval. Khi test channel mới, dùng `deny` trước.
 
+## Decision replies
+
+Channel cũng có thể trả lời approval và câu hỏi làm rõ đang chờ trực tiếp, không cần mở dashboard. Link một hoặc nhiều chat ID trong mục **Decision replies** trên channel card — danh sách này tách biệt với inbound allow-list, và việc được phép nhắn bot không tự động cấp quyền quyết định.
+
+Khi một run thuộc session của channel cần quyết định, CaberOS sẽ gửi prompt tới chat đã link:
+
+```text
+Approval a1b2c3d4: terminal needs your decision.
+Args: {"cmd": "ls"}
+Reply "approve a1b2c3d4" or "reject a1b2c3d4".
+```
+
+Câu hỏi hoạt động tương tự với `answer <ref> <câu trả lời>`. Command được parse deterministic — model không bao giờ diễn giải việc một tin nhắn có tính là đồng ý hay không. Việc resolve dùng chung lifecycle với dashboard: response hợp lệ đầu tiên thắng, response thứ hai sẽ báo trạng thái đã ghi, và request đã hết hạn hoặc đã quyết định không thể hồi sinh. Approval qua channel không tạo session grant.
+
+Tính năng này hoạt động trên mọi channel nhận được tin nhắn text — Telegram, Zalo Bot (polling), và Discord/Zalo OA (webhook). Channel chỉ gửi notification không thể nhận decision.
+
 ## Test delivery
 
 Nút **Test** nhận chat ID và gửi fixed test message qua adapter. Nó kiểm tra outbound token, destination và reachability, nhưng không kiểm tra inbound, session mapping, model, grant, approval hay toàn pipeline. Sau outbound test, gửi inbound message thật và inspect run.

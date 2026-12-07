@@ -97,6 +97,7 @@ def build_revision_config(
     plan_revision_id: str | None = None,
     model_override: dict | None = None,
     skill: str | None = None,
+    result_destination: dict | None = None,
 ) -> dict:
     """Normalize a schedule spec into the canonical revision config.
 
@@ -119,7 +120,45 @@ def build_revision_config(
         "plan_revision_id": plan_revision_id,
         "model_override": model_override,
         "skill": skill,
+        "result_destination": result_destination,
     }
+
+
+async def validate_result_destination(
+    db: AsyncSession, agent_id: str, dest: dict | None
+) -> str | None:
+    """Validate a ``result_destination`` for a schedule owned by ``agent_id``.
+
+    Returns an error string, or None when valid. The destination must name an
+    enabled ChannelConfig belonging to the same agent, and the chat must
+    already be in that channel's inbound allow-list — delivery never widens
+    who the channel talks to.
+    """
+    if dest is None:
+        return None
+    if not isinstance(dest, dict):
+        return "result_destination must be an object"
+    channel_config_id = str(dest.get("channel_config_id") or "")
+    chat_id = str(dest.get("chat_id") or "")
+    if not channel_config_id or not chat_id:
+        return "result_destination needs channel_config_id and chat_id"
+
+    from .models.channel_config import ChannelConfig
+
+    cfg = await db.get(ChannelConfig, channel_config_id)
+    if cfg is None or not cfg.enabled or cfg.agent_id != agent_id:
+        return "result_destination channel not found, disabled, or owned by another agent"
+    try:
+        extra = json.loads(cfg.extra_config or "{}")
+    except (TypeError, ValueError):
+        extra = {}
+    allowed = extra.get("allowed_chat_ids")
+    if not isinstance(allowed, list) or chat_id not in {str(c) for c in allowed}:
+        return (
+            "result_destination chat_id must be in the channel's allowed_chat_ids "
+            "(channel settings) — delivery never targets unlisted chats"
+        )
+    return None
 
 
 def validate_config(cfg: dict) -> list[str]:
@@ -676,8 +715,83 @@ async def _execute(occurrence_id: str, *, is_test: bool = False) -> None:
     except Exception:
         log.exception("Failed to persist occurrence outcome (%s)", occurrence_id)
 
+    # Result delivery (v0.2.8): send the recorded final answer to the
+    # destination pinned on the occurrence's revision — never reruns work.
+    if occ_status == "completed" and run_id and not is_test:
+        await _deliver_result(occurrence_id)
+
     if cancelled:
         raise asyncio.CancelledError()
+
+
+async def _deliver_result(occurrence_id: str) -> None:
+    """Deliver an occurrence's recorded final answer to its configured
+    channel destination. Updates ``delivery_status``/``delivery_error`` on
+    the occurrence; a transport exception records ``uncertain`` because the
+    provider may have accepted the message."""
+    from .channels.base import OutboundMessage
+    from .channels.registry import get_channel
+    from .models.channel_config import ChannelConfig
+    from .models.run import Message, Run
+    from .models.schedule import ScheduleRevision
+
+    try:
+        async with _db_module.async_session_factory() as db:
+            occ = await db.get(ScheduleOccurrence, occurrence_id)
+            if occ is None or occ.run_id is None or occ.status != "completed":
+                return
+            rev = await db.get(ScheduleRevision, occ.revision_id)
+            dest = (_rev_config(rev) if rev else {}).get("result_destination")
+            if not dest:
+                return
+            sched = await db.get(Schedule, occ.schedule_id)
+            channel_cfg = await db.get(ChannelConfig, str(dest.get("channel_config_id") or ""))
+            if (
+                sched is None
+                or channel_cfg is None
+                or not channel_cfg.enabled
+                or channel_cfg.agent_id != sched.agent_id
+            ):
+                occ.delivery_status = "failed"
+                occ.delivery_error = "destination channel is disabled or no longer valid"
+                await db.commit()
+                return
+
+            answer = await db.scalar(
+                select(Message.content)
+                .join(Run, Message.run_id == Run.id)
+                .where(Run.id == occ.run_id, Message.role == "assistant")
+                .order_by(Message.seq.desc())
+                .limit(1)
+            )
+            channel = get_channel(channel_cfg.platform, sched.agent_id)
+            if not answer:
+                occ.delivery_status = "failed"
+                occ.delivery_error = "run produced no result text to deliver"
+            elif channel is None:
+                occ.delivery_status = "failed"
+                occ.delivery_error = "destination channel is not connected"
+            else:
+                try:
+                    result = await channel.deliver(
+                        OutboundMessage(
+                            session_id=occ.run_id,
+                            text=answer[:3900],
+                            chat_id=str(dest.get("chat_id") or ""),
+                        )
+                    )
+                    if result.get("success", True):
+                        occ.delivery_status = "sent"
+                        occ.delivery_error = None
+                    else:
+                        occ.delivery_status = "failed"
+                        occ.delivery_error = str(result.get("error") or "delivery rejected")[:500]
+                except Exception as e:
+                    occ.delivery_status = "uncertain"
+                    occ.delivery_error = f"{type(e).__name__}: {e}"[:500]
+            await db.commit()
+    except Exception:
+        log.exception("Result delivery failed for occurrence %s", occurrence_id)
 
 
 async def _mark_occurrence_failed(occurrence_id: str, error: str) -> None:

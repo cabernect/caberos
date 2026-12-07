@@ -74,6 +74,9 @@ class ScheduleConfigRequest(BaseModel):
     plan_revision_id: str | None = None
     model_override: dict[str, str] | None = None
     skill: str | None = None
+    # Optional channel result delivery: {"channel_config_id", "chat_id"}.
+    # None keeps results local (dashboard + notification only).
+    result_destination: dict | None = None
 
 
 def _cfg_dict(req: ScheduleConfigRequest) -> dict:
@@ -88,6 +91,7 @@ def _cfg_dict(req: ScheduleConfigRequest) -> dict:
         plan_revision_id=req.plan_revision_id,
         model_override=req.model_override,
         skill=req.skill,
+        result_destination=req.result_destination,
     )
 
 
@@ -109,6 +113,7 @@ def _schedule_out(sched: Schedule, rev: ScheduleRevision | None, agent_name: str
         "plan_revision_id": cfg.get("plan_revision_id"),
         "model_override": cfg.get("model_override"),
         "skill": cfg.get("skill"),
+        "result_destination": cfg.get("result_destination"),
         "next_fire_at": _iso(sched.next_fire_at),
         "last_fired_at": _iso(sched.last_fired_at),
         "last_status": sched.last_status,
@@ -132,6 +137,8 @@ def _occurrence_out(occ: ScheduleOccurrence) -> dict:
         "started_at": _iso(occ.started_at),
         "finished_at": _iso(occ.finished_at),
         "error": occ.error,
+        "delivery_status": occ.delivery_status,
+        "delivery_error": occ.delivery_error,
     }
 
 
@@ -196,6 +203,10 @@ async def create_schedule(
     cfg = _cfg_dict(req)
     if errors := svc.validate_config(cfg):
         raise HTTPException(status_code=400, detail=errors)
+    if dest_error := await svc.validate_result_destination(
+        db, req.agent_id, cfg.get("result_destination")
+    ):
+        raise HTTPException(status_code=400, detail=dest_error)
 
     sched = Schedule(agent_id=req.agent_id, name=req.name or "Schedule", enabled=req.enabled)
     db.add(sched)
@@ -240,6 +251,10 @@ async def update_schedule(
     cfg = _cfg_dict(req)
     if errors := svc.validate_config(cfg):
         raise HTTPException(status_code=400, detail=errors)
+    if dest_error := await svc.validate_result_destination(
+        db, sched.agent_id, cfg.get("result_destination")
+    ):
+        raise HTTPException(status_code=400, detail=dest_error)
 
     rev = await svc.current_revision(db, sched)
     trigger_changed = rev is None or svc._rev_config(rev).get("trigger") != cfg["trigger"]
@@ -445,3 +460,36 @@ async def list_occurrences(
         "occurrences": [_occurrence_out(o) for o in result.scalars().all()],
         "total": total,
     }
+
+
+@router.post("/occurrences/{occurrence_id}/redeliver")
+async def redeliver_occurrence(
+    occurrence_id: str,
+    operator: Operator = Depends(require_operator),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Resend an occurrence's recorded result to its configured destination.
+
+    Delivery-only: never reruns the agent work. If the previous attempt may
+    have reached the provider (status ``uncertain``), the resend can produce
+    a duplicate — the UI warns before calling this.
+    """
+    occ = await db.get(ScheduleOccurrence, occurrence_id)
+    if occ is None:
+        raise HTTPException(status_code=404, detail="Occurrence not found")
+    sched = await db.get(Schedule, occ.schedule_id)
+    if sched is None or sched.archived_at is not None:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    rev = await db.get(ScheduleRevision, occ.revision_id)
+    dest = (svc._rev_config(rev) if rev else {}).get("result_destination")
+    if not dest:
+        raise HTTPException(status_code=400, detail="This occurrence has no result destination")
+    if occ.status != "completed" or not occ.run_id:
+        raise HTTPException(
+            status_code=409,
+            detail="Only completed occurrences with a recorded result can be redelivered",
+        )
+    await db.commit()  # release the read txn before network I/O
+    await svc._deliver_result(occurrence_id)
+    await db.refresh(occ)
+    return _occurrence_out(occ)

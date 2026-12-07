@@ -127,4 +127,7 @@ Document không được đưa vào mọi prompt; chỉ excerpt hoặc visual co
 
 ## Review và xóa
 
-Sửa `MEMORY.md` trong Memory settings, inspect/remove document trong Knowledge Vault, dùng memory API để inspect triple hoặc clear scope. Xóa conversation xóa message và run data theo database operation local. Đưa data directory vào backup nếu cần giữ memory và history.
+- Sửa `MEMORY.md` trong Memory settings của agent.
+- Tab Memory cũng liệt kê **learned entries** — các fact bền mà agent đã lưu từ conversation, kèm tags. **Forget** thu hồi mềm một entry: entry rời khỏi recall tương lai nhưng vẫn được giữ làm provenance. Forget không xóa conversation gốc hay các notebook revision.
+- Session đã đóng hiển thị **những gì nó đã học** — summary được ghi lúc close. Session còn mở, hoặc đóng trước khi view này tồn tại, sẽ không hiển thị gì thay vì đoán lại.
+- Inspect/remove document trong Knowledge Vault, dùng memory API để inspect triple hoặc clear scope. Xóa conversation xóa message và run data theo database operation local. Đưa data directory vào backup nếu cần giữ memory và history.

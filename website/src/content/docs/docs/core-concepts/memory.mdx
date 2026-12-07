@@ -159,6 +159,8 @@ Document contents are not added to every prompt. Only retrieved excerpts or insp
 ## Review and deletion
 
 - Edit `MEMORY.md` from the agent’s Memory settings.
+- The Memory tab also lists **learned entries** — durable facts the agent stored from conversations, with their tags. **Forget** soft-revokes an entry: it leaves future recall but stays on record as provenance. Forgetting does not erase the original conversation or notebook revisions.
+- A closed session shows **what it learned** — the summary recorded at close time. Sessions that are still open, or closed before this view existed, show nothing rather than a reconstructed guess.
 - Inspect and remove documents from the Knowledge Vault.
 - Use agent memory APIs to inspect triples or clear an agent/contact memory scope.
 - Deleting a conversation removes its messages and associated run data according to the local database operations.

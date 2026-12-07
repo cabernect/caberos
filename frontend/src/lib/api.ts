@@ -21,6 +21,7 @@ import type {
   McpCatalogEntry,
   McpServerInfo,
   McpToolInfo,
+  MemoryEntry,
   Message,
   ProviderModelsResponse,
   Notification,
@@ -637,6 +638,13 @@ export const api = {
   cleanupMemory: (id: string) =>
     request<{ ok: boolean; revision_id?: string; token_count?: number }>(
       `/api/agents/${id}/memory/cleanup`,
+      { method: "POST" }
+    ),
+  listMemoryEntries: (id: string) =>
+    request<MemoryEntry[]>(`/api/agents/${id}/memory/entries`),
+  undoMemoryEntry: (id: string, entryId: string) =>
+    request<{ ok: boolean; id: string; revoked_at: string }>(
+      `/api/agents/${id}/memory/entries/${entryId}/undo`,
       { method: "POST" }
     ),
   listAgentSkills: (id: string) => request<Skill[]>(`/api/agents/${id}/skills`),
@@ -1581,6 +1589,11 @@ export const api = {
     request<{ occurrences: ScheduleOccurrence[]; total: number }>(
       `/api/schedules/${id}/occurrences?limit=${limit}&offset=${offset}`,
     ),
+  redeliverScheduleOccurrence: (occurrenceId: string) =>
+    request<ScheduleOccurrence>(
+      `/api/schedules/occurrences/${occurrenceId}/redeliver`,
+      { method: "POST" },
+    ),
 
   // MCP servers
   listMcpServers: () => request<McpServerInfo[]>("/api/mcp/servers"),
@@ -1730,6 +1743,7 @@ export const api = {
       mode?: string;
       agent_id?: string;
       allowed_chat_ids?: string[] | null;
+      decision_chat_ids?: string[] | null;
     },
   ) =>
     request<ChannelInfo>(`/api/channels/${id}`, {

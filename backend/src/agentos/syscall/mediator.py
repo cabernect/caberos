@@ -1174,6 +1174,15 @@ class SyscallHandler:
         ):
             approval_registry.resolve(approval_id, "approved", "session_allowlist")
 
+        # Best-effort: mirror the pending approval into the run's channel
+        # chat when that chat is linked for decisions (v0.2.8).
+        if pending.decision is None:
+            from ..channels.decisions import notify_pending_decision
+
+            asyncio.create_task(
+                notify_pending_decision(run_id=run_id, request_id=approval_id, kind="approval")
+            )
+
         # Emit pending_approval event so the frontend shows approve/deny buttons
         if event_emitter:
             result_emit = event_emitter(
@@ -1426,6 +1435,17 @@ class SyscallHandler:
             # the ElicitationRequest row records responded_by="test".
             answer = options[0]["label"] if options else ""
             elicitation_registry.resolve(elicitation_id, answer, "test")
+
+        # Best-effort: mirror the pending question into the run's channel
+        # chat when that chat is linked for decisions (v0.2.8).
+        if not pending.event.is_set():
+            from ..channels.decisions import notify_pending_decision
+
+            asyncio.create_task(
+                notify_pending_decision(
+                    run_id=run_id, request_id=elicitation_id, kind="elicitation"
+                )
+            )
 
         # Emit clarifying_question event so the frontend shows the question + input
         if self._event_emitter:

@@ -251,6 +251,10 @@ async def schedule_propose(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
         cfg = _build_config_from_args(args, base_cfg)
         errors = svc.validate_config(cfg)
         errors += _check_auto_approve(agent_config, cfg.get("auto_approve") or [])
+        if dest_err := await svc.validate_result_destination(
+            db, agent_id, cfg.get("result_destination")
+        ):
+            errors.append(dest_err)
         if errors:
             return _err("invalid schedule config", errors=errors)
         proposal["config"] = cfg
@@ -259,6 +263,10 @@ async def schedule_propose(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
         cfg = _build_config_from_args(args, None)
         errors = svc.validate_config(cfg)
         errors += _check_auto_approve(agent_config, cfg.get("auto_approve") or [])
+        if dest_err := await svc.validate_result_destination(
+            db, agent_id, cfg.get("result_destination")
+        ):
+            errors.append(dest_err)
         if errors:
             return _err("invalid schedule config", errors=errors)
         proposal["config"] = cfg
@@ -268,11 +276,18 @@ async def schedule_propose(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
 
     proposal["readiness"] = await _readiness(db, agent_config)
     proposal["payload_hash"] = _proposal_hash(proposal)
-    proposal["delivery"] = (
-        "Results arrive as a dashboard notification linking to the run "
-        "(`/scheduler` shows occurrence history). No external channel "
-        "delivery exists yet — do not promise the user one."
-    )
+    if (proposal.get("config") or {}).get("result_destination"):
+        proposal["delivery"] = (
+            "Each completed occurrence's final answer is also sent to the "
+            "configured channel destination; failures are recorded on the "
+            "occurrence and never rerun the work."
+        )
+    else:
+        proposal["delivery"] = (
+            "Results arrive as a dashboard notification linking to the run "
+            "(`/scheduler` shows occurrence history). No external channel "
+            "delivery is configured — do not promise the user one."
+        )
     return {"ok": True, "proposal": proposal}
 
 
@@ -295,6 +310,11 @@ def _build_config_from_args(args: dict[str, Any], base: dict | None) -> dict:
         plan_revision_id=args.get("plan_revision_id", base.get("plan_revision_id")),
         model_override=args.get("model_override", base.get("model_override")),
         skill=args.get("skill", base.get("skill")),
+        result_destination=(
+            args["result_destination"]
+            if "result_destination" in args
+            else base.get("result_destination")
+        ),
     )
 
 
@@ -367,6 +387,10 @@ async def schedule_create(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]
     cfg = proposal.get("config") or {}
     errors = svc.validate_config(cfg)
     errors += _check_auto_approve(kwargs["agent_config"], cfg.get("auto_approve") or [])
+    if dest_err := await svc.validate_result_destination(
+        db, agent_id, cfg.get("result_destination")
+    ):
+        errors.append(dest_err)
     if errors:
         return _err("invalid schedule config", errors=errors)
 
@@ -421,6 +445,10 @@ async def schedule_update(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]
     cfg = proposal.get("config") or {}
     errors = svc.validate_config(cfg)
     errors += _check_auto_approve(kwargs["agent_config"], cfg.get("auto_approve") or [])
+    if dest_err := await svc.validate_result_destination(
+        db, agent_id, cfg.get("result_destination")
+    ):
+        errors.append(dest_err)
     if errors:
         return _err("invalid schedule config", errors=errors)
 

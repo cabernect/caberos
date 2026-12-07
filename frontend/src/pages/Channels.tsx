@@ -99,6 +99,8 @@ export function Channels() {
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [addingChatFor, setAddingChatFor] = useState<string | null>(null);
   const [chatIdDraft, setChatIdDraft] = useState<Record<string, string>>({});
+  const [addingDecisionFor, setAddingDecisionFor] = useState<string | null>(null);
+  const [decisionChatDraft, setDecisionChatDraft] = useState<Record<string, string>>({});
 
   const fetchData = useCallback(async () => {
     try {
@@ -259,6 +261,32 @@ export function Channels() {
       await fetchData();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to remove chat ID");
+    }
+  };
+
+  const handleAddDecisionChat = async (ch: ChannelInfo) => {
+    const id = (decisionChatDraft[ch.id] || "").trim();
+    if (!id) return;
+    try {
+      await api.updateChannel(ch.id, {
+        decision_chat_ids: [...(ch.decision_chat_ids ?? []), id],
+      });
+      setDecisionChatDraft((prev) => ({ ...prev, [ch.id]: "" }));
+      setAddingDecisionFor(null);
+      await fetchData();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to link decision chat");
+    }
+  };
+
+  const handleRemoveDecisionChat = async (ch: ChannelInfo, chatId: string) => {
+    try {
+      await api.updateChannel(ch.id, {
+        decision_chat_ids: (ch.decision_chat_ids ?? []).filter((c) => c !== chatId),
+      });
+      await fetchData();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to unlink decision chat");
     }
   };
 
@@ -506,6 +534,86 @@ export function Channels() {
                           )}
                         </div>
                       )}
+
+                      {/* Decision chats — linked chats may answer pending
+                          approvals/questions with approve/reject/answer
+                          commands (v0.2.8). Separate from the allow-list. */}
+                      <div className="mt-3">
+                        <p className="mb-1.5 text-[11px] font-medium uppercase tracking-wider text-ink-3">
+                          Decision replies
+                        </p>
+                        {(ch.decision_chat_ids ?? []).length === 0 &&
+                        addingDecisionFor !== ch.id ? (
+                          <p className="text-[12px] text-ink-3">
+                            No chat can approve or answer from this channel.{" "}
+                            <button
+                              onClick={() => setAddingDecisionFor(ch.id)}
+                              className="cursor-pointer border-none bg-transparent text-[12px] font-medium text-accent hover:underline"
+                            >
+                              Link a chat
+                            </button>
+                          </p>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {(ch.decision_chat_ids ?? []).map((cid) => (
+                              <span
+                                key={cid}
+                                className="inline-flex items-center gap-1.5 rounded-full border border-line bg-sunken px-2.5 py-1 font-mono text-[12px] text-ink"
+                              >
+                                {cid}
+                                <button
+                                  onClick={() => handleRemoveDecisionChat(ch, cid)}
+                                  className="flex h-3.5 w-3.5 cursor-pointer items-center justify-center border-none bg-transparent p-0 text-ink-faint transition hover:text-danger"
+                                  title={`Unlink ${cid}`}
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </span>
+                            ))}
+                            <button
+                              onClick={() =>
+                                setAddingDecisionFor(addingDecisionFor === ch.id ? null : ch.id)
+                              }
+                              className="cursor-pointer border-none bg-transparent px-1 text-[12.5px] font-medium text-accent hover:underline"
+                            >
+                              + Link
+                            </button>
+                          </div>
+                        )}
+                        {addingDecisionFor === ch.id && (
+                          <div className="mt-2 flex gap-2">
+                            <input
+                              type="text"
+                              value={decisionChatDraft[ch.id] || ""}
+                              onChange={(e) =>
+                                setDecisionChatDraft((prev) => ({
+                                  ...prev,
+                                  [ch.id]: e.target.value,
+                                }))
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") handleAddDecisionChat(ch);
+                                if (e.key === "Escape") setAddingDecisionFor(null);
+                              }}
+                              placeholder="Chat ID allowed to send decisions"
+                              autoFocus
+                              className="flex-1 rounded-lg border border-line bg-surface px-3 py-1.5 font-mono text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+                            />
+                            <Button variant="secondary" onClick={() => handleAddDecisionChat(ch)}>
+                              Link
+                            </Button>
+                            <Button variant="secondary" onClick={() => setAddingDecisionFor(null)}>
+                              Cancel
+                            </Button>
+                          </div>
+                        )}
+                        <p className="mt-1 text-[11px] text-ink-3">
+                          Linked chats get approval/question prompts and can reply{" "}
+                          <code>approve &lt;ref&gt;</code>, <code>reject &lt;ref&gt;</code> or{" "}
+                          <code>answer &lt;ref&gt; …</code>. Linking a chat never widens
+                          who may message the bot.
+                        </p>
+                      </div>
 
                       {/* Webhook URL (only shown for webhook mode) */}
                       {ch.mode === "webhook" && (

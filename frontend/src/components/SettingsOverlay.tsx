@@ -5,11 +5,13 @@ import {
 } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
 import { useConfirm } from "@/lib/confirmHook";
+import { ConfirmProvider } from "@/lib/confirm";
 import type {
   Agent,
   CapabilityGrant,
   CapabilityInfo,
   ChannelInfo,
+  MemoryEntry,
   ModelInfo,
   Provider,
   Skill,
@@ -1276,6 +1278,119 @@ Durable preferences and standing facts…"
         </div>
       )}
       {notice && <p className="text-[12px] text-[var(--olive,#4d7c0f)]">{notice}</p>}
+      <DurableEntries agentId={agentId} />
+    </div>
+  );
+}
+
+// Durable memory entries learned from conversations — scoped recall
+// evidence, separate from the curated notebook above. Revoking soft-deletes:
+// the row stays as provenance but leaves future recall (v0.2.8).
+// Own ConfirmProvider so the tab works outside the app-level one (tests).
+function DurableEntries({ agentId }: { agentId: string }) {
+  return (
+    <ConfirmProvider>
+      <DurableEntriesList agentId={agentId} />
+    </ConfirmProvider>
+  );
+}
+
+function DurableEntriesList({ agentId }: { agentId: string }) {
+  const [entries, setEntries] = useState<MemoryEntry[] | null>(null);
+  const [revoking, setRevoking] = useState<string | null>(null);
+  const { confirm } = useConfirm();
+
+  const load = useCallback(async () => {
+    try {
+      setEntries(await api.listMemoryEntries(agentId));
+    } catch {
+      setEntries([]);
+    }
+  }, [agentId]);
+
+  useEffect(() => {
+    setEntries(null);
+    load();
+  }, [load]);
+
+  const handleRevoke = async (entry: MemoryEntry) => {
+    const ok = await confirm({
+      title: "Forget this memory?",
+      message: `Forget "${entry.key}"? Future recall will exclude it. The original conversation and notebook revisions are kept.`,
+      confirmLabel: "Forget",
+      danger: true,
+    });
+    if (!ok) return;
+    setRevoking(entry.id);
+    try {
+      await api.undoMemoryEntry(agentId, entry.id);
+      await load();
+    } finally {
+      setRevoking(null);
+    }
+  };
+
+  if (entries === null) return null;
+  const active = entries.filter((e) => !e.revoked_at);
+  const revoked = entries.filter((e) => e.revoked_at);
+
+  return (
+    <div>
+      <p className="text-[12px] font-medium text-ink-2 mb-1">
+        Learned entries{" "}
+        <span className="font-normal text-ink-3">
+          — facts the agent stored from conversations
+        </span>
+      </p>
+      {active.length === 0 && revoked.length === 0 && (
+        <p className="text-[12px] text-ink-3">
+          Nothing learned yet — entries appear as conversations close.
+        </p>
+      )}
+      <div className="max-h-56 space-y-1.5 overflow-y-auto">
+        {active.map((e) => (
+          <div
+            key={e.id}
+            className="flex items-start justify-between gap-3 rounded-md border px-3 py-2"
+            style={{ borderColor: "var(--border)", background: "var(--ground)" }}
+          >
+            <div className="min-w-0">
+              <p className="text-[12px] font-medium text-ink">{e.key}</p>
+              <p className="truncate text-[12px] text-ink-2" title={e.value}>
+                {e.value}
+              </p>
+              {e.tags.length > 0 && (
+                <p className="mt-0.5 font-mono text-[10px] text-ink-3">
+                  {e.tags.join(" · ")}
+                </p>
+              )}
+            </div>
+            <button
+              onClick={() => handleRevoke(e)}
+              disabled={revoking === e.id}
+              className="shrink-0 cursor-pointer border-none bg-transparent text-[11px] font-medium text-ink-3 hover:text-danger disabled:opacity-50"
+            >
+              {revoking === e.id ? "Forgetting…" : "Forget"}
+            </button>
+          </div>
+        ))}
+        {revoked.slice(0, 5).map((e) => (
+          <div
+            key={e.id}
+            className="flex items-center gap-2 rounded-md border border-dashed px-3 py-1.5 opacity-60"
+            style={{ borderColor: "var(--border)" }}
+          >
+            <p className="min-w-0 flex-1 truncate text-[12px] text-ink-3 line-through">
+              {e.key}
+            </p>
+            <span className="shrink-0 text-[10px] uppercase text-ink-3">forgotten</span>
+          </div>
+        ))}
+      </div>
+      <p className="mt-1 text-[11px] text-ink-3">
+        Forgetting excludes the entry from future recall — it does not erase the
+        original conversation or notebook revisions.
+      </p>
     </div>
   );
 }

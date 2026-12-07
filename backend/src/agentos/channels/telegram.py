@@ -220,6 +220,15 @@ class TelegramChannel(Channel):
                 )
                 return
 
+            # Decision commands (approve/reject/answer <ref>) resolve
+            # pending HITL requests before any model dispatch (v0.2.8).
+            from .decisions import maybe_handle_decision
+
+            if await maybe_handle_decision(
+                platform="telegram", agent_id=self.agent_id, inbound=inbound
+            ):
+                return
+
             # Send typing indicator
             await self.send_typing(inbound.external_user_id)
 

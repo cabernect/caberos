@@ -263,6 +263,15 @@ class ZaloBotChannel(Channel):
                 )
                 return
 
+            # Decision commands (approve/reject/answer <ref>) resolve
+            # pending HITL requests before any model dispatch (v0.2.8).
+            from .decisions import maybe_handle_decision
+
+            if await maybe_handle_decision(
+                platform="zalo_bot", agent_id=self.agent_id, inbound=inbound
+            ):
+                return
+
             log.info(
                 "Zalo Bot: processing update from %s: %s",
                 inbound.external_user_id,

@@ -107,6 +107,20 @@ Khi một fire instant đến, CaberOS:
 
 Kết quả xuất hiện trong history của agent và trong Observability, được link từ occurrence. Spend report tách được trigger schedule khỏi user-message.
 
+## Gửi kết quả tới channel
+
+Mặc định, occurrence hoàn thành sẽ nằm trong CaberOS — kết quả xuất hiện trong history của agent và một notification link tới run. Schedule có thể chọn một **channel destination**: chọn một channel đang bật của cùng agent và một chat ID đã nằm trong allow-list của channel đó.
+
+Khi được cấu hình, runtime sẽ gửi câu trả lời cuối của occurrence qua channel sau khi run hoàn thành — agent không cần tự gọi tool gửi tin. Việc delivery được ghi trên occurrence:
+
+- `sent` — channel đã nhận tin nhắn;
+- `failed` — channel từ chối hoặc chưa kết nối;
+- `uncertain` — transport lỗi giữa chừng, provider có thể đã nhận được.
+
+Delivery thất bại hoặc `uncertain` có thể gửi lại từ occurrence history. Gửi lại chỉ deliver lại kết quả đã ghi — không chạy lại task và không tốn thêm chi phí generation. Nếu lần trước là `uncertain`, gửi lại có thể tạo tin nhắn trùng.
+
+Delivery không bao giờ mở rộng allow-list của channel: chat phải đã được phép nhắn bot, và channel phải thuộc cùng agent sở hữu schedule.
+
 ## Permission và approval
 
 Scheduled run không có authority rộng hơn agent:

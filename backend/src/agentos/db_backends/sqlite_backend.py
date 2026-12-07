@@ -288,6 +288,9 @@ class SQLiteBackend(DatabaseBackend):
             # v0.2.7/W3.8 policy provenance — NULL on legacy rows.
             ("audit_records", "gate_reason", "TEXT"),
             ("approval_requests", "gate_reason", "TEXT"),
+            # v0.2.8 scheduled result delivery — NULL = local-only.
+            ("schedule_occurrences", "delivery_status", "VARCHAR(20)"),
+            ("schedule_occurrences", "delivery_error", "TEXT"),
         ]
         for table, column, col_type in patches:
             if not await self.column_exists(conn, table, column):

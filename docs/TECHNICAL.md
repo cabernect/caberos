@@ -68,7 +68,7 @@ All entry points converge on `run_agent()` → `Pipeline.handle_inbound()` → `
 | `artifacts/` | Format handlers — docx/xlsx/pptx spec→bytes, pdf build+inspect |
 | `browser/` | Managed Chrome-for-Testing runtime, CDP session control, profiles, domain leash |
 | `mcp/` | `client.py` (stdio/HTTP), `registry.py`, `credentials.py`, `oauth.py` |
-| `channels/` | `base.py` (Channel ABC), `registry.py`, telegram/discord/zalo_oa/zalo_bot |
+| `channels/` | `base.py` (Channel ABC), `registry.py`, `decisions.py` (text HITL), telegram/discord/zalo_oa/zalo_bot |
 | `sandbox/` | `seatbelt.py` (macOS), `bwrap.py` (Linux), `docker.py`, MXC (Windows), `workspace.py` (`resolve_within`) |
 | `terminal/` | Background sessions, ownership and cleanup; `resolution.py` (local backend binding), `transport.py` (`SpawnedProcess`, `TerminalTransport`, `LocalTransport`) |
 | `models/` | SQLAlchemy tables — see §4 |
@@ -127,6 +127,22 @@ revisions from completed room runs are published idempotently, subject to
 membership and storage limits. Ordinary workspace files require explicit
 publication. Missing/corrupt retained bytes return 410, not a live substitute.
 Include `room-files/` and `room-avatars/`, as well as the DB, in backups.
+
+### Channel decision replies (v0.2.8)
+
+`channels/decisions.py` intercepts inbound text on every adapter path
+(Telegram/Zalo-Bot poll loops, `api/channels.py` webhook receiver) before
+model dispatch: `approve|reject|answer <ref>` commands resolve pending
+`ApprovalRequest`/`ElicitationRequest` rows through the same
+`resolve_approval`/`resolve_elicitation` pending-only updates, waiter
+registries and `retry_locked_transaction` as the dashboard API — first valid
+response wins across surfaces. Authority comes from
+`ChannelConfig.extra_config["decision_chat_ids"]` (API field
+`decision_chat_ids`), deliberately separate from `allowed_chat_ids`;
+channel approvals pass `remember=False` so they cannot mint session grants.
+Refs are the first 8 chars of the request id. `notify_pending_decision` mirrors
+a pending prompt into the run's channel chat when that session's chat is
+linked; delivery failures are logged, never raised.
 
 ## 4. Data model (`models/`)
 
@@ -209,6 +225,8 @@ chunk snapshots per embedding generation.
 Tick: drain due queued occurrences → fire due schedules → commit → spawn run tasks (never inside the tick transaction). `next_fire_at` persisted; recovery = DB read + missed-run sweep (`skip`/`run_once`/`catch_up≤25`). IANA tz stored separately; DST: nonexistent → first valid instant, ambiguous → once. Occurrence pins `schedule_revision_id`; edits write hash-gated revisions. Heartbeat = managed schedule row; facade endpoints preserved; managed rows reject edit/delete (400).
 
 Agents manage the same engine conversationally through the `schedule_*` tools (`capabilities/tools/schedule.py`): `schedule_propose` normalizes + validates a create/update into a proposal (config, fire-time preview, readiness, `revision_unverified` when the model omits `expected_revision`) without mutating; `schedule_create`/`schedule_update` are approval-gated and re-check proposal freshness against the current revision at apply time. The `schedule-management` built-in skill documents the propose → confirm flow.
+
+Result delivery (v0.2.8): a revision config may pin `result_destination` `{channel_config_id, chat_id}` — validated at write time to an enabled same-agent ChannelConfig whose `allowed_chat_ids` already contains the chat. After a completed occurrence persists, `_deliver_result` sends the run's last assistant message through `get_channel(platform, agent_id).deliver()` and records `delivery_status` (`sent`/`failed`/`uncertain`) + `delivery_error` on the occurrence; `POST /api/schedules/occurrences/{id}/redeliver` retries delivery only. Test runs never deliver.
 
 ## 10. Browser subsystem
 

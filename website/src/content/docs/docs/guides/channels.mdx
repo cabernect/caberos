@@ -136,6 +136,22 @@ A missing or unknown policy fails closed to denial. The policy affects only call
 
 Use `deny` for new channels. Move to `operator` only if someone reliably monitors pending approvals. Use `auto_approve` only for a narrow, well-tested agent whose external effects are constrained by service permissions and CaberOS grants.
 
+## Decision replies
+
+A channel can also answer pending approvals and clarifying questions directly, without opening the dashboard. Link one or more chat IDs under **Decision replies** on the channel card — this list is separate from the inbound allow-list, and being able to message the bot never grants decision authority on its own.
+
+When a run on that channel's session needs a decision, CaberOS posts a prompt to the linked chat:
+
+```text
+Approval a1b2c3d4: terminal needs your decision.
+Args: {"cmd": "ls"}
+Reply "approve a1b2c3d4" or "reject a1b2c3d4".
+```
+
+Questions work the same way with `answer <ref> <your answer>`. The commands are parsed deterministically — the model never interprets whether a message counts as consent. Resolution uses the same lifecycle as the dashboard: whichever valid response arrives first wins, a second response reports the recorded outcome, and an expired or already-decided request cannot be revived. Channel approvals cannot create session-wide grants.
+
+This works on any channel that can receive text messages — Telegram, Zalo Bot (polling), and Discord/Zalo OA (webhook). Channels that only send notifications cannot accept decisions.
+
 ## Test delivery
 
 The **Test** control asks for a platform chat ID and sends a fixed CaberOS test message directly through the adapter. It verifies outbound token, destination, and platform reachability.

@@ -52,6 +52,7 @@ export function Conversation() {
   const [agent, setAgent] = useState<Agent | null>(null);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [learnedDismissedFor, setLearnedDismissedFor] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [streaming, setStreaming] = useState<StreamingResponse | null>(null);
@@ -1843,6 +1844,25 @@ export function Conversation() {
           <div className="flex items-center justify-center gap-2 border-b border-[var(--danger)]/30 bg-[rgba(239,68,68,0.06)] px-4 py-1.5 text-[12px] font-medium text-[var(--danger)]">
             <AlertCircle className="h-3.5 w-3.5" />
             YOLO mode is on — tools run without approval
+          </div>
+        )}
+        {activeSession?.summary && learnedDismissedFor !== activeSession.id && (
+          <div className="border-b border-line bg-surface px-5 py-2.5">
+            <div className="mx-auto flex max-w-[672px] items-start gap-2">
+              <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-faint" />
+              <p className="flex-1 text-[12px] leading-[1.5] text-ink-muted">
+                <span className="font-medium text-ink-2">
+                  What this session learned:{" "}
+                </span>
+                {activeSession.summary}
+              </p>
+              <button
+                onClick={() => setLearnedDismissedFor(activeSession.id)}
+                className="shrink-0 cursor-pointer border-none bg-transparent text-[11px] font-medium text-ink-faint hover:text-ink"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         )}
         <div

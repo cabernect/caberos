@@ -144,6 +144,16 @@ def register() -> None:
                         ),
                     },
                     "max_cost": {"type": "number"},
+                    "result_destination": {
+                        "type": "object",
+                        "description": (
+                            "Optional channel delivery for each completed "
+                            "occurrence's final answer: "
+                            "{channel_config_id, chat_id}. chat_id must be "
+                            "in that channel's allowed_chat_ids; omit for "
+                            "dashboard-only results."
+                        ),
+                    },
                 },
                 "required": ["op"],
             },
