@@ -19,8 +19,16 @@ W6.8 evidence added 2026-12-04 (candidate `5cf7bb3`+working tree):
   dir — honest port-conflict refusal on :8081 verified, fresh-DB boot,
   `/health` 200, `POST /api/auth/login` 200 (admin/admin seeded),
   `/api/agents` returns seeded agents. Windows runtime untested.
+- **Upgrade rehearsal (W6.6, DB-level)**: packaged `caberos-gateway` booted
+  against a copy of the real 162MB dev `agentos.db` (secret.key included)
+  on :8083 — clean startup, no migration errors. Verified via API: login
+  200, 9 agents + version history load, run detail 200, schedules intact
+  (2 operator + 8 system-heartbeat rows correctly filtered), archived rows
+  preserved. Only errors: MCP stdio `npx` unavailable in the smoke env
+  (environmental, not a regression). Interactive UI pass on upgraded data
+  not performed.
 - Not yet run: full scripted interaction story on this candidate (W6.2–
-  W6.5), upgrade rehearsal (W6.6), version bump + release notes (W6.9).
+  W6.5), version-tagged release build + `latest.json` (post-merge).
 Depends on completed W1-W5 exits and W0 contracts. Owns integrated
 A01-A25; primary A17-A18.
 
