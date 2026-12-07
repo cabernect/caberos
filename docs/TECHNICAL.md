@@ -1,6 +1,6 @@
 # CaberOS — Technical Reference
 
-Deep reference for the current code line, including v0.2.6 development.
+Deep reference for the current code line, including v0.2.7.
 For conventions and workflow see
 `../AGENTS.md`; for product framing see `PRODUCT.md`; for rationale see
 `spec-v0.1.md` (D1–D40) and `plans/`. Implementation is distinct from release

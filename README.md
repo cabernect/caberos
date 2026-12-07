@@ -31,12 +31,11 @@ An operating system's job is identity, permissions, resource accounting, mediate
 
 Adding a new integration (Notion, GitHub, Slack) is a new capability, not a new subsystem. The design doesn't change.
 
-## v0.2.7 — Agent Interaction & Continuity (In Development)
+## v0.2.7 — Agent Interaction & Continuity
 
-*Implemented on `feat/v0.2.7`, not released. Integrated acceptance and
-release preparation remain open; see the
-[v0.2.7 plan](docs/plans/v0.2.7-release-plan.md) and
-[implementation status](docs/plans/v0.2.7/README.md).*
+*Released 2026-12-04. See the
+[changelog](CHANGELOG.md) and the
+[v0.2.7 plan](docs/plans/v0.2.7-release-plan.md) for scope and evidence.*
 
 - **Decision lifecycle** — honest terminal states for approvals and
   questions, bounded reminders while work waits, visible deadlines,
@@ -103,7 +102,7 @@ and [v0.2.1 release plan](docs/plans/v0.2.1-release-plan.md).*
 
 ### Roadmap
 
-- **Current development: v0.2.7** — Agent Interaction & Continuity, built on
+- **Current release: v0.2.7** — Agent Interaction & Continuity, built on
   the released v0.2.6 Agent Rooms & Collaboration baseline.
 - **Later candidate** — workflows/sequence execution remain uncommitted; no
   workflow engine, automatic sequence runner or delivery date.
