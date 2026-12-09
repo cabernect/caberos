@@ -28,6 +28,14 @@ Status: planned. Depends on W1-W4 exits. Owns A15 and integrated A01-A14.
 - [ ] W5.9 Only after operator approval: version/lock bump, commit/PR,
   candidate checks, merge/tag/publication and verify release workflow/artifacts.
   A green tag push is not proof the release artifacts finished building.
+- [x] W5.11 Focused EN/VI landing-page polish: playable hero with three sample
+  tasks, allow/deny outcomes, an accessible sample viewer and shared scroll/
+  activity surfaces. Outdated screenshots are removed; the original product
+  film remains separately accessible from the hero. Prepared illustrative
+  content makes no model calls or real tool executions.
+  Compact mobile navigation, editorial sections and reduced-motion behavior
+  remain. Website evidence is separate from release gates:
+  `test_result/2026-12-08-interactive-landing.md`.
 
 ## Evidence Format
 

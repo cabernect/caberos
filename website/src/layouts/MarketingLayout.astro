@@ -44,18 +44,23 @@ const vietnameseUrl = Astro.site ? new URL(`/vi${englishPath === "/" ? "/" : eng
     <title>{title}</title>
   </head>
   <body>
-    <a class="skip-link" href="#main-content">Skip to content</a>
+    <a class="skip-link" href="#main-content">{locale === "vi" ? "Đến nội dung chính" : "Skip to content"}</a>
     <header class="site-header">
       <div class="site-header-inner">
         <a class="brand" href={localizedPath("/")} aria-label="CaberOS home">
           <img src={mark.src} alt="" width="26" height="26" />
           <span>CaberOS</span>
         </a>
-        <nav class="site-nav" aria-label="Main navigation">
-          <a class="nav-link" href={`${localizedPath("/")}#product`}>Product</a>
-          <a class="nav-link" href={`${localizedPath("/")}#use-cases`}>Use cases</a>
-          <a class="nav-link" href={`${localizedPath("/")}#security`}>Security</a>
-          <a class="nav-link" href={localizedPath("/docs/")}>Docs</a>
+        <details class="nav-disclosure">
+          <summary aria-label={locale === "vi" ? "Menu điều hướng" : "Navigation menu"}>
+            <span class="menu-lines" aria-hidden="true"></span>
+            <span class="menu-text">Menu</span>
+          </summary>
+        <nav class="site-nav" aria-label={locale === "vi" ? "Điều hướng chính" : "Main navigation"}>
+          <a class="nav-link" href={`${localizedPath("/")}#product`}>{locale === "vi" ? "Sản phẩm" : "Product"}</a>
+          <a class="nav-link" href={`${localizedPath("/")}#use-cases`}>{locale === "vi" ? "Ứng dụng" : "Use cases"}</a>
+          <a class="nav-link" href={`${localizedPath("/")}#security`}>{locale === "vi" ? "Bảo mật" : "Security"}</a>
+          <a class="nav-link" href={localizedPath("/docs/")}>{locale === "vi" ? "Tài liệu" : "Docs"}</a>
           <span class="nav-sep" aria-hidden="true"></span>
           <a class="nav-lang mono" href={locale === "vi" ? "/" : "/vi/"}>{locale === "vi" ? "EN" : "VI"}</a>
           <a class="nav-icon-btn" href="https://github.com/cabernect/caberos" aria-label="GitHub repository"><Icon name="github" size={15} /></a>
@@ -63,8 +68,9 @@ const vietnameseUrl = Astro.site ? new URL(`/vi${englishPath === "/" ? "/" : eng
             <span class="theme-toggle-icon" data-theme-icon="sun"><Icon name="sun" size={15} /></span>
             <span class="theme-toggle-icon" data-theme-icon="moon" hidden><Icon name="moon" size={15} /></span>
           </button>
-          <a class="nav-cta" href={localizedPath("/download/")}>{locale === "vi" ? "Tải xuống" : "Download"} <Icon name="download" size={14} /></a>
         </nav>
+        </details>
+        <a class="nav-cta" href={localizedPath("/download/")}>{locale === "vi" ? "Tải xuống" : "Download"} <Icon name="download" size={14} /></a>
       </div>
     </header>
 
@@ -102,6 +108,22 @@ const vietnameseUrl = Astro.site ? new URL(`/vi${englishPath === "/" ? "/" : eng
     </footer>
 
     <script>
+      const navigation = document.querySelector<HTMLDetailsElement>(".nav-disclosure");
+      if (navigation) {
+        const closeNavigation = () => { navigation.open = false; };
+        navigation.querySelectorAll("a").forEach((link) => {
+          link.addEventListener("click", closeNavigation);
+        });
+        document.addEventListener("click", (event) => {
+          if (event.target instanceof Node && !navigation.contains(event.target)) closeNavigation();
+        });
+        document.addEventListener("keydown", (event) => {
+          if (event.key === "Escape" && navigation.open) {
+            closeNavigation();
+            navigation.querySelector("summary")?.focus();
+          }
+        });
+      }
       const themeToggle = document.querySelector("[data-theme-toggle]");
       if (themeToggle instanceof HTMLButtonElement) {
         const root = document.documentElement;

@@ -1,8 +1,9 @@
 ---
 import MarketingLayout from "../layouts/MarketingLayout.astro";
 import Icon from "../components/Icon.astro";
+import InteractiveDemo from "../components/InteractiveDemo.astro";
+import ArchitectureExplorer from "../components/ArchitectureExplorer.astro";
 import { releaseTag, releaseUrl } from "../release";
-import mark from "../assets/logo-mark.svg";
 
 const { locale = "en" } = Astro.props;
 const isVietnamese = locale === "vi";
@@ -12,12 +13,12 @@ const repositoryUrl = "https://github.com/cabernect/caberos";
 const promises = isVietnamese
   ? [
       ["01", "Bạn duyệt những gì quan trọng", "Khi agent muốn làm điều có hệ quả, nó hỏi trước. Bạn phê duyệt, từ chối, hoặc ghi nhớ câu trả lời."],
-      ["02", "Dữ liệu ở lại với bạn", "Bộ nhớ, file và lịch sử nằm trên máy của bạn — không phải trên server của ai khác."],
+      ["02", "Dữ liệu do bạn giữ", "Bộ nhớ, file và lịch sử được lưu local. Nội dung bạn dùng với model cloud sẽ được gửi tới provider bạn chọn."],
       ["03", "Bạn luôn xem lại được", "Mỗi run để lại một trace mở ra được: nó đã làm gì, dùng gì, tốn bao nhiêu."],
     ]
   : [
       ["01", "You approve what matters", "When an agent wants to do something that counts, it asks first. You approve, deny, or remember your answer."],
-      ["02", "Your data stays with you", "Memory, files, and history live on your computer — not on someone else's server."],
+      ["02", "Your data is yours to keep", "Memory, files, and history are stored locally. Content used with a cloud model goes to the provider you choose."],
       ["03", "You can always look back", "Every run leaves a trace you can open: what it did, what it used, and what it cost."],
     ];
 
@@ -25,14 +26,14 @@ const examples = isVietnamese
   ? [
       { title: "Nghiên cứu theo yêu cầu", description: "Yêu cầu đào sâu một chủ đề. Agent tìm trên web, đọc nguồn và đưa bạn bản tóm tắt kèm trích dẫn để kiểm tra.", chips: ["web search", "web fetch", "citations"] },
       { title: "Sự nghiệp và tài liệu", description: "Rà soát CV, chỉnh cho hợp một vị trí, hoặc biến ghi chú rời rạc thành tài liệu sạch sẽ.", chips: ["read files", "doc_search", "artifacts"] },
-      { title: "Theo dõi thị trường", description: "Bám sát cổ phiếu hoặc tin tức Việt Nam theo lịch, với báo cáo gửi tới kênh chat của bạn.", chips: ["web search", "schedule", "telegram"] },
-      { title: "Bản tin hằng ngày", description: "Tóm tắt inbox, lịch hoặc tài liệu vào buổi sáng — gửi đúng giờ bạn chọn.", chips: ["schedule", "knowledge vault", "notifications"] },
+      { title: "Theo dõi thị trường", description: "Theo dõi cổ phiếu hoặc tin tức theo lịch. Mở báo cáo và kiểm tra nguồn ngay trong CaberOS.", chips: ["web search", "schedule", "citations"] },
+      { title: "Bản tin hằng ngày", description: "Tổng hợp tài liệu hoặc dịch vụ bạn đã kết nối vào buổi sáng — với lịch chạy do bạn chọn.", chips: ["schedule", "knowledge vault", "notifications"] },
     ]
   : [
       { title: "Research on call", description: "Ask for a deep dive on any topic. The agent searches the web, reads sources, and hands you a summary with citations to check.", chips: ["web search", "web fetch", "citations"] },
       { title: "Career and documents", description: "Review a CV, tailor it for a role, or turn rough notes into a clean document.", chips: ["read files", "doc_search", "artifacts"] },
-      { title: "Market watching", description: "Track stocks or Vietnamese news on a schedule, with reports delivered to your chat channel.", chips: ["web search", "schedule", "telegram"] },
-      { title: "A daily brief", description: "A morning summary of your inbox, calendar, or documents — delivered at the time you choose.", chips: ["schedule", "knowledge vault", "notifications"] },
+      { title: "Market watching", description: "Follow stocks or the news on a schedule. Open the report and check its sources in CaberOS.", chips: ["web search", "schedule", "citations"] },
+      { title: "A daily brief", description: "A morning digest of your documents or connected services, on a schedule you choose.", chips: ["schedule", "knowledge vault", "notifications"] },
     ];
 
 const steps = isVietnamese
@@ -90,13 +91,13 @@ const comparison = isVietnamese
 const faqs = isVietnamese
   ? [
       ["Tôi có cần biết lập trình không?", "Không. CaberOS chạy như một app desktop với hướng dẫn cài đặt từng bước; bạn mô tả agent bằng ngôn ngữ thường."],
-      ["Dữ liệu của tôi có rời khỏi máy không?", "File, bộ nhớ và lịch sử ở lại trên máy. Prompt chỉ đi tới AI provider bạn tự kết nối — ranh giới được hiển thị rõ, không giấu."],
+      ["Dữ liệu của tôi có rời khỏi máy không?", "Dữ liệu được lưu local. Nếu bạn dùng model cloud, prompt và nội dung được chọn sẽ gửi tới provider đó. Tool và kênh chat có thể gửi dữ liệu tới dịch vụ bạn đã cho phép."],
       ["Chạy trên máy nào?", "App desktop phát hành cho macOS Apple Silicon và Windows x64. Docker và cài từ source hỗ trợ macOS, Linux và Windows (WSL2)."],
       ["Tôi có tin được việc agent làm không?", "Bạn không cần tin — bạn kiểm tra. Approval chặn các hành động quan trọng và mọi run đều có trace mở ra xem được."],
     ]
   : [
       ["Do I need to know how to code?", "No. CaberOS runs as a desktop app with guided setup; you describe agents in plain words."],
-      ["Does my data leave my computer?", "Files, memory, and history stay on your machine. Prompts go only to the AI provider you connect — the boundary is shown, not hidden."],
+      ["Does my data leave my computer?", "Storage is local. With a cloud model, prompts and selected content go to that provider. Tools and chat channels can also send data to services you authorize."],
       ["Which computers does it run on?", "The desktop app ships for macOS Apple Silicon and Windows x64. Docker and source installs cover macOS, Linux, and Windows (WSL2)."],
       ["Can I trust what an agent does?", "You don't have to trust it — check it. Approvals gate consequential actions and every run keeps an inspectable trace."],
     ];
@@ -119,120 +120,63 @@ const faqs = isVietnamese
         <p class="eyebrow"><span class="eyebrow-line"></span>{isVietnamese ? "Mã nguồn mở · local-first" : "Open source · local-first"}</p>
         <h1 id="hero-title">{isVietnamese ? "Agent của bạn." : "Your agents."} <span>{isVietnamese ? "Máy của bạn." : "Your machine."}</span> {isVietnamese ? "Luật của bạn." : "Your rules."}</h1>
         <p class="hero-lead">
-          {isVietnamese ? "CaberOS chạy agent AI cá nhân trên chính máy của bạn. Chúng nghiên cứu, viết và canh chừng thay bạn — và không việc gì quan trọng xảy ra mà thiếu sự cho phép của bạn." : "CaberOS runs personal AI agents on your own computer. They research, write, and keep watch for you — and nothing important happens without your approval."}
+          {isVietnamese ? "Một không gian riêng cho agent nghiên cứu, viết và làm việc với file của bạn. Chạy trên máy bạn, dùng model bạn chọn, trong phạm vi quyền bạn cấp." : "A personal workspace for agents that research, write, and work with your files. Run it on your computer, with your choice of model and permissions."}
         </p>
         <div class="hero-actions">
           <a class="button button-primary" href={localizedPath("/download/")}>
             {isVietnamese ? "Tải CaberOS" : "Download CaberOS"}
             <Icon name="download" size={17} />
           </a>
-          <a class="button button-secondary" href={localizedPath("/docs/")}>
-            {isVietnamese ? "Xem cách hoạt động" : "See how it works"}
+          <a class="button button-secondary" href="#demo-video">
+            {isVietnamese ? "Xem video demo" : "Watch the demo"}
             <Icon name="arrow" size={17} />
           </a>
         </div>
         <div class="hero-facts" aria-label={isVietnamese ? "Thông tin sản phẩm" : "Product facts"}>
           <span><i class="fact-dot"></i>{isVietnamese ? "Miễn phí, mã nguồn mở" : "Free, open source"}</span>
           <span><i class="fact-dot"></i>{isVietnamese ? "Không cần biết code" : "No coding needed"}</span>
-          <span><i class="fact-dot"></i>{isVietnamese ? "Chi phí dừng trên máy bạn" : "Costs stay on your machine"}</span>
+          <span><i class="fact-dot"></i>{isVietnamese ? "Cloud hoặc model local" : "Cloud or local models"}</span>
         </div>
       </div>
 
-      <div class="hero-map" aria-label={isVietnamese ? "Sơ đồ agent CaberOS kết nối công cụ và dữ liệu" : "CaberOS agent map connecting tools and data"}>
-        <svg class="map-wires" viewBox="0 0 560 400" fill="none" aria-hidden="true">
-          <path class="edge" pathLength="100" style="--d:0" d="M206 200 C 186 200 162 200 144 200" />
-          <path class="edge" pathLength="100" style="--d:1" d="M352 178 C 392 154 440 110 476 90" />
-          <path class="edge" pathLength="100" style="--d:2" d="M354 200 C 380 200 404 200 428 200" />
-          <path class="edge" pathLength="100" style="--d:3" d="M352 222 C 394 252 444 290 476 310" />
-          <path class="edge" pathLength="100" style="--d:4" d="M208 222 C 166 252 116 290 84 310" />
-          <rect class="gate" x="413.2" y="265.2" width="8.6" height="8.6" transform="rotate(45 417.5 269.5)" />
-          <g class="edge-dots">
-            <circle cx="144" cy="200" r="3" />
-            <circle cx="476" cy="90" r="3" />
-            <circle cx="428" cy="200" r="3" />
-            <circle cx="476" cy="310" r="3" />
-            <circle cx="84" cy="310" r="3" />
-          </g>
-          <circle class="flow-dot" r="3.1">
-            <animateMotion dur="7s" repeatCount="indefinite" path="M206 200 C 186 200 162 200 144 200" />
-          </circle>
-          <circle class="flow-dot" r="3.1">
-            <animateMotion dur="6.2s" begin="-2s" repeatCount="indefinite" path="M352 178 C 392 154 440 110 476 90" />
-          </circle>
-          <circle class="flow-dot" r="3.1">
-            <animateMotion dur="5.4s" begin="-3.6s" repeatCount="indefinite" path="M354 200 C 380 200 404 200 428 200" />
-          </circle>
-          <circle class="flow-dot" r="3.1">
-            <animateMotion dur="7.8s" begin="-1.4s" repeatCount="indefinite" path="M352 222 C 394 252 444 290 476 310" />
-          </circle>
-          <circle class="flow-dot" r="3.1">
-            <animateMotion dur="8.6s" begin="-4.8s" repeatCount="indefinite" path="M208 222 C 166 252 116 290 84 310" />
-          </circle>
-          <circle class="flow-dot in" r="2.4">
-            <animateMotion dur="9.5s" begin="-6s" repeatCount="indefinite" path="M144 200 C 162 200 186 200 206 200" />
-          </circle>
-          <circle class="flow-dot in" r="2.4">
-            <animateMotion dur="11s" begin="-2.8s" repeatCount="indefinite" path="M476 90 C 440 110 392 154 352 178" />
-          </circle>
-        </svg>
-
-        <span class="map-chip" style="--x:33%;--y:39.5%">{isVietnamese ? "ở lại máy" : "stays local"}</span>
-        <span class="map-chip" style="--x:73%;--y:29.5%">{isVietnamese ? "key của bạn" : "your key"}</span>
-        <span class="map-chip" style="--x:70%;--y:44%">grants</span>
-        <span class="map-chip" style="--x:73.5%;--y:66.5%">approvals</span>
-        <span class="map-chip" style="--x:26.5%;--y:66.5%">{isVietnamese ? "xem lại được" : "inspectable"}</span>
-
-        <div class="map-node" style="--x:14.3%;--y:50%;--i:0">
-          <span class="node-icon"><Icon name="layers" size={15} /></span>
-          <span class="node-text"><b>{isVietnamese ? "bộ nhớ" : "memory"}</b><i>{isVietnamese ? "& file" : "& files"}</i></span>
-        </div>
-        <div class="map-node" style="--x:85.7%;--y:15.7%;--i:1">
-          <span class="node-icon"><Icon name="spark" size={15} /></span>
-          <span class="node-text"><b>AI provider</b><i>{isVietnamese ? "bạn chọn" : "you choose"}</i></span>
-        </div>
-        <div class="map-node" style="--x:87.5%;--y:50%;--i:2">
-          <span class="node-icon"><Icon name="plug" size={15} /></span>
-          <span class="node-text"><b>MCP tools</b><i>{isVietnamese ? "của bạn" : "yours"}</i></span>
-        </div>
-        <div class="map-node" style="--x:85.7%;--y:84.3%;--i:3">
-          <span class="node-icon"><Icon name="chat" size={15} /></span>
-          <span class="node-text"><b>{isVietnamese ? "kênh chat" : "chat apps"}</b><i>{isVietnamese ? "bạn bật" : "you enable"}</i></span>
-        </div>
-        <div class="map-node" style="--x:14.3%;--y:84.3%;--i:4">
-          <span class="node-icon"><Icon name="book" size={15} /></span>
-          <span class="node-text"><b>skills</b><i>{isVietnamese ? "tự tiến hóa" : "self-improving"}</i></span>
-        </div>
-
-        <span class="center-ping" aria-hidden="true"></span>
-        <div class="map-center" style="--x:50%;--y:50%">
-          <span class="center-icon"><img src={mark.src} alt="" width="19" height="19" /></span>
-          <b>CaberOS</b>
-          <i>{isVietnamese ? "agent sống ở đây" : "agents live here"}</i>
-        </div>
-      </div>
+      <InteractiveDemo isVietnamese={isVietnamese} />
     </div>
   </section>
 
-  <section class="section watch-section" aria-label={isVietnamese ? "Video CaberOS" : "CaberOS film"}>
+  <section class="section film-section" id="demo-video" aria-labelledby="film-title">
     <div class="container">
-      <div class="watch-card" data-reveal>
+      <div class="section-heading-row" data-reveal>
+        <div>
+          <p class="eyebrow"><span class="eyebrow-line"></span>{isVietnamese ? "Video giới thiệu" : "The product film"}</p>
+          <h2 id="film-title">{isVietnamese ? "Xem CaberOS làm việc." : "Watch CaberOS at work."}</h2>
+        </div>
+        <p class="section-side-copy">{isVietnamese ? "58 giây · Bản ghi demo. Chi tiết giao diện có thể khác phiên bản hiện tại." : "58 seconds · Recorded demo. Interface details may differ from the current app."}</p>
+      </div>
+      <div class="film-player" data-reveal style="--reveal-delay: 100ms">
         <video
           src="/videos/caberos-promises.mp4"
           poster="/videos/caberos-promises-poster.jpg"
-          preload="none"
-          muted
+          width="1920"
+          height="1080"
           controls
           playsinline
+          muted
           loop
-        ></video>
+          preload="none"
+          aria-label={isVietnamese ? "Video demo CaberOS, 58 giây" : "CaberOS product demonstration, 58 seconds"}
+        >
+          <a href="/videos/caberos-promises.mp4">{isVietnamese ? "Mở video demo" : "Open the demo video"}</a>
+        </video>
       </div>
     </div>
   </section>
 
+  <div class="container"><InteractiveDemo isVietnamese={isVietnamese} variant="story" /></div>
+
   <section class="promises-section" aria-label={isVietnamese ? "Ba cam kết của CaberOS" : "CaberOS promises"}>
     <div class="container">
-      <p class="eyebrow"><span class="eyebrow-line"></span>{isVietnamese ? "Vì sao CaberOS" : "Why CaberOS"}</p>
-      <h2 class="section-title">{isVietnamese ? "Ba cam kết, nói thẳng." : "Three promises, in plain words."}</h2>
+      <p class="eyebrow" data-reveal><span class="eyebrow-line"></span>{isVietnamese ? "Vì sao CaberOS" : "Why CaberOS"}</p>
+      <h2 class="section-title" data-reveal>{isVietnamese ? "Ba cam kết, nói thẳng." : "Three promises, in plain words."}</h2>
       <div class="promise-grid">
         {promises.map(([number, title, description], i) => (
           <article class="promise" data-reveal style={`--reveal-delay: ${i * 100}ms`}>
@@ -290,11 +234,13 @@ const faqs = isVietnamese
     <div class="container">
       <div class="section-heading-row" data-reveal>
         <div>
-          <p class="eyebrow"><span class="eyebrow-line"></span>{isVietnamese ? `Có gì trong ${releaseTag}` : `What's inside ${releaseTag}`}</p>
-          <h2 id="features-title">{isVietnamese ? "Những lớp xung quanh prompt mới là phần quan trọng." : "The pieces around the prompt are the product."}</h2>
+          <p class="eyebrow"><span class="eyebrow-line"></span>{isVietnamese ? "Không cần đoán" : "Nothing to guess"}</p>
+          <h2 id="features-title">{isVietnamese ? "Thấy agent đã làm gì." : "See what your agents did."}</h2>
         </div>
         <p class="section-side-copy">{isVietnamese ? "Bắt đầu với một agent. Thêm context và capability theo nhu cầu công việc — không cần mở toàn bộ hệ thống cùng lúc." : "Start with one agent. Add context and capability as your work demands it — without giving the whole system away at once."}</p>
       </div>
+      <div class="product-detail-layout">
+        <InteractiveDemo isVietnamese={isVietnamese} variant="inspector" />
       <div class="feature-grid">
         {features.map((feature, i) => (
           <article class="feature-card" data-reveal style={`--reveal-delay: ${i * 80}ms`}>
@@ -305,8 +251,11 @@ const faqs = isVietnamese
           </article>
         ))}
       </div>
+      </div>
     </div>
   </section>
+
+  <ArchitectureExplorer isVietnamese={isVietnamese} />
 
   <section class="section security-section" id="security" aria-labelledby="security-title">
     <div class="container">
@@ -330,9 +279,9 @@ const faqs = isVietnamese
           <div>
             <span class="security-label mono">{isVietnamese ? "CHỈ RA NGOÀI KHI BẠN KẾT NỐI" : "GOES OUT ONLY IF YOU CONNECT IT"}</span>
             <ul>
-              <li><span class="toggle-dot"></span>{isVietnamese ? "Prompt gửi tới AI service bạn chọn" : "Prompts to the AI service you choose"}</li>
-              <li><span class="toggle-dot"></span>{isVietnamese ? "Request gửi tới tool bạn kết nối" : "Requests to tools you connect"}</li>
-              <li><span class="toggle-dot off"></span>{isVietnamese ? "Tin nhắn qua chat app bạn bật" : "Messages through chat apps you enable"}</li>
+              <li><Icon name="arrow" size={15} />{isVietnamese ? "Prompt và nội dung được chọn gửi tới AI service" : "Prompts and selected content to your AI service"}</li>
+              <li><Icon name="arrow" size={15} />{isVietnamese ? "Request gửi tới tool bạn kết nối" : "Requests to tools you connect"}</li>
+              <li><Icon name="arrow" size={15} />{isVietnamese ? "Tin nhắn qua chat app bạn bật" : "Messages through chat apps you enable"}</li>
             </ul>
           </div>
         </div>
@@ -419,68 +368,83 @@ const faqs = isVietnamese
 </MarketingLayout>
 
 <script>
-  // Scroll-triggered reveal using IntersectionObserver — adds data-revealed
-  // when an element enters the viewport. Stagger is via --reveal-delay.
   const revealEls = document.querySelectorAll<HTMLElement>("[data-reveal]");
-  if (revealEls.length > 0) {
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  const film = document.querySelector<HTMLVideoElement>(".film-player video");
+  if (film && "IntersectionObserver" in window) {
+    let visible = false;
+    let userPaused = false;
+    let visibilityPause = false;
+    const updatePlayback = () => {
+      if (visible && !document.hidden && !reducedMotion.matches && !userPaused) {
+        film.play().catch(() => {});
+      } else if (!film.paused) {
+        visibilityPause = true;
+        film.pause();
+      }
+    };
+    film.addEventListener("pause", () => {
+      if (!visibilityPause) userPaused = true;
+      visibilityPause = false;
+    });
+    film.addEventListener("play", () => { userPaused = false; });
+    const observer = new IntersectionObserver((entries) => {
+      visible = entries[0].intersectionRatio >= .4;
+      updatePlayback();
+    }, { threshold: .4 });
+    observer.observe(film);
+    document.addEventListener("visibilitychange", updatePlayback);
+    reducedMotion.addEventListener("change", updatePlayback);
+  }
+  if (revealEls.length > 0 && !reducedMotion.matches && "IntersectionObserver" in window) {
+    const revealThreshold = 0.08;
     const io = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (entry.isIntersecting) {
+          if (entry.isIntersecting && entry.intersectionRatio >= revealThreshold) {
             (entry.target as HTMLElement).dataset.revealed = "";
             io.unobserve(entry.target);
           }
         }
       },
-      { rootMargin: "0px 0px -8% 0px", threshold: 0.12 },
+      { rootMargin: "0px 0px -32px 0px", threshold: revealThreshold },
     );
-    revealEls.forEach((el) => io.observe(el));
-  }
-
-  // Watch card — muted autoplay while ≥40% visible, pause when it leaves
-  // view (sound stays under user control via the player controls).
-  const watchVideo = document.querySelector<HTMLVideoElement>(".watch-card video");
-  if (watchVideo) {
-    const vio = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            watchVideo.play().catch(() => {});
-          } else {
-            watchVideo.pause();
-          }
-        }
-      },
-      { threshold: 0.4 },
-    );
-    vio.observe(watchVideo);
+    revealEls.forEach((el) => {
+      // The hero opts into a whole-card entrance; other visible content stays put.
+      if (el.hasAttribute("data-reveal-initial") || el.getBoundingClientRect().top > innerHeight) {
+        io.observe(el);
+        el.dataset.revealReady = "";
+      }
+    });
+    reducedMotion.addEventListener("change", () => {
+      if (reducedMotion.matches) {
+        io.disconnect();
+        revealEls.forEach((el) => { delete el.dataset.revealReady; });
+      }
+    });
   }
 </script>
 
 <style>
   /* ── Reveal + entrance animations ── */
 
-  [data-reveal] {
+  :global([data-reveal][data-reveal-ready]) {
     opacity: 0;
-    transform: translateY(22px);
-    transition:
-      opacity 700ms cubic-bezier(0.22, 1, 0.36, 1) var(--reveal-delay, 0ms),
-      transform 700ms cubic-bezier(0.22, 1, 0.36, 1) var(--reveal-delay, 0ms);
+    transform: translateY(24px);
   }
 
-  [data-reveal][data-revealed] {
+  :global([data-reveal][data-revealed]) {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
+    transition:
+      opacity 600ms ease,
+      transform 600ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition-delay: var(--reveal-delay, 0ms);
   }
 
   @keyframes hero-fade-up {
     from { opacity: 0; transform: translateY(26px); }
     to { opacity: 1; transform: translateY(0); }
-  }
-
-  @keyframes hero-scale-in {
-    from { opacity: 0; transform: translateY(30px) scale(0.97); }
-    to { opacity: 1; transform: translateY(0) scale(1); }
   }
 
   .hero-copy > * {
@@ -491,30 +455,6 @@ const faqs = isVietnamese
   .hero-copy > .hero-lead { animation-delay: 160ms; }
   .hero-copy > .hero-actions { animation-delay: 240ms; }
   .hero-copy > .hero-facts { animation-delay: 320ms; }
-
-  .hero-map {
-    position: relative;
-    aspect-ratio: 56 / 40;
-    animation: hero-scale-in 1000ms cubic-bezier(0.22, 1, 0.36, 1) 200ms both;
-  }
-
-  .map-node {
-    opacity: 0;
-    animation: node-pop 600ms cubic-bezier(0.22, 1, 0.36, 1) forwards,
-      node-bob 5.5s ease-in-out infinite alternate;
-    animation-delay: calc(700ms + var(--i, 0) * 140ms),
-      calc(1.5s + var(--i, 0) * 0.8s);
-  }
-
-  @keyframes node-bob {
-    from { margin-top: 0; }
-    to { margin-top: -4px; }
-  }
-
-  @keyframes node-pop {
-    from { opacity: 0; transform: translate(-50%, calc(-50% + 8px)); }
-    to { opacity: 1; transform: translate(-50%, -50%); }
-  }
 
   .button-primary,
   .button-secondary {
@@ -536,30 +476,12 @@ const faqs = isVietnamese
     transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 300ms ease, background 300ms ease, border-color 200ms ease;
   }
 
-  .feature-card:hover {
-    transform: translateY(-4px);
-    box-shadow: 0 12px 32px rgba(17, 17, 16, 0.06);
-  }
-
   .example-row:hover {
     border-color: var(--olive);
   }
 
   .faq-item:hover {
     border-color: var(--olive);
-  }
-
-  .promise:hover {
-    background: var(--olive-soft);
-  }
-
-  @keyframes mark-pulse {
-    0%, 100% { box-shadow: 0 0 0 0 var(--olive-soft); }
-    50% { box-shadow: 0 0 0 8px transparent; }
-  }
-
-  .closing-mark {
-    animation: mark-pulse 2.5s ease-in-out infinite;
   }
 
   /* ── Layout primitives ── */
@@ -572,7 +494,7 @@ const faqs = isVietnamese
     padding-top: 26px;
     color: var(--ink-2);
     font-family: "Geist Mono", ui-monospace, monospace;
-    font-size: 10px;
+    font-size: 11px;
     letter-spacing: 0.03em;
     text-transform: uppercase;
   }
@@ -608,14 +530,15 @@ const faqs = isVietnamese
   }
 
   .hero {
-    padding: 76px 0 84px;
+    padding: 36px 0 48px;
+    background: radial-gradient(ellipse at 90% 45%, var(--olive-soft), transparent 48%);
   }
 
   .hero-grid {
     display: grid;
-    grid-template-columns: minmax(0, 0.9fr) minmax(460px, 1.1fr);
+    grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
     align-items: center;
-    gap: 60px;
+    gap: 54px;
   }
 
   .eyebrow {
@@ -625,7 +548,7 @@ const faqs = isVietnamese
     margin: 0 0 22px;
     color: var(--olive-dark);
     font-family: "Geist Mono", ui-monospace, monospace;
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.09em;
     text-transform: uppercase;
@@ -715,11 +638,11 @@ const faqs = isVietnamese
   .hero-facts {
     display: flex;
     flex-wrap: wrap;
-    gap: 15px;
+    gap: 10px 16px;
     margin-top: 25px;
     color: var(--ink-3);
     font-family: "Geist Mono", ui-monospace, monospace;
-    font-size: 10px;
+    font-size: 11px;
   }
 
   .hero-facts span {
@@ -734,217 +657,30 @@ const faqs = isVietnamese
     background: var(--olive);
   }
 
-  /* ── Hero map diagram ── */
-
-  .map-wires {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-  }
-
-  .edge {
-    stroke: var(--line);
-    stroke-width: 1.4;
-    stroke-dasharray: 100;
-    stroke-dashoffset: 100;
-    animation: edge-draw 900ms ease-out forwards;
-    animation-delay: calc(400ms + var(--d, 0) * 120ms);
-  }
-
-  @keyframes edge-draw {
-    to { stroke-dashoffset: 0; }
-  }
-
-  .edge-dots circle {
-    fill: var(--ink-3);
-    opacity: 0;
-    animation: fade-in 400ms ease-out forwards;
-    animation-delay: 1.3s;
-  }
-
-  @keyframes fade-in {
-    to { opacity: 1; }
-  }
-
-  .gate {
-    fill: var(--paper);
-    stroke: var(--olive);
-    stroke-width: 1.4;
-    opacity: 0;
-    animation: fade-in 400ms ease-out forwards;
-    animation-delay: 1.15s;
-  }
-
-  .flow-dot {
-    fill: var(--olive);
-  }
-
-  .flow-dot.in {
-    fill: var(--ink-3);
-    opacity: 0.75;
-  }
-
-  .map-chip {
-    position: absolute;
-    left: var(--x);
-    top: var(--y);
-    z-index: 2;
-    transform: translate(-50%, -50%);
-    padding: 4px 9px;
-    border: 1px solid var(--line);
-    border-radius: 999px;
-    background: var(--paper);
-    color: var(--ink-3);
-    font-family: "Geist Mono", ui-monospace, monospace;
-    font-size: 9px;
-    letter-spacing: 0.03em;
-    white-space: nowrap;
-    opacity: 0;
-    animation: chip-in 450ms ease-out forwards;
-    animation-delay: 1.45s;
-  }
-
-  @keyframes chip-in {
-    from { opacity: 0; transform: translate(-50%, calc(-50% + 5px)); }
-    to { opacity: 1; transform: translate(-50%, -50%); }
-  }
-
-  .map-node {
-    position: absolute;
-    left: var(--x);
-    top: var(--y);
-    z-index: 2;
-    transform: translate(-50%, -50%);
-    display: flex;
-    align-items: center;
-    gap: 9px;
-    padding: 8px 14px 8px 8px;
-    border: 1px solid var(--line);
-    border-radius: 11px;
-    background: var(--white);
-    box-shadow: 0 6px 18px rgba(22, 21, 15, 0.05);
-  }
-
-  .node-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    width: 29px;
-    height: 29px;
-    border-radius: 8px;
-    background: var(--olive-soft);
-    color: var(--olive-dark);
-  }
-
-  .node-text {
-    display: flex;
-    flex-direction: column;
-    line-height: 1.28;
-  }
-
-  .node-text b {
-    color: var(--ink);
-    font-size: 12.5px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
-    white-space: nowrap;
-  }
-
-  .node-text i {
-    color: var(--ink-3);
-    font-family: "Geist Mono", ui-monospace, monospace;
-    font-size: 9px;
-    font-style: normal;
-    white-space: nowrap;
-  }
-
-  .center-ping {
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    z-index: 2;
-    width: 150px;
-    height: 106px;
-    border: 1.5px solid var(--olive);
-    border-radius: 18px;
-    opacity: 0;
-    animation: center-ping 4.2s ease-out infinite;
-    animation-delay: 1.6s;
-  }
-
-  @keyframes center-ping {
-    0% { opacity: 0; transform: translate(-50%, -50%) scale(0.92); }
-    12% { opacity: 0.55; }
-    60%, 100% { opacity: 0; transform: translate(-50%, -50%) scale(1.4); }
-  }
-
-  .map-center {
-    position: absolute;
-    left: var(--x);
-    top: var(--y);
-    z-index: 3;
-    transform: translate(-50%, -50%);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
-    width: 148px;
-    padding: 15px 12px 12px;
-    border-radius: 14px;
-    background: var(--ink);
-    box-shadow: 0 16px 40px rgba(22, 21, 15, 0.2);
-  }
-
-  .center-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 32px;
-    height: 32px;
-    margin-bottom: 3px;
-    border-radius: 9px;
-    background: var(--white);
-  }
-
-  .map-center b {
-    color: var(--white);
-    font-size: 15px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-  }
-
-  .map-center i {
-    color: #a8bd45;
-    font-family: "Geist Mono", ui-monospace, monospace;
-    font-size: 9px;
-    font-style: normal;
-    letter-spacing: 0.04em;
-  }
-
-  :root[data-theme="dark"] .map-center {
-    background: var(--paper-strong);
-    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(168, 189, 69, 0.35);
-  }
-
-  :root[data-theme="dark"] .map-center b {
-    color: var(--ink);
-  }
-
-  :root[data-theme="dark"] .center-icon {
-    background: var(--olive-soft);
-  }
-
-  :root[data-theme="dark"] .map-center i {
-    color: var(--olive);
-  }
-
   /* ── Sections ── */
 
   .section {
-    padding: 92px 0;
+    padding: 76px 0;
+    scroll-margin-top: 90px;
+  }
+
+  .film-section {
+    border-top: 1px solid var(--line);
+  }
+
+  .film-player {
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: #16150f;
+    box-shadow: var(--shadow);
+  }
+
+  .film-player video {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 16 / 9;
   }
 
   .section-title {
@@ -970,21 +706,6 @@ const faqs = isVietnamese
     color: var(--ink-2);
     font-size: 15px;
     line-height: 1.68;
-  }
-
-  .watch-card {
-    border: 1px solid var(--line);
-    border-radius: 18px;
-    overflow: hidden;
-    background: var(--ink);
-    box-shadow: var(--shadow);
-  }
-
-  .watch-card video {
-    display: block;
-    width: 100%;
-    aspect-ratio: 16 / 9;
-    background: var(--ink);
   }
 
   .section-heading-row {
@@ -1014,7 +735,7 @@ const faqs = isVietnamese
   /* Promises */
 
   .promises-section {
-    padding: 20px 0 84px;
+    padding: 40px 0 64px;
   }
 
   .promise-grid {
@@ -1024,16 +745,13 @@ const faqs = isVietnamese
   }
 
   .promise {
-    padding: 26px 24px 24px;
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    background: var(--white);
-    transition: background 300ms ease;
+    padding: 20px 24px 8px 0;
+    border-top: 1px solid var(--line);
   }
 
   .promise-number {
     display: block;
-    margin-bottom: 40px;
+    margin-bottom: 20px;
     color: var(--olive);
     font-size: 11px;
   }
@@ -1055,18 +773,27 @@ const faqs = isVietnamese
 
   .example-list {
     display: grid;
-    gap: 10px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 36px;
+    counter-reset: example;
   }
 
   .example-row {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 30px;
-    padding: 22px 24px;
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    background: var(--white);
+    grid-template-columns: 1fr;
+    gap: 18px;
+    padding: 30px 0;
+    border-top: 1px solid var(--line);
+    counter-increment: example;
+  }
+
+  .example-main::before {
+    content: "0" counter(example);
+    display: block;
+    margin-bottom: 16px;
+    color: var(--olive);
+    font-family: "Geist Mono", monospace;
+    font-size: 12px;
   }
 
   .example-main h3 {
@@ -1086,7 +813,7 @@ const faqs = isVietnamese
   .example-chips {
     display: flex;
     flex-wrap: wrap;
-    justify-content: flex-end;
+    justify-content: flex-start;
     gap: 6px;
     max-width: 300px;
   }
@@ -1097,7 +824,7 @@ const faqs = isVietnamese
     border-radius: 999px;
     background: var(--paper);
     color: var(--ink-2);
-    font-size: 9.5px;
+    font-size: 11px;
     letter-spacing: 0.02em;
     white-space: nowrap;
   }
@@ -1115,14 +842,12 @@ const faqs = isVietnamese
   }
 
   .step {
-    padding: 30px 26px 26px;
-    border-radius: 10px;
-    background: var(--white);
+    padding: 8px 24px 8px 0;
   }
 
   .step-number {
     display: block;
-    margin-bottom: 46px;
+    margin-bottom: 24px;
     color: var(--olive);
     font-size: clamp(2.6rem, 4vw, 3.4rem);
     font-weight: 600;
@@ -1145,17 +870,31 @@ const faqs = isVietnamese
 
   /* Features */
 
-  .feature-grid {
+  .product-detail-layout {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 12px;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+    align-items: start;
+    gap: 56px;
+  }
+
+  .feature-grid {
+    display: flex;
+    flex-direction: column;
   }
 
   .feature-card {
-    padding: 24px;
-    border: 1px solid var(--line);
-    border-radius: 10px;
-    background: var(--white);
+    position: relative;
+    padding: 22px 0 22px 56px;
+    border-top: 1px solid var(--line);
+  }
+
+  .feature-card .feature-icon {
+    position: absolute;
+    top: 22px;
+    left: 0;
+    width: 34px;
+    height: 34px;
+    margin: 0;
   }
 
   .feature-icon {
@@ -1174,7 +913,7 @@ const faqs = isVietnamese
     display: block;
     margin-bottom: 8px;
     color: var(--ink-3);
-    font-size: 9px;
+    font-size: 10px;
     letter-spacing: 0.08em;
     text-transform: uppercase;
   }
@@ -1267,35 +1006,6 @@ const faqs = isVietnamese
   .security-columns li svg {
     flex-shrink: 0;
     color: var(--card-olive);
-  }
-
-  .toggle-dot {
-    position: relative;
-    flex-shrink: 0;
-    width: 26px;
-    height: 15px;
-    border-radius: 999px;
-    background: var(--card-olive);
-  }
-
-  .toggle-dot::after {
-    position: absolute;
-    top: 2px;
-    right: 2px;
-    width: 11px;
-    height: 11px;
-    border-radius: 50%;
-    background: var(--card-paper);
-    content: "";
-  }
-
-  .toggle-dot.off {
-    background: rgba(245, 245, 243, 0.22);
-  }
-
-  .toggle-dot.off::after {
-    right: auto;
-    left: 2px;
   }
 
   .security-card .light-link {
@@ -1501,13 +1211,13 @@ const faqs = isVietnamese
       gap: 44px;
     }
 
-    .hero-map {
-      max-width: 560px;
+    .product-detail-layout {
+      grid-template-columns: 1fr;
+      gap: 24px;
     }
 
     .promise-grid,
-    .step-grid,
-    .feature-grid {
+    .step-grid {
       grid-template-columns: 1fr 1fr;
     }
 
@@ -1530,68 +1240,90 @@ const faqs = isVietnamese
   }
 
   @media (max-width: 640px) {
+    h1 {
+      font-size: clamp(2.45rem, 12.7vw, 3.2rem);
+    }
+
     .hero {
-      padding: 52px 0 60px;
+      padding: 32px 0 40px;
     }
 
     .section {
       padding: 64px 0;
     }
 
-    .promise-grid,
-    .step-grid,
-    .feature-grid {
+    .example-list {
       grid-template-columns: 1fr;
+      gap: 24px;
+    }
+
+    .promise-grid,
+    .step-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .promise {
+      padding: 20px 0;
+    }
+
+    .promise-number {
+      margin-bottom: 12px;
+    }
+
+    .step {
+      display: grid;
+      grid-template-columns: 34px 1fr;
+      gap: 8px 16px;
+      padding: 16px 0;
+    }
+
+    .step-number {
+      grid-row: span 2;
+      margin: 0;
+      font-size: 30px;
+    }
+
+    .step h3 {
+      margin: 0;
     }
 
     .example-row {
       grid-template-columns: 1fr;
-      gap: 14px;
+      gap: 12px;
+      padding: 24px 0;
+    }
+
+    .example-list {
+      gap: 0;
+    }
+
+    .example-main {
+      display: grid;
+      grid-template-columns: 28px minmax(0, 1fr);
+      gap: 6px 12px;
+    }
+
+    .example-main::before {
+      grid-row: span 2;
+      margin: 0;
+      padding-top: 3px;
     }
 
     .example-chips {
       justify-content: flex-start;
+      padding-left: 40px;
     }
 
     .security-card {
       padding: 34px 24px 30px;
     }
 
-    .hero-map {
-      aspect-ratio: auto;
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: center;
-      align-items: center;
-      gap: 10px;
-      padding: 8px 0;
-    }
-
-    .map-wires,
-    .map-chip,
-    .center-ping {
-      display: none;
-    }
-
-    .map-center {
-      position: static;
-      order: -1;
-      flex-basis: 100%;
-      width: auto;
-      max-width: 200px;
-      margin: 0 auto 8px;
-      transform: none;
-    }
-
-    .map-node {
-      position: static;
-      transform: none;
-      opacity: 1;
-      animation: none;
-    }
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .hero-copy > * {
+      animation: none;
+    }
     *,
     *::before,
     *::after {
@@ -1600,13 +1332,10 @@ const faqs = isVietnamese
       transition-duration: 0.01ms !important;
     }
 
-    [data-reveal] {
-      opacity: 1;
-      transform: none;
-    }
-
-    .flow-dot {
-      display: none;
+    :global([data-reveal]) {
+      opacity: 1 !important;
+      transform: none !important;
+      transition: none !important;
     }
   }
 </style>
