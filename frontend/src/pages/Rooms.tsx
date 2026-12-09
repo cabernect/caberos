@@ -22,7 +22,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { api, ApiError } from "@/lib/api";
+import { api, ApiError, roomFileBackend } from "@/lib/api";
 import type { Agent, Room, RoomFile, RoomInvocation, RoomMessage, SkillInfo } from "@/lib/types";
 import type { ActiveElicitation } from "@/pages/conversation/types";
 import {
@@ -44,6 +44,7 @@ import { hasMentionToken, mentionOptions, mentionQueryAt, type MentionOption } f
 import { commonSkills, unionSkills } from "./rooms/skills";
 import { useRoomView } from "./rooms/view-state";
 import { RoomFilesPanel } from "./rooms/files";
+import { useObjectUrl } from "@/components/previews/useObjectUrl";
 import { RoomAvatar } from "./rooms/avatar";
 import { RoomEditDialog } from "./rooms/edit-dialog";
 import { MacTitlebarSpacer } from "@/components/MacTitlebarSpacer";
@@ -2090,6 +2091,50 @@ function InvocationMessages({ invocation }: { invocation: RoomInvocation }) {
   return <>{rendered}</>;
 }
 
+/** One shared file on a room message — images render inline (same as chat
+ *  attachments), everything else stays a chip that opens the files panel. */
+function RoomFileItem({
+  roomId,
+  file,
+  onPreview,
+}: {
+  roomId: string;
+  file: RoomFile;
+  onPreview: (file: RoomFile) => void;
+}) {
+  const isImage = file.available && file.mime_type?.startsWith("image/");
+  const { url } = useObjectUrl(
+    isImage ? () => roomFileBackend(roomId, file.id).blob({}) : null,
+    [roomId, file.id],
+  );
+  if (isImage && url) {
+    return (
+      <button
+        type="button"
+        onClick={() => onPreview(file)}
+        title={file.name}
+        className="cursor-pointer border-none bg-transparent p-0"
+      >
+        <img
+          src={url}
+          alt={file.name}
+          className="max-h-72 w-auto max-w-full rounded-[10px] object-contain transition-opacity hover:opacity-90"
+        />
+      </button>
+    );
+  }
+  return (
+    <button
+      className="flex items-center gap-2 rounded-md border border-line px-3 py-2 text-[12px] text-ink-muted hover:bg-sunken"
+      onClick={() => onPreview(file)}
+    >
+      <FolderOpen className="h-3.5 w-3.5" />
+      {file.name}
+      {!file.available && " (unavailable)"}
+    </button>
+  );
+}
+
 function RoomMessageCard({
   message,
   replyTarget,
@@ -2116,15 +2161,12 @@ function RoomMessageCard({
   ) => void;
 }) {
   const fileChips = message.files?.map((file) => (
-    <button
+    <RoomFileItem
       key={file.id}
-      className="flex items-center gap-2 rounded-md border border-line px-3 py-2 text-[12px] text-ink-muted hover:bg-sunken"
-      onClick={() => onPreviewFile(file)}
-    >
-      <FolderOpen className="h-3.5 w-3.5" />
-      {file.name}
-      {!file.available && " (unavailable)"}
-    </button>
+      roomId={message.room_id}
+      file={file}
+      onPreview={onPreviewFile}
+    />
   ));
   if (message.kind === "file_share") {
     return (
