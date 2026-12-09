@@ -136,13 +136,16 @@ model dispatch: `approve|reject|answer <ref>` commands resolve pending
 `ApprovalRequest`/`ElicitationRequest` rows through the same
 `resolve_approval`/`resolve_elicitation` pending-only updates, waiter
 registries and `retry_locked_transaction` as the dashboard API — first valid
-response wins across surfaces. Authority comes from
-`ChannelConfig.extra_config["decision_chat_ids"]` (API field
-`decision_chat_ids`), deliberately separate from `allowed_chat_ids`;
-channel approvals pass `remember=False` so they cannot mint session grants.
-Refs are the first 8 chars of the request id. `notify_pending_decision` mirrors
-a pending prompt into the run's channel chat when that session's chat is
-linked; delivery failures are logged, never raised.
+response wins across surfaces. Authority follows the channel's inbound
+access policy (`chat_may_decide` mirrors `chat_allowed`): an open channel
+decides for anyone who can message the bot, a restricted channel only for
+allow-listed chats. Channel approvals pass `remember=False` so they cannot
+mint session grants. Refs are the first 8 chars of the request id.
+`maybe_reply_chat_id` answers `chatid`/`myid` before the allow-list check —
+it only echoes the sender's own ID, so unlisted chats can self-discover the
+ID to paste into settings. `notify_pending_decision` mirrors a pending
+prompt into the run's channel chat when that session's chat may decide;
+delivery failures are logged, never raised.
 
 ## 4. Data model (`models/`)
 

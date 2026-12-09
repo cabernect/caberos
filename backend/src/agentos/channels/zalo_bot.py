@@ -256,6 +256,16 @@ class ZaloBotChannel(Channel):
             inbound = await self.receive(update)
             if inbound is None:
                 return
+
+            # "chatid" self-discovery replies even to unlisted chats — it only
+            # echoes the sender's own ID (v0.2.8).
+            from .decisions import maybe_reply_chat_id
+
+            if await maybe_reply_chat_id(
+                platform="zalo_bot", agent_id=self.agent_id, inbound=inbound
+            ):
+                return
+
             if not self.chat_allowed(inbound.external_user_id):
                 log.info(
                     "Zalo Bot: dropping message from %s — not in allowed chat IDs",

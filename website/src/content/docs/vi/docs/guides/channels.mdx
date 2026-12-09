@@ -90,9 +90,9 @@ Policy thiếu/không rõ fail closed thành deny. Policy chỉ ảnh hưởng c
 
 ## Decision replies
 
-Channel cũng có thể trả lời approval và câu hỏi làm rõ đang chờ trực tiếp, không cần mở dashboard. Link một hoặc nhiều chat ID trong mục **Decision replies** trên channel card — danh sách này tách biệt với inbound allow-list, và việc được phép nhắn bot không tự động cấp quyền quyết định.
+Channel cũng có thể trả lời approval và câu hỏi làm rõ đang chờ trực tiếp, không cần mở dashboard. Ai được phép nhắn bot thì được phép quyết định — quyền decision đi theo cùng policy allowed-senders với chat. Trên channel mở, bất kỳ ai tìm thấy bot đều có thể approve; trên channel giới hạn, chỉ các chat trong allow-list mới quyết định được.
 
-Khi một run thuộc session của channel cần quyết định, CaberOS sẽ gửi prompt tới chat đã link:
+Khi một run thuộc session của channel cần quyết định, CaberOS sẽ gửi prompt tới chat đó:
 
 ```text
 Approval a1b2c3d4: terminal needs your decision.
@@ -103,6 +103,8 @@ Reply "approve a1b2c3d4" or "reject a1b2c3d4".
 Câu hỏi hoạt động tương tự với `answer <ref> <câu trả lời>`. Command được parse deterministic — model không bao giờ diễn giải việc một tin nhắn có tính là đồng ý hay không. Việc resolve dùng chung lifecycle với dashboard: response hợp lệ đầu tiên thắng, response thứ hai sẽ báo trạng thái đã ghi, và request đã hết hạn hoặc đã quyết định không thể hồi sinh. Approval qua channel không tạo session grant.
 
 Tính năng này hoạt động trên mọi channel nhận được tin nhắn text — Telegram, Zalo Bot (polling), và Discord/Zalo OA (webhook). Channel chỉ gửi notification không thể nhận decision.
+
+Để tìm chat ID, nhắn cho bot `chatid` (hoặc `/chatid`, `myid`) — bot sẽ trả lời kèm chat ID đó, kể cả khi chat chưa nằm trong allow-list. ID chỉ được echo lại cho chính người gửi nên an toàn để dùng khi onboarding.
 
 ## Test delivery
 

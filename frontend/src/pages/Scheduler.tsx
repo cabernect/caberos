@@ -1296,6 +1296,7 @@ function FullScheduleForm({
       )
       .catch(() => setAgentChannels([]));
   }, [agentId]);
+
   const approvalCaps = (agentCaps?.capabilities ?? []).filter((c) => c.require_approval);
 
   const buildCronExpr = (): string => {
@@ -1403,7 +1404,13 @@ function FullScheduleForm({
             <label className="mb-1.5 block text-[12px] font-medium text-ink-2">Agent</label>
             <Select
               value={agentId}
-              onChange={setAgentId}
+              onChange={(v) => {
+                setAgentId(v);
+                // Channels are per-agent — a stale destination would fail
+                // server-side validation anyway; clear it up front.
+                setDestChannelId("");
+                setDestChatId("");
+              }}
               options={agents.map((a) => ({ value: a.id, label: a.name }))}
               className={fld}
               align="left" panelClassName="text-[13px]"
@@ -1642,7 +1649,10 @@ function FullScheduleForm({
             <div className="grid grid-cols-2 gap-3">
               <Select
                 value={destChannelId}
-                onChange={setDestChannelId}
+                onChange={(v) => {
+                  setDestChannelId(v);
+                  setDestChatId("");
+                }}
                 options={[
                   { value: "", label: "Dashboard only" },
                   ...agentChannels.map((c) => ({
@@ -1657,7 +1667,7 @@ function FullScheduleForm({
                   type="text"
                   value={destChatId}
                   onChange={(e) => setDestChatId(e.target.value)}
-                  placeholder="Chat ID (must be in the channel's allowed list)"
+                  placeholder="Chat ID — message the bot 'chatid' to learn yours"
                   className={`${fld} font-mono`}
                 />
               ) : (
@@ -1668,7 +1678,9 @@ function FullScheduleForm({
             </div>
             {destChannelId && (
               <p className="mt-1 text-[11px] text-ink-3">
-                Each completed run's final answer is sent to this chat. Delivery
+                Each completed run's final answer is sent to this chat. On a
+                restricted channel the chat must be in its allow-list; message
+                the bot <code>chatid</code> to learn your ID. Delivery
                 failures are recorded on the occurrence and can be resent
                 without rerunning the task.
               </p>

@@ -8,12 +8,12 @@ deterministic commands, before any model dispatch:
     answer <ref> <text>
 
 ``<ref>`` is the short prefix shown in the decision prompt (first 8 chars of
-the request id). Authority comes from the channel config's
-``extra_config["decision_chat_ids"]`` — a chat must be explicitly linked by
-the operator; inbound allow-listing or a bot token alone grants nothing.
-Resolution reuses the same pending-only lifecycle transitions and waiter
-registries as the dashboard API, so first-valid-response wins across
-surfaces and duplicates report the recorded outcome.
+the request id). Authority follows the channel's inbound access policy: a
+chat that may message the agent may also decide — an open channel trusts
+anyone who finds the bot, a restricted channel limits decisions to the
+allow-list. Resolution reuses the same pending-only lifecycle transitions
+and waiter registries as the dashboard API, so first-valid-response wins
+across surfaces and duplicates report the recorded outcome.
 """
 
 from __future__ import annotations
@@ -30,20 +30,30 @@ from sqlalchemy.ext.asyncio import AsyncSession
 log = logging.getLogger(__name__)
 
 _COMMAND_RE = re.compile(r"^(approve|reject|answer)\s+([0-9a-fA-F-]{4,64})\b(.*)$", re.DOTALL)
+# Self-discovery: "chatid" / "/chatid" / "myid" → reply with this chat's ID.
+# Lets anyone learn the ID to paste into allow-lists / delivery destinations
+# without reading platform docs. Runs before the allow-list check — it only
+# echoes the sender's own ID, so it reveals nothing.
+_ID_COMMAND_RE = re.compile(r"^/?(chatid|myid)\s*$", re.IGNORECASE)
 
-# Chat IDs explicitly linked for decision replies, per channel config.
-DECISION_CHATS_KEY = "decision_chat_ids"
 
+def chat_may_decide(extra_config: str | None, chat_id: str) -> bool:
+    """Decision authority = the channel's inbound access policy.
 
-def decision_chat_ids(extra_config: str | None) -> set[str]:
+    ``allowed_chat_ids`` absent/null means the channel is open — anyone who
+    can message the bot can also decide. A list (even empty) restricts both
+    messaging and decisions to those chats.
+    """
     try:
         extra = json.loads(extra_config or "{}")
     except (TypeError, ValueError):
-        return set()
-    ids = extra.get(DECISION_CHATS_KEY)
-    if not isinstance(ids, list):
-        return set()
-    return {str(c) for c in ids}
+        return False
+    allowed = extra.get("allowed_chat_ids")
+    if allowed is None:
+        return True
+    if not isinstance(allowed, list):
+        return False
+    return chat_id in {str(c) for c in allowed}
 
 
 def decision_ref(request_id: str) -> str:
@@ -54,9 +64,49 @@ def _deadline_suffix(deadline_at) -> str:
     if deadline_at is None:
         return ""
     try:
-        return f" Expires {deadline_at.isoformat()}."
+        if deadline_at.tzinfo is None:
+            deadline_at = deadline_at.replace(tzinfo=UTC)
+        delta = deadline_at - datetime.now(UTC)
+        minutes = int(delta.total_seconds() // 60)
+        if minutes <= 0:
+            return " Expired."
+        if minutes < 60:
+            return f" Expires in {minutes} min."
+        return f" Expires in {minutes // 60}h {minutes % 60}m."
     except Exception:
         return ""
+
+
+def _args_preview(approval: Any) -> str:
+    """Human-readable, bounded args summary for channel prompts.
+
+    Renders ``key: value`` pairs from the redacted projection instead of a
+    raw JSON dump; unnamed positional values in lists are skipped.
+    """
+    try:
+        from ..redaction import project_args
+
+        projected = project_args(approval.capability_name, json.loads(approval.args or "{}"))
+    except Exception:
+        return ""
+    parts: list[str] = []
+
+    def walk(obj: Any, depth: int = 0) -> None:
+        if depth > 3:
+            return
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                if isinstance(value, (dict, list)):
+                    walk(value, depth + 1)
+                else:
+                    parts.append(f"{key}: {value}")
+        elif isinstance(obj, list):
+            for item in obj:
+                if isinstance(item, dict):
+                    walk(item, depth + 1)
+
+    walk(projected)
+    return "; ".join(parts)[:300]
 
 
 def format_approval_prompt(approval: Any, args_preview: str = "") -> str:
@@ -120,8 +170,8 @@ async def try_channel_decision(
     verb, ref, rest = match.group(1).lower(), match.group(2), match.group(3).strip()
     async with async_session_factory() as db:
         cfg = await _load_channel_config(db, platform, agent_id)
-        if cfg is None or not cfg.enabled or chat_id not in decision_chat_ids(cfg.extra_config):
-            return "This chat is not linked for decisions — link it in channel settings first."
+        if cfg is None or not cfg.enabled or not chat_may_decide(cfg.extra_config, chat_id):
+            return "This chat cannot send decisions on this channel."
         if verb == "answer" and not rest:
             return "Usage: answer <ref> <your answer>"
         if verb in ("approve", "reject") and rest:
@@ -133,21 +183,7 @@ async def try_channel_decision(
         return await _resolve_elicitation(db, agent_id, ref, rest, actor)
 
 
-async def maybe_handle_decision(*, platform: str, agent_id: str, inbound: Any) -> bool:
-    """Intercept a channel message as a decision command.
-
-    Returns True when the message was consumed — either resolved or answered
-    with a usage/authorization reply delivered back to the chat. Returns
-    False for ordinary conversation, which continues to the agent.
-    """
-    reply = await try_channel_decision(
-        platform=platform,
-        agent_id=agent_id,
-        chat_id=inbound.external_user_id,
-        text=inbound.text or "",
-    )
-    if reply is None:
-        return False
+async def _deliver_reply(*, platform: str, agent_id: str, inbound: Any, text: str) -> None:
     try:
         from .base import OutboundMessage
         from .registry import get_channel
@@ -157,13 +193,53 @@ async def maybe_handle_decision(*, platform: str, agent_id: str, inbound: Any) -
             await channel.deliver(
                 OutboundMessage(
                     session_id=inbound.session_id or "",
-                    text=reply,
+                    text=text,
                     chat_id=inbound.external_user_id,
                     reply_to_message_id=inbound.message_id,
                 )
             )
     except Exception:
         log.debug("Channel decision reply delivery failed", exc_info=True)
+
+
+async def maybe_reply_chat_id(*, platform: str, agent_id: str, inbound: Any) -> bool:
+    """Reply with the sender's own chat ID — runs BEFORE the allow-list check.
+
+    Reveals nothing the sender didn't already transmit, so it is safe for
+    unlisted chats: it lets a new chat discover the ID to paste into channel
+    settings without an operator temporarily opening the channel.
+    """
+    if not _ID_COMMAND_RE.match((inbound.text or "").strip()):
+        return False
+    await _deliver_reply(
+        platform=platform,
+        agent_id=agent_id,
+        inbound=inbound,
+        text=f"Your chat ID on {platform}: {inbound.external_user_id}",
+    )
+    return True
+
+
+async def maybe_handle_decision(*, platform: str, agent_id: str, inbound: Any) -> bool:
+    """Intercept a channel message as a decision command.
+
+    Returns True when the message was consumed — either resolved or answered
+    with a usage/authorization reply delivered back to the chat. Returns
+    False for ordinary conversation, which continues to the agent.
+    """
+    text = (inbound.text or "").strip()
+    if _ID_COMMAND_RE.match(text):
+        reply = f"Your chat ID on {platform}: {inbound.external_user_id}"
+    else:
+        reply = await try_channel_decision(
+            platform=platform,
+            agent_id=agent_id,
+            chat_id=inbound.external_user_id,
+            text=text,
+        )
+    if reply is None:
+        return False
+    await _deliver_reply(platform=platform, agent_id=agent_id, inbound=inbound, text=reply)
     return True
 
 
@@ -282,7 +358,6 @@ async def notify_pending_decision(*, run_id: str, request_id: str, kind: str) ->
         from ..db import async_session_factory
         from ..models.run import Run
         from ..models.session import Session
-        from ..redaction import project_args
 
         async with async_session_factory() as db:
             run = await db.get(Run, run_id)
@@ -299,7 +374,7 @@ async def notify_pending_decision(*, run_id: str, request_id: str, kind: str) ->
             cfg = await _load_channel_config(db, session.channel, session.agent_id)
             if cfg is None or not cfg.enabled:
                 return
-            if session.external_user_id not in decision_chat_ids(cfg.extra_config):
+            if not chat_may_decide(cfg.extra_config, session.external_user_id):
                 return
 
             if kind == "approval":
@@ -308,16 +383,7 @@ async def notify_pending_decision(*, run_id: str, request_id: str, kind: str) ->
                 approval = await db.get(ApprovalRequest, request_id)
                 if approval is None or approval.status != "pending":
                     return
-                try:
-                    preview = json.dumps(
-                        project_args(
-                            approval.capability_name,
-                            json.loads(approval.args or "{}"),
-                        )
-                    )[:400]
-                except Exception:
-                    preview = ""
-                text = format_approval_prompt(approval, preview)
+                text = format_approval_prompt(approval, _args_preview(approval))
             else:
                 from ..models.elicitation import ElicitationRequest
 

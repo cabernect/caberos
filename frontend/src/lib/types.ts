@@ -1000,10 +1000,18 @@ export interface ChannelInfo {
   webhook_url: string;
   has_token: boolean;
   extra_config: Record<string, unknown> | null;
-  /** null = anyone may message the agent; a list (even empty) = only these chat IDs */
+  /** null = anyone may message the agent; a list (even empty) = only these chat IDs.
+      The same policy also gates decision replies (approve/reject/answer). */
   allowed_chat_ids: string[] | null;
-  /** Chats linked for decision replies (approve/reject/answer <ref>) */
-  decision_chat_ids: string[] | null;
+  /** auto_approve | operator | deny — governs approval-required tools on this channel */
+  approval_policy?: string;
+}
+
+export interface ChannelChat {
+  chat_id: string;
+  /** passes the channel's inbound allow-list policy */
+  allowed: boolean;
+  last_active: string | null;
 }
 
 // Observability (Ticket 09)

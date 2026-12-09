@@ -130,9 +130,10 @@ async def validate_result_destination(
     """Validate a ``result_destination`` for a schedule owned by ``agent_id``.
 
     Returns an error string, or None when valid. The destination must name an
-    enabled ChannelConfig belonging to the same agent, and the chat must
-    already be in that channel's inbound allow-list — delivery never widens
-    who the channel talks to.
+    enabled ChannelConfig belonging to the same agent, and the chat must pass
+    the channel's inbound access policy — an open channel accepts any chat ID,
+    a restricted channel only its allow-list. Delivery never widens who the
+    channel talks to.
     """
     if dest is None:
         return None
@@ -153,11 +154,12 @@ async def validate_result_destination(
     except (TypeError, ValueError):
         extra = {}
     allowed = extra.get("allowed_chat_ids")
-    if not isinstance(allowed, list) or chat_id not in {str(c) for c in allowed}:
-        return (
-            "result_destination chat_id must be in the channel's allowed_chat_ids "
-            "(channel settings) — delivery never targets unlisted chats"
-        )
+    if allowed is not None:
+        if not isinstance(allowed, list) or chat_id not in {str(c) for c in allowed}:
+            return (
+                "result_destination chat_id is not in the channel's allowed_chat_ids "
+                "(channel settings) — delivery never targets unlisted chats"
+            )
     return None
 
 

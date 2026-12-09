@@ -12,6 +12,7 @@ import type {
   CapabilityGrant,
   CapabilityInfo,
   ChannelInfo,
+  ChannelChat,
   DashboardStats,
   HealthStatus,
   HeartbeatConfig,
@@ -1763,7 +1764,7 @@ export const api = {
       mode?: string;
       agent_id?: string;
       allowed_chat_ids?: string[] | null;
-      decision_chat_ids?: string[] | null;
+      approval_policy?: string;
     },
   ) =>
     request<ChannelInfo>(`/api/channels/${id}`, {
@@ -1772,6 +1773,8 @@ export const api = {
     }),
   deleteChannel: (id: string) =>
     request<{ status: string }>(`/api/channels/${id}`, { method: "DELETE" }),
+  listChannelChats: (id: string) =>
+    request<{ chats: ChannelChat[] }>(`/api/channels/${id}/chats`),
   testChannel: (id: string, chat_id: string) =>
     request<{ success: boolean; error: string | null }>(
       `/api/channels/${id}/test`,

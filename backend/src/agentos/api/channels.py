@@ -45,12 +45,10 @@ class ChannelCreate(BaseModel):
     extra_config: dict[str, Any] | None = None
     approval_policy: str = "deny"  # auto_approve, operator, deny
     # Inbound allow-list: null/omitted = anyone may message the agent; a list
-    # (even empty) = only these chat IDs reach the pipeline.
+    # (even empty) = only these chat IDs reach the pipeline. The same policy
+    # also gates decision replies (approve/reject/answer <ref>) — whoever may
+    # chat may decide (v0.2.8).
     allowed_chat_ids: list[str] | None = None
-    # Chats linked for decision replies (approve/reject/answer <ref>) —
-    # separate from the inbound allow-list; being able to chat grants no
-    # decision authority (v0.2.8).
-    decision_chat_ids: list[str] | None = None
 
 
 class ChannelUpdate(BaseModel):
@@ -65,7 +63,6 @@ class ChannelUpdate(BaseModel):
     # Use model_fields_set to distinguish "absent" (keep) from explicit null
     # (remove the allow-list — anyone may message).
     allowed_chat_ids: list[str] | None = None
-    decision_chat_ids: list[str] | None = None
 
 
 class ChannelOut(BaseModel):
@@ -80,7 +77,12 @@ class ChannelOut(BaseModel):
     extra_config: dict[str, Any] | None = None
     approval_policy: str = "deny"
     allowed_chat_ids: list[str] | None = None
-    decision_chat_ids: list[str] | None = None
+
+
+class ChannelChatOut(BaseModel):
+    chat_id: str
+    allowed: bool  # passes the channel's inbound allow-list policy
+    last_active: str | None = None
 
 
 class ChannelTest(BaseModel):
@@ -121,8 +123,6 @@ async def create_channel(
     extra = dict(req.extra_config or {})
     if req.allowed_chat_ids is not None:
         extra["allowed_chat_ids"] = [str(c) for c in req.allowed_chat_ids]
-    if req.decision_chat_ids is not None:
-        extra["decision_chat_ids"] = [str(c) for c in req.decision_chat_ids]
 
     config = ChannelConfig(
         id=str(uuid.uuid4()),
@@ -182,18 +182,12 @@ async def update_channel(
         if existing.scalar_one_or_none() is not None:
             raise HTTPException(409, f"Channel {config.platform} already configured for that agent")
         config.agent_id = req.agent_id
-    if "allowed_chat_ids" in req.model_fields_set or "decision_chat_ids" in req.model_fields_set:
+    if "allowed_chat_ids" in req.model_fields_set:
         extra = json.loads(config.extra_config) if config.extra_config else {}
-        if "allowed_chat_ids" in req.model_fields_set:
-            if req.allowed_chat_ids is None:
-                extra.pop("allowed_chat_ids", None)
-            else:
-                extra["allowed_chat_ids"] = [str(c) for c in req.allowed_chat_ids]
-        if "decision_chat_ids" in req.model_fields_set:
-            if req.decision_chat_ids is None:
-                extra.pop("decision_chat_ids", None)
-            else:
-                extra["decision_chat_ids"] = [str(c) for c in req.decision_chat_ids]
+        if req.allowed_chat_ids is None:
+            extra.pop("allowed_chat_ids", None)
+        else:
+            extra["allowed_chat_ids"] = [str(c) for c in req.allowed_chat_ids]
         config.extra_config = json.dumps(extra) if extra else None
 
     await db.commit()
@@ -230,6 +224,65 @@ async def delete_channel(
     await remove_channel(platform, agent_id)
 
     return {"status": "deleted"}
+
+
+@router.get("/{config_id}/chats")
+async def list_channel_chats(
+    config_id: str,
+    db: AsyncSession = Depends(get_db),
+    _op=Depends(require_operator),
+) -> dict[str, list[ChannelChatOut]]:
+    """Chat IDs this channel has actually seen, for pickers (v0.2.8).
+
+    Union of the configured allow-list and recent session external_user_ids.
+    ``allowed`` reports whether the ID passes the inbound allow-list policy —
+    a seen-but-disallowed chat can still be delivered to (delivery never
+    widens the allow-list), but the flag keeps the UI honest.
+    """
+    from sqlalchemy import func
+
+    from ..models.session import Session
+
+    result = await db.execute(select(ChannelConfig).where(ChannelConfig.id == config_id))
+    config = result.scalar_one_or_none()
+    if config is None:
+        raise HTTPException(404, "Channel not found")
+
+    extra = json.loads(config.extra_config) if config.extra_config else {}
+    allowed_ids = extra.get("allowed_chat_ids")
+    allowed_set = set(allowed_ids) if isinstance(allowed_ids, list) else None
+
+    rows = (
+        await db.execute(
+            select(
+                Session.external_user_id,
+                func.max(Session.last_activity_at).label("last_active"),
+            )
+            .where(
+                Session.agent_id == config.agent_id,
+                Session.channel == config.platform,
+                Session.external_user_id.is_not(None),
+            )
+            .group_by(Session.external_user_id)
+            .order_by(func.max(Session.last_activity_at).desc())
+            .limit(20)
+        )
+    ).all()
+
+    seen = {r.external_user_id: r.last_active for r in rows}
+    for cid in allowed_set or ():
+        seen.setdefault(str(cid), None)
+
+    chats = [
+        ChannelChatOut(
+            chat_id=cid,
+            allowed=allowed_set is None or cid in allowed_set,
+            last_active=last_active,
+        )
+        for cid, last_active in seen.items()
+    ]
+    chats.sort(key=lambda c: (c.last_active is None, c.last_active or ""), reverse=True)
+    return {"chats": chats}
 
 
 @router.post("/{config_id}/test")
@@ -309,13 +362,19 @@ async def webhook_receiver(
     inbound = await channel.receive(raw_payload)
     if inbound is None:
         return {"status": "ignored", "reason": "non-text message or unsupported payload"}
+
+    # "chatid" self-discovery replies even to unlisted chats — it only echoes
+    # the sender's own ID (v0.2.8).
+    from ..channels.decisions import maybe_handle_decision, maybe_reply_chat_id
+
+    if await maybe_reply_chat_id(platform=platform, agent_id=agent_id, inbound=inbound):
+        return {"status": "chat_id"}
+
     if not channel.chat_allowed(inbound.external_user_id):
         return {"status": "ignored", "reason": "chat not in allow list"}
 
     # Decision commands (approve/reject/answer <ref>) resolve pending HITL
     # requests before any model dispatch (v0.2.8).
-    from ..channels.decisions import maybe_handle_decision
-
     if await maybe_handle_decision(platform=platform, agent_id=agent_id, inbound=inbound):
         return {"status": "decision"}
 
@@ -383,5 +442,4 @@ def _config_to_out(config: ChannelConfig) -> ChannelOut:
         extra_config=extra,
         approval_policy=config.approval_policy or "deny",
         allowed_chat_ids=extra.get("allowed_chat_ids") if extra else None,
-        decision_chat_ids=extra.get("decision_chat_ids") if extra else None,
     )

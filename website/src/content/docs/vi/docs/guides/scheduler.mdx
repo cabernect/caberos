@@ -109,7 +109,7 @@ Kết quả xuất hiện trong history của agent và trong Observability, đ�
 
 ## Gửi kết quả tới channel
 
-Mặc định, occurrence hoàn thành sẽ nằm trong CaberOS — kết quả xuất hiện trong history của agent và một notification link tới run. Schedule có thể chọn một **channel destination**: chọn một channel đang bật của cùng agent và một chat ID đã nằm trong allow-list của channel đó.
+Mặc định, occurrence hoàn thành sẽ nằm trong CaberOS — kết quả xuất hiện trong history của agent và một notification link tới run. Schedule có thể chọn một **channel destination**: chọn một channel đang bật của cùng agent và nhập chat ID. Trên channel giới hạn, chat phải nằm trong allow-list; trên channel mở, mọi chat ID đều được. Nhắn bot `chatid` để biết ID của bạn.
 
 Khi được cấu hình, runtime sẽ gửi câu trả lời cuối của occurrence qua channel sau khi run hoàn thành — agent không cần tự gọi tool gửi tin. Việc delivery được ghi trên occurrence:
 

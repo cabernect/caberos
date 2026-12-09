@@ -109,7 +109,7 @@ The result appears in the agent's history and in Observability, linked from the 
 
 ## Deliver results to a channel
 
-By default a completed occurrence stays in CaberOS — the result appears in the agent's history and a notification links to the run. A schedule can optionally pin a **channel destination** instead: pick an enabled channel for the same agent and a chat ID that is already in that channel's allowed list.
+By default a completed occurrence stays in CaberOS — the result appears in the agent's history and a notification links to the run. A schedule can optionally pin a **channel destination** instead: pick an enabled channel for the same agent and enter a chat ID. On a restricted channel the chat must be in its allowed-senders list; on an open channel any chat ID works. Message the bot `chatid` to learn yours.
 
 When configured, the runtime sends the occurrence's final answer through the channel after the run completes — the agent does not need to call a send tool itself. Delivery is recorded on the occurrence:
 

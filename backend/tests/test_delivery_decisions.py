@@ -2,8 +2,8 @@
 
 Covers the shared contracts: destination validation never widens channel
 allow-lists, delivery records sent/failed/uncertain without rerunning work,
-and text commands resolve pending approvals/elicitations only from chats
-explicitly linked for decisions.
+and text commands resolve pending approvals/elicitations for any chat the
+channel's access policy lets through.
 """
 
 import json
@@ -16,7 +16,7 @@ import pytest_asyncio
 from agentos import scheduler as svc
 from agentos.channels.base import Channel, OutboundMessage
 from agentos.channels.decisions import (
-    decision_chat_ids,
+    chat_may_decide,
     decision_ref,
     format_approval_prompt,
     format_elicitation_prompt,
@@ -39,6 +39,7 @@ AGENT_ID = "deliv-agent"
 PLATFORM = "telegram"
 CHAT = "chat-1"
 OTHER_CHAT = "chat-2"
+OUTSIDER_CHAT = "chat-3"
 
 
 class _FakeChannel(Channel):
@@ -58,7 +59,7 @@ class _FakeChannel(Channel):
 
 @pytest_asyncio.fixture
 async def env(db, monkeypatch):
-    """Agent + channel config (linked decision chat) + fake active channel."""
+    """Agent + restricted channel config + fake active channel."""
     db.add(Agent(id=AGENT_ID, name="Delivery Agent", enabled=True))
     db.add(
         ChannelConfig(
@@ -67,12 +68,7 @@ async def env(db, monkeypatch):
             agent_id=AGENT_ID,
             encrypted_bot_token="x",
             enabled=True,
-            extra_config=json.dumps(
-                {
-                    "allowed_chat_ids": [CHAT, OTHER_CHAT],
-                    "decision_chat_ids": [CHAT],
-                }
-            ),
+            extra_config=json.dumps({"allowed_chat_ids": [CHAT, OTHER_CHAT]}),
         )
     )
     await db.commit()
@@ -110,14 +106,23 @@ async def _seed_run(db, *, session_channel: str | None = None) -> tuple[Run, Ses
     return run, session
 
 
-# --- decision_chat_ids parsing -------------------------------------------------
+# --- chat_may_decide -------------------------------------------------------------
 
 
-def test_decision_chat_ids_parses_and_tolerates_bad_json():
-    assert decision_chat_ids(json.dumps({"decision_chat_ids": ["a", 2]})) == {"a", "2"}
-    assert decision_chat_ids(None) == set()
-    assert decision_chat_ids("not json") == set()
-    assert decision_chat_ids(json.dumps({"decision_chat_ids": "a"})) == set()
+def test_chat_may_decide_follows_channel_policy():
+    # Open channel (no allow-list) → anyone who can chat can decide.
+    assert chat_may_decide(None, "anyone") is True
+    assert chat_may_decide("{}", "anyone") is True
+    assert chat_may_decide(json.dumps({"allowed_chat_ids": None}), "anyone") is True
+    # Restricted channel → only listed chats.
+    cfg = json.dumps({"allowed_chat_ids": ["a", 2]})
+    assert chat_may_decide(cfg, "a") is True
+    assert chat_may_decide(cfg, "2") is True
+    assert chat_may_decide(cfg, "b") is False
+    assert chat_may_decide(json.dumps({"allowed_chat_ids": []}), "a") is False
+    # Bad shapes fail closed.
+    assert chat_may_decide("not json", "a") is False
+    assert chat_may_decide(json.dumps({"allowed_chat_ids": "a"}), "a") is False
 
 
 def test_decision_ref_is_short_prefix():
@@ -176,6 +181,30 @@ async def test_validate_destination_accepts_listed_chat(db, env):
             db,
             AGENT_ID,
             {"channel_config_id": "chan-1", "chat_id": CHAT},
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_validate_destination_open_channel_accepts_any_chat(db):
+    db.add(Agent(id="open-agent", name="Open Agent", enabled=True))
+    db.add(
+        ChannelConfig(
+            id="chan-open",
+            platform=PLATFORM,
+            agent_id="open-agent",
+            encrypted_bot_token="x",
+            enabled=True,
+            extra_config=None,
+        )
+    )
+    await db.commit()
+    assert (
+        await svc.validate_result_destination(
+            db,
+            "open-agent",
+            {"channel_config_id": "chan-open", "chat_id": "any-chat"},
         )
         is None
     )
@@ -289,11 +318,31 @@ async def test_decision_ignores_normal_text(db, env):
 
 
 @pytest.mark.asyncio
-async def test_decision_rejects_unlinked_chat(db, env):
+async def test_decision_rejects_chat_outside_allowlist(db, env):
     reply = await try_channel_decision(
-        platform=PLATFORM, agent_id=AGENT_ID, chat_id=OTHER_CHAT, text="approve abc12345"
+        platform=PLATFORM, agent_id=AGENT_ID, chat_id=OUTSIDER_CHAT, text="approve abc12345"
     )
-    assert "not linked" in reply
+    assert "cannot send decisions" in reply
+
+
+@pytest.mark.asyncio
+async def test_decision_allows_any_chat_on_open_channel(db):
+    db.add(
+        ChannelConfig(
+            id="chan-open",
+            platform=PLATFORM,
+            agent_id="open-agent",
+            encrypted_bot_token="x",
+            enabled=True,
+            extra_config=None,  # open channel — no allow-list
+        )
+    )
+    db.add(Agent(id="open-agent", name="Open Agent", enabled=True))
+    await db.commit()
+    reply = await try_channel_decision(
+        platform=PLATFORM, agent_id="open-agent", chat_id="stranger", text="approve deadbeef"
+    )
+    assert "cannot send decisions" not in reply
 
 
 @pytest.mark.asyncio
@@ -417,6 +466,19 @@ async def test_maybe_handle_decision_delivers_reply(db, env):
     assert len(env.delivered) == 1
 
 
+@pytest.mark.asyncio
+async def test_chatid_command_replies_with_chat_id(db, env):
+    for text in ("chatid", "/chatid", "myid"):
+        env.delivered.clear()
+        consumed = await maybe_handle_decision(
+            platform=PLATFORM, agent_id=AGENT_ID, inbound=_Inbound(text)
+        )
+        assert consumed is True
+        assert len(env.delivered) == 1
+        assert CHAT in env.delivered[0].text
+        assert PLATFORM in env.delivered[0].text
+
+
 # --- notify_pending_decision -----------------------------------------------------
 
 
@@ -444,17 +506,18 @@ async def test_notify_pending_decision_posts_to_linked_chat(db, env):
 
 
 @pytest.mark.asyncio
-async def test_notify_pending_decision_skips_unlinked_chat(db, env):
+async def test_notify_pending_decision_skips_undecidable_chat(db, env):
     from agentos.channels.decisions import notify_pending_decision
 
-    # Session chat is OTHER_CHAT — allowed to message but NOT linked for decisions.
-    contact = Contact(id="c2", channel=PLATFORM, bot_id=AGENT_ID, external_user_id=OTHER_CHAT)
+    # Session chat is outside the allow-list — it could never have created a
+    # session in practice, but the gate must still fail closed.
+    contact = Contact(id="c2", channel=PLATFORM, bot_id=AGENT_ID, external_user_id=OUTSIDER_CHAT)
     session = Session(
         id="s2",
         agent_id=AGENT_ID,
         contact_id="c2",
         channel=PLATFORM,
-        external_user_id=OTHER_CHAT,
+        external_user_id=OUTSIDER_CHAT,
     )
     run = Run(
         id="r2",
