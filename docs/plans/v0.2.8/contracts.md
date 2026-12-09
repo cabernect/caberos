@@ -63,9 +63,10 @@ auto-approval behavior, per-agent policy or mandatory gates to enable replies.
 ## D04 - External Effects And Recovery
 
 Confirmation binds exact task/destination/content scope. Task authorization
-and output-delivery authorization are distinct. First slice delivers bounded
-final text, not internal thoughts, transcripts, raw tool output or attachments.
-No new send-message agent tool is required.
+and output-delivery authorization are distinct. The initial slice delivers
+bounded final text; required W6/D06 extends this to explicitly selected files.
+Neither forwards internal thoughts, transcripts or arbitrary raw tool output.
+No generic send-message agent tool is required.
 
 Use durable dispatch identity and ownership so concurrent workers cannot both
 send the same pending attempt. Do not hold a DB transaction across network I/O.
@@ -95,3 +96,24 @@ Entry revocation removes future entry recall/search eligibility, not underlying
 history, triples, notebook revisions or the possibility of later relearning.
 An operator correction must not retain old citations as if they support the
 new claim; record correction attribution and concurrency semantics.
+
+## D06 - Channel Media Is Explicit Scoped File Transfer
+
+Status: planned; implementation choices are gated by W6.1/W6.2.
+See [W6](06-channel-media.md) for tasks and acceptance boundaries.
+
+Inbound media uses existing attachment staging after channel access checks,
+with bounded platform downloads, safe filenames and no implicit content
+injection into prompts. File metadata/content never grants decision authority.
+
+Outbound media uses structured, authorized file selections, not paths scraped
+from model prose. Bind selections to the source run/session and destination;
+validate source containment and pin immutable bytes/hash before sending.
+The selection interface (final-result manifest or mediated capability) must be
+settled before coding. Existing schedules remain text-only unless their file
+content policy is explicitly configured and confirmed.
+
+Apply D01/D04 to each text/file part. Retry uses retained original bytes, never
+another model run or whatever now exists at the old path. Unsupported/expired
+files and uncertain acceptance remain visible. Audit each adapter/direction;
+Telegram photos/documents are required, other platform parity is not assumed.

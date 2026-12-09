@@ -3,8 +3,10 @@
 Status: implemented on `feat/v0.2.8` (uncommitted at time of writing).
 W1 result delivery, W2 channel decision replies, W3 memory/session-learning
 views and the W4.9 hourly updater are coded with unit coverage; integrated
-acceptance (A01-A15), browser verification and release hardening fixtures
+acceptance (A01-A19), browser verification and release hardening fixtures
 remain open. No release is claimed.
+Required scope addition: W6 channel images/files is planned, not implemented;
+the release is not complete until its A16-A19 gates are resolved.
 Baseline: released v0.2.7 (`66c2fb0`).
 Scope: [release plan](../v0.2.8-release-plan.md).
 Shared language: [CONTEXT](../../../CONTEXT.md).
@@ -20,17 +22,20 @@ Verification ledger: [acceptance matrix](acceptance-matrix.md).
    adapter-specific transport; no model interpretation of permission.
 3. Review current memories in Agent Settings > Memory, and recorded session
    learning in existing session details. No separate top-level memory app.
+4. Send Telegram photos/documents to the agent and receive selected images/files
+   back, including explicitly configured scheduled deliverables.
 
 ## Workstreams
 
 | ID | Spec | Dependencies | Acceptance |
 |---|---|---|---|
-| W0 | [Source audit, contracts and fixtures](00-contracts-fixtures.md) | Tagged baseline | Prerequisite for A01-A15 |
+| W0 | [Source audit, contracts and fixtures](00-contracts-fixtures.md) | Tagged baseline | Prerequisite for A01-A19 |
 | W1 | [Scheduled result delivery](01-result-delivery.md) | W0 D01/D02/D04 | A01-A05 |
 | W2 | [Text-based channel HITL](02-channel-hitl.md) | W0 D02/D03 | A06-A09 |
 | W3 | [Agent memory and session learning UI](03-memory-views.md) | W0 D05 | A10-A12 |
 | W4 | [Release and upgrade hardening](04-release-hardening.md) | W0 fixture isolation | A13-A14 |
-| W5 | [Integrated verification and docs](05-integration-release.md) | W1-W4 exits | All; primary A15 |
+| W5 | [Integrated verification and docs](05-integration-release.md) | W1-W4, W6 exits | All; primary A15 |
+| W6 | [Channel images and files](06-channel-media.md) | W0/D06, W1/D04 | A16-A19 |
 
 ## Build Order
 
@@ -43,7 +48,10 @@ Verification ledger: [acceptance matrix](acceptance-matrix.md).
    A future adapter uses the same protocol; unsupported transport is explicit.
 4. W3 adds current-state and per-session views, preserving scope and provenance.
    W4 can proceed independently after isolation/fixture requirements settle.
-5. W5 validates the exact integrated candidate and updates both user-doc locales.
+5. W6 audits adapter support, then implements Telegram media ingress/egress and
+   scheduled file delivery with explicit selection and durable part receipts.
+6. W5 validates the exact integrated candidate including W6, and updates both
+   user-doc locales.
 
 W3 is secondary scope, not silently optional work: if it grows beyond focused
 views, record an explicit deferral in the release plan and matrix.

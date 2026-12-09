@@ -38,7 +38,7 @@ proposal-review/approval pipeline are removed/deferred, not current W2 gates.
 - `docs/plans/v0.2-release-plan.md` — release boundary, invariants, and deferred items.
 - `docs/plans/v0.2.1-release-plan.md` — v0.2.1 scope; workstreams and evidence live under `docs/plans/v0.2.1/`.
 - `docs/plans/v0.2.8-release-plan.md` — next release direction, detailed examples, proposed delivery/decision/memory contracts, acceptance checks and open W0 decisions; not shipped behavior.
-- `docs/plans/v0.2.8/README.md` — executable work breakdown W0-W5, shared contracts and evidence matrix; unchecked tasks are not implementation evidence.
+- `docs/plans/v0.2.8/README.md` — executable work breakdown W0-W6, shared contracts and evidence matrix; unchecked tasks are not implementation evidence. W6 channel media (Telegram photo/document receive/send and explicit scheduled files) is required planned scope, not shipped support.
 - `docs/plans/v0.2.7-release-plan.md` — historical interaction direction and acceptance gates; consult code and evidence for implemented behavior.
 - `docs/plans/v0.2.7/README.md` — detailed W0-W6 specs, shared decision/policy/scheduling contracts and acceptance matrix. Agent creation and workflows are deferred; reuse existing mediation rather than a new proposal engine.
 - `docs/plans/v0.2.6-release-plan.md` — historical room scope; use code and acceptance records for shipped behavior.

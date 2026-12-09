@@ -21,6 +21,10 @@ Evidence uses the [W5 format](05-integration-release.md#evidence-format).
 | A13 | Bump/check rejects version/lock drift | W4.1-W4.3 | Temp fixtures: successful bump, stale/missing/malformed lock, absent tool. | Planned |
 | A14 | Genuine baseline upgrades without egress | W4.4-W4.8 | Tagged fixture, WAL snapshot, state invariants and packaged reads. | Planned |
 | A15 | Integrated UX and docs match candidate | W4.9, W5.1-W5.9 | Full stories, hourly desktop update checks with startup/web behavior preserved, EN/VI docs, source/website/package gates and artifact checks. | Planned |
+| A16 | Telegram media enters normal attachment handling | W6.1-W6.3/W6.7 | Photo/document, caption/file-only, duplicate events, history metadata and scoped tool access using fake downloads. | Planned |
+| A17 | Selected deliverables reach authorized destinations | W6.2/W6.4-W6.5 | Telegram photo/document upload, interactive reply and explicitly confirmed scheduled files; no incidental workspace uploads. | Planned |
+| A18 | Media transport boundaries and limits hold | W6.1-W6.3/W6.6-W6.8 | Denied chat causes no download; SSRF/redirect/path/size/token tests; explicit adapter support matrix and unsupported-media errors. | Planned |
+| A19 | File delivery recovery preserves output identity | W6.2/W6.5/W6.7 | Multipart partial/uncertain sends, concurrent dispatch, restart, changed/deleted source, expired snapshot and resend without model/tool rerun. | Planned |
 
 For each row, append evidence links and candidate identity when run. Allowed
 states: planned, in progress, pass, fail, blocked, explicitly deferred. Never

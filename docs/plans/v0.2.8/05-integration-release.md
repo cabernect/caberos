@@ -1,6 +1,7 @@
 # W5 - Integration, Documentation And Release Readiness
 
-Status: planned. Depends on W1-W4 exits. Owns A15 and integrated A01-A14.
+Status: planned. Depends on W1-W4 and W6 exits. Owns A15 and integrated
+A01-A14/A16-A19.
 
 ## Tasks
 
@@ -28,6 +29,11 @@ Status: planned. Depends on W1-W4 exits. Owns A15 and integrated A01-A14.
 - [ ] W5.9 Only after operator approval: version/lock bump, commit/PR,
   candidate checks, merge/tag/publication and verify release workflow/artifacts.
   A green tag push is not proof the release artifacts finished building.
+- [ ] W5.10 Media story: Telegram photo/document input through normal attachment
+  handling, selected generated output returned to its originating chat, then
+  explicitly configured scheduled file delivery. Use fake transport/model;
+  verify partial failure, uncertainty and resend of identical retained bytes.
+  Record per-adapter support and operator-run live-check limitations.
 - [x] W5.11 Focused EN/VI landing-page polish: playable hero with three sample
   tasks, allow/deny outcomes, an accessible sample viewer and shared scroll/
   activity surfaces. Outdated screenshots are removed; the original product
