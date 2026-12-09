@@ -565,6 +565,188 @@ async def list_sessions(
     return sessions
 
 
+@router.get("/{agent_id}/sessions/{session_id}/learning")
+async def get_session_learning(
+    agent_id: str,
+    session_id: str,
+    operator: Operator = Depends(require_operator),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Session-learning projection (v0.2.8/W3, contract D05).
+
+    What THIS session's close recorded — summary, persisted outcome receipt,
+    and the durable entries its user messages are cited by — never "all
+    memory the agent currently sees". Attribution uses explicit
+    source-message evidence; an entry cited by several sessions appears in
+    each of their projections with its full ``cited_session_ids``.
+
+    ``learning_state`` vocabulary: ``pending_close`` (open — learning runs at
+    close), ``still_learning`` (close in flight), ``completed``,
+    ``no_changes`` (learning ran, persisted nothing), ``failed`` (last close
+    attempt errored — session stays open for retry), ``not_recorded``
+    (closed before receipts existed).
+    """
+    import json as _j
+
+    from ..memory.episodic import TERMINAL_RUN_STATUSES, closing_session_ids
+    from ..models.memory import MemoryEntry
+    from ..models.model_call import ModelCall
+
+    session = await db.scalar(
+        select(Session).where(Session.id == session_id, Session.agent_id == agent_id)
+    )
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    receipt = None
+    if session.learning_receipt:
+        try:
+            receipt = _j.loads(session.learning_receipt)
+        except (TypeError, ValueError):
+            receipt = None
+
+    # A failed close leaves the session open for retry — the failed receipt
+    # is the honest signal and must win over the generic "pending close".
+    if receipt and receipt.get("status") == "failed":
+        state = "failed"
+    elif not session.closed:
+        state = "still_learning" if session_id in closing_session_ids() else "pending_close"
+    elif session.summary is None:
+        state = "not_recorded"
+    elif (
+        receipt
+        and receipt.get("status") == "completed"
+        and not receipt.get("saved")
+        and not receipt.get("core_updated")
+    ):
+        state = "no_changes"
+    else:
+        state = "completed"
+
+    # Contributed entries: durable entries whose source_refs cite this
+    # session's user messages. Cites only ever reference user messages
+    # (enforced at extraction), so the citation set is user-role messages on
+    # terminal non-test non-reflection runs — the same evidence the learner
+    # saw.
+    user_msg_ids = set(
+        await db.scalars(
+            select(Message.id)
+            .join(Run, Message.run_id == Run.id)
+            .where(
+                Run.session_id == session.id,
+                Run.agent_id == agent_id,
+                Run.contact_id == session.contact_id,
+                Run.is_test.is_(False),
+                Run.trigger != "reflection",
+                Run.status.in_(TERMINAL_RUN_STATUSES),
+                Message.subagent_id.is_(None),
+                Message.role == "user",
+            )
+        )
+    )
+    contributions: list[dict] = []
+    if user_msg_ids:
+        entries = list(
+            (
+                await db.execute(
+                    select(MemoryEntry)
+                    .where(
+                        MemoryEntry.agent_id == agent_id,
+                        MemoryEntry.contact_id == session.contact_id,
+                    )
+                    .order_by(MemoryEntry.created_at.desc(), MemoryEntry.id)
+                    .limit(500)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        contributing = []
+        for e in entries:
+            refs = [r for r in _j.loads(e.source_refs or "[]") if isinstance(r, str)]
+            if user_msg_ids.intersection(refs):
+                contributing.append((e, refs))
+            if len(contributing) >= 100:
+                break
+        # Resolve every cited message → session in one query so each
+        # contribution shows ALL sessions it belongs to, not just this one.
+        all_cited: set[str] = set()
+        for _, refs in contributing:
+            all_cited.update(refs)
+        msg_to_session: dict[str, str] = {}
+        if all_cited:
+            msg_to_session = {
+                mid: sid
+                for mid, sid in (
+                    await db.execute(
+                        select(Message.id, Run.session_id)
+                        .join(Run, Message.run_id == Run.id)
+                        .where(Message.id.in_(all_cited))
+                    )
+                ).all()
+            }
+        for e, refs in contributing:
+            contributions.append(
+                {
+                    "id": e.id,
+                    "key": e.key,
+                    "value": e.value[:500],
+                    "value_truncated": len(e.value) > 500,
+                    "tags": _j.loads(e.tags or "[]"),
+                    "revoked_at": str(e.revoked_at) if e.revoked_at else None,
+                    "revision": e.revision,
+                    "corrected_at": str(e.corrected_at) if e.corrected_at else None,
+                    "cited_session_ids": sorted(
+                        {msg_to_session[r] for r in refs if r in msg_to_session}
+                    )[:20],
+                }
+            )
+
+    # Learning receipts — the model calls the close itself made, for
+    # trace drill-down (never reconstructed from timestamps).
+    receipt_rows = list(
+        (
+            await db.execute(
+                select(ModelCall)
+                .where(
+                    ModelCall.session_id == session.id,
+                    ModelCall.agent_id == agent_id,
+                )
+                .order_by(ModelCall.created_at.desc(), ModelCall.id)
+                .limit(20)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    receipts = [
+        {
+            "id": c.id,
+            "run_id": c.run_id,
+            "purpose": c.purpose,
+            "operation": (c.detail or {}).get("operation"),
+            "status": c.status,
+            "error": c.error,
+            "latency_ms": c.latency_ms,
+            "created_at": _iso_utc(c.created_at),
+        }
+        for c in receipt_rows
+        if c.purpose == "session_summary" or (c.detail or {}).get("operation") == "memory_extract"
+    ][:10]
+
+    return {
+        "session_id": session.id,
+        "agent_id": agent_id,
+        "closed": session.closed,
+        "learning_state": state,
+        "summary": session.summary,
+        "receipt": receipt,
+        "contributions": contributions,
+        "contributions_truncated": len(contributions) >= 100,
+        "receipts": receipts,
+    }
+
+
 @router.get("/{agent_id}/session-activity/stream")
 async def session_activity_stream(
     agent_id: str,

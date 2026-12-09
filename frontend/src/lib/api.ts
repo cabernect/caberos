@@ -46,6 +46,7 @@ import type {
   SchedulerAlert,
   SessionActivityEvent,
   SessionInfo,
+  SessionLearning,
   Skill,
   SkillDetail,
   SkillImportResult,
@@ -640,8 +641,25 @@ export const api = {
       `/api/agents/${id}/memory/cleanup`,
       { method: "POST" }
     ),
-  listMemoryEntries: (id: string) =>
-    request<MemoryEntry[]>(`/api/agents/${id}/memory/entries`),
+  listMemoryEntries: (
+    id: string,
+    opts?: { status?: string; contact_id?: string; limit?: number; offset?: number }
+  ) => {
+    const params = new URLSearchParams();
+    if (opts?.status) params.set("status", opts.status);
+    if (opts?.contact_id) params.set("contact_id", opts.contact_id);
+    if (opts?.limit != null) params.set("limit", String(opts.limit));
+    if (opts?.offset != null) params.set("offset", String(opts.offset));
+    const qs = params.toString();
+    return request<MemoryEntry[]>(
+      `/api/agents/${id}/memory/entries${qs ? `?${qs}` : ""}`
+    );
+  },
+  correctMemoryEntry: (id: string, entryId: string, value: string, expectedRevision: number) =>
+    request<MemoryEntry>(`/api/agents/${id}/memory/entries/${entryId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ value, expected_revision: expectedRevision }),
+    }),
   undoMemoryEntry: (id: string, entryId: string) =>
     request<{ ok: boolean; id: string; revoked_at: string }>(
       `/api/agents/${id}/memory/entries/${entryId}/undo`,
@@ -1103,6 +1121,8 @@ export const api = {
   // Sessions
   listSessions: (agentId: string) =>
     request<SessionInfo[]>(`/api/chat/${agentId}/sessions`),
+  getSessionLearning: (agentId: string, sessionId: string) =>
+    request<SessionLearning>(`/api/chat/${agentId}/sessions/${sessionId}/learning`),
   createSession: (agentId: string, title?: string) =>
     request<{ id: string; title: string; status: string; workspace_path?: string | null }>(
       `/api/chat/${agentId}/sessions`,

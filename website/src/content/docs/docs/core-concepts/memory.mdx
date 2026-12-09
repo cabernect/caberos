@@ -159,8 +159,10 @@ Document contents are not added to every prompt. Only retrieved excerpts or insp
 ## Review and deletion
 
 - Edit `MEMORY.md` from the agent’s Memory settings.
-- The Memory tab also lists **learned entries** — durable facts the agent stored from conversations, with their tags. **Forget** soft-revokes an entry: it leaves future recall but stays on record as provenance. Forgetting does not erase the original conversation or notebook revisions.
-- A closed session shows **what it learned** — the summary recorded at close time. Sessions that are still open, or closed before this view existed, show nothing rather than a reconstructed guess.
+- The Memory tab lists **learned entries** — durable facts the agent stored from conversations. Filter by status (**active**, **revoked**, or **all**) and page through long lists. Each entry shows its tags, creation date, and how many sessions have cited it.
+- **Correct** edits an entry's value and requires the entry's current revision, so a stale edit fails instead of silently overwriting a newer one. Corrections keep provenance: the entry records who corrected it and when, and clears its extraction-time source references because the new value no longer came from those messages.
+- **Forget** soft-revokes an entry: it leaves future recall but stays on record as provenance, and revoking an already-revoked entry returns its original revocation time instead of a new one. Forgetting does not erase the original conversation or notebook revisions.
+- A closed session shows a **Session learning** card with an explicit state: `completed` (with the close-time summary), `no_changes` (learning ran but kept nothing new), `failed` (the close attempt errored and will retry), or `not_recorded` (closed before receipts existed). **Details** expands to show the memory entries the session contributed — including ones later corrected or forgotten — plus the model-call receipts that recorded the learning steps.
 - Inspect and remove documents from the Knowledge Vault.
 - Use agent memory APIs to inspect triples or clear an agent/contact memory scope.
 - Deleting a conversation removes its messages and associated run data according to the local database operations.

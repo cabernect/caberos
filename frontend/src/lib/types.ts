@@ -668,8 +668,50 @@ export interface MemoryEntry {
   value: string;
   tags: string[];
   source_refs: string[];
+  run_id: string | null;
   revoked_at: string | null;
+  revision: number;
+  corrected_by: string | null;
+  corrected_at: string | null;
   created_at: string;
+  /** Sessions whose user messages cite this entry — not exclusive ownership. */
+  cited_session_ids?: string[];
+}
+
+export interface SessionLearningContribution {
+  id: string;
+  key: string;
+  value: string;
+  value_truncated: boolean;
+  tags: string[];
+  revoked_at: string | null;
+  revision: number;
+  corrected_at: string | null;
+  cited_session_ids: string[];
+}
+
+export interface SessionLearningReceipt {
+  id: string;
+  run_id: string | null;
+  purpose: string;
+  operation: string | null;
+  status: string;
+  error: string | null;
+  latency_ms: number;
+  created_at: string;
+}
+
+export interface SessionLearning {
+  session_id: string;
+  agent_id: string;
+  closed: boolean;
+  /** pending_close | still_learning | completed | no_changes | failed | not_recorded */
+  learning_state: string;
+  summary: string | null;
+  receipt: Record<string, unknown> | null;
+  contributions: SessionLearningContribution[];
+  contributions_truncated: boolean;
+  receipts: SessionLearningReceipt[];
 }
 
 export interface SessionInfo {

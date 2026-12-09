@@ -19,25 +19,25 @@ status rather than rewriting what happened last week.
 
 ## Tasks
 
-- [ ] W3.1 Audit/extend existing notebook/revision and entry-list/undo API
+- [x] W3.1 Audit/extend existing notebook/revision and entry-list/undo API
   contracts. Add pagination/filtering needed beyond the current capped listing.
   Distinguish durable entries, scratch and revoked entries; do not label all
   listed rows as currently recalled facts.
-- [ ] W3.2 Add agent/contact and active/revoked filters, bounded readable values
+- [x] W3.2 Add agent/contact and active/revoked filters, bounded readable values
   and explicit provenance states. Verify source links belong to the selected
   agent/contact. Agent-wide notebook scope must remain visibly different.
-- [ ] W3.3 Reuse notebook hash/conflict handling. For durable corrections choose
+- [x] W3.3 Reuse notebook hash/conflict handling. For durable corrections choose
   an audited edit or supersede contract in W0, with optimistic concurrency,
   operator attribution and truthful citations. Revoke is idempotent and excludes
   future recall/search, not a hard erase of every related source.
-- [ ] W3.4 Build a bounded session-learning read projection using recorded
+- [x] W3.4 Build a bounded session-learning read projection using recorded
   source_refs, revisions, summaries and extraction/persistence receipts.
   Add minimal future provenance if needed; never infer missing historical
   writes solely from timestamps or extraction text.
-- [ ] W3.5 Render learning/not-yet-closed, completed-no-change, partial/failed
+- [x] W3.5 Render learning/not-yet-closed, completed-no-change, partial/failed
   and legacy-not-recorded states distinctly. Session-close learning is
   background work; completed chat does not prove learning already finished.
-- [ ] W3.6 Connect session contributions to current memory records and existing
+- [x] W3.6 Connect session contributions to current memory records and existing
   trace evidence. Missing/deleted sources show an honest limitation. No raw
   secret-bearing extraction payloads or unbounded transcript duplication.
 

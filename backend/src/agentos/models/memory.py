@@ -27,6 +27,12 @@ class MemoryEntry(Base, IdMixin, TimestampMixin):
     source_refs: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     # Operator undo — soft-revocation timestamp; revoked rows never recall.
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Operator correction contract (v0.2.8/W3): optimistic-concurrency counter
+    # plus attribution. A correction replaces the value, clears source_refs
+    # (old citations must not support the new claim), and bumps revision.
+    revision: Mapped[int] = mapped_column(default=1, nullable=False)
+    corrected_by: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    corrected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class MemoryTriple(Base, IdMixin, TimestampMixin):

@@ -151,6 +151,11 @@ class PostgresBackend(DatabaseBackend):
             # v0.2.8 scheduled result delivery — NULL = local-only.
             ("schedule_occurrences", "delivery_status", "VARCHAR(20)"),
             ("schedule_occurrences", "delivery_error", "TEXT"),
+            # v0.2.8/W3 memory views — correction contract + learning receipt.
+            ("memory_entries", "revision", "INTEGER NOT NULL DEFAULT 1"),
+            ("memory_entries", "corrected_by", "VARCHAR(36)"),
+            ("memory_entries", "corrected_at", "TIMESTAMPTZ"),
+            ("sessions", "learning_receipt", "TEXT"),
         ]
         for table, column, col_type in patches:
             if not await self.column_exists(conn, table, column):
@@ -298,6 +303,7 @@ class PostgresBackend(DatabaseBackend):
             "TEXT NOT NULL DEFAULT '{}'",
             "TEXT DEFAULT '[]'",
             "INTEGER NOT NULL DEFAULT 0",
+            "INTEGER NOT NULL DEFAULT 1",
             "VARCHAR(20) NOT NULL DEFAULT 'na'",
             "VARCHAR(10) NOT NULL DEFAULT 'chunk'",
         }:

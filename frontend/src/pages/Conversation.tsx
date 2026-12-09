@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useCallback } fr
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { PanelLeft, PanelRight, Plus, Search, Globe, FileText, CalendarClock, Sparkles, AlertCircle, Paperclip, Loader2, MessageSquare } from "lucide-react";
 import { api, ApiError, type PreviewSource } from "@/lib/api";
-import type { Agent, Citation, Provider, SessionInfo } from "@/lib/types";
+import type { Agent, Citation, Provider, SessionInfo, SessionLearning } from "@/lib/types";
 import { WorkspacePanel } from "@/components/WorkspacePanel";
 import { type SelectedModel } from "@/components/ModelPicker";
 
@@ -53,6 +53,8 @@ export function Conversation() {
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [learnedDismissedFor, setLearnedDismissedFor] = useState<string | null>(null);
+  const [sessionLearning, setSessionLearning] = useState<SessionLearning | null>(null);
+  const [learningExpanded, setLearningExpanded] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [streaming, setStreaming] = useState<StreamingResponse | null>(null);
@@ -1476,6 +1478,21 @@ export function Conversation() {
 
   // Session timer — shows elapsed time since session started
   const activeSession = sessions.find((s) => s.id === activeSessionId);
+
+  // Session-learning projection — fetched for closed sessions (or any
+  // session carrying a summary). Open sessions learn at close; the card
+  // still renders for them so "pending" is visible, not silent.
+  const learningAgentId = agent?.id;
+  const learningSessionId = activeSession?.id;
+  useEffect(() => {
+    setSessionLearning(null);
+    setLearningExpanded(false);
+    if (!learningAgentId || !learningSessionId) return;
+    api.getSessionLearning(learningAgentId, learningSessionId)
+      .then(setSessionLearning)
+      .catch(() => setSessionLearning(null));
+  }, [learningAgentId, learningSessionId]);
+
   const [sessionElapsed, setSessionElapsed] = useState("");
   useEffect(() => {
     if (!activeSession?.started_at) {
@@ -1846,22 +1863,154 @@ export function Conversation() {
             YOLO mode is on — tools run without approval
           </div>
         )}
-        {activeSession?.summary && learnedDismissedFor !== activeSession.id && (
+        {sessionLearning &&
+          sessionLearning.learning_state !== "pending_close" &&
+          learnedDismissedFor !== sessionLearning.session_id && (
           <div className="border-b border-line bg-surface px-5 py-2.5">
-            <div className="mx-auto flex max-w-[672px] items-start gap-2">
-              <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-faint" />
-              <p className="flex-1 text-[12px] leading-[1.5] text-ink-muted">
-                <span className="font-medium text-ink-2">
-                  What this session learned:{" "}
-                </span>
-                {activeSession.summary}
-              </p>
-              <button
-                onClick={() => setLearnedDismissedFor(activeSession.id)}
-                className="shrink-0 cursor-pointer border-none bg-transparent text-[11px] font-medium text-ink-faint hover:text-ink"
-              >
-                Dismiss
-              </button>
+            <div className="mx-auto max-w-[672px]">
+              <div className="flex items-start gap-2">
+                <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-faint" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-[12px] font-medium text-ink-2">
+                      Session learning
+                    </p>
+                    <span
+                      className={`rounded-full px-1.5 py-px text-[10px] font-medium ${
+                        sessionLearning.learning_state === "completed"
+                          ? "bg-accent-tint text-accent"
+                          : sessionLearning.learning_state === "failed"
+                            ? "bg-[rgba(239,68,68,0.1)] text-[var(--danger)]"
+                            : "bg-sunken text-ink-3"
+                      }`}
+                    >
+                      {sessionLearning.learning_state === "still_learning"
+                        ? "learning…"
+                        : sessionLearning.learning_state === "no_changes"
+                          ? "no changes"
+                          : sessionLearning.learning_state === "not_recorded"
+                            ? "not recorded"
+                            : sessionLearning.learning_state}
+                    </span>
+                    {(sessionLearning.contributions.length > 0 ||
+                      sessionLearning.receipts.length > 0) && (
+                      <button
+                        onClick={() => setLearningExpanded((v) => !v)}
+                        className="cursor-pointer border-none bg-transparent text-[11px] font-medium text-accent hover:underline"
+                      >
+                        {learningExpanded ? "Hide details" : "Details"}
+                      </button>
+                    )}
+                  </div>
+                  {sessionLearning.summary && (
+                    <p className="mt-0.5 text-[12px] leading-[1.5] text-ink-muted">
+                      {sessionLearning.summary}
+                    </p>
+                  )}
+                  {!sessionLearning.summary &&
+                    sessionLearning.learning_state === "no_changes" && (
+                      <p className="mt-0.5 text-[12px] leading-[1.5] text-ink-muted">
+                        The session closed and the learner found nothing new to
+                        keep.
+                      </p>
+                    )}
+                  {sessionLearning.learning_state === "failed" && (
+                    <p className="mt-0.5 text-[12px] leading-[1.5] text-ink-muted">
+                      The last learning attempt failed
+                      {typeof sessionLearning.receipt?.stage === "string"
+                        ? ` at the ${String(sessionLearning.receipt.stage)} step`
+                        : ""}
+                      {" "}— the session stays open and will retry on a later
+                      sweep.
+                    </p>
+                  )}
+                  {sessionLearning.learning_state === "not_recorded" && (
+                    <p className="mt-0.5 text-[12px] leading-[1.5] text-ink-muted">
+                      This session closed before learning receipts existed — its
+                      contributions can't be reconstructed.
+                    </p>
+                  )}
+                  {learningExpanded && (
+                    <div className="mt-2 space-y-2">
+                      {sessionLearning.contributions.length > 0 && (
+                        <div>
+                          <p className="text-[11px] font-medium uppercase tracking-wide text-ink-3">
+                            Contributed entries
+                          </p>
+                          <div className="mt-1 space-y-1">
+                            {sessionLearning.contributions.map((c) => (
+                              <div
+                                key={c.id}
+                                className="rounded-md border px-2.5 py-1.5"
+                                style={{
+                                  borderColor: "var(--border)",
+                                  background: "var(--ground)",
+                                }}
+                              >
+                                <p className="text-[12px] font-medium text-ink">
+                                  {c.key}
+                                  {c.revoked_at && (
+                                    <span className="ml-1.5 text-[10px] font-normal uppercase text-ink-3">
+                                      forgotten
+                                    </span>
+                                  )}
+                                  {c.corrected_at && !c.revoked_at && (
+                                    <span className="ml-1.5 text-[10px] font-normal uppercase text-ink-3">
+                                      corrected
+                                    </span>
+                                  )}
+                                </p>
+                                <p className="text-[12px] text-ink-2">
+                                  {c.value}
+                                  {c.value_truncated && "…"}
+                                </p>
+                                {c.cited_session_ids.length > 1 && (
+                                  <p className="mt-0.5 text-[10px] text-ink-3">
+                                    Also cited by {c.cited_session_ids.length - 1}{" "}
+                                    other session
+                                    {c.cited_session_ids.length - 1 === 1 ? "" : "s"}
+                                  </p>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                          {sessionLearning.contributions_truncated && (
+                            <p className="mt-1 text-[10px] text-ink-3">
+                              Showing the first 100 contributions.
+                            </p>
+                          )}
+                        </div>
+                      )}
+                      {sessionLearning.receipts.length > 0 && (
+                        <div>
+                          <p className="text-[11px] font-medium uppercase tracking-wide text-ink-3">
+                            Learning receipts
+                          </p>
+                          <div className="mt-1 space-y-0.5">
+                            {sessionLearning.receipts.map((r) => (
+                              <p
+                                key={r.id}
+                                className="font-mono text-[10px] text-ink-3"
+                                title={r.error ?? undefined}
+                              >
+                                {r.operation ?? r.purpose} · {r.status}
+                                {r.error ? ` — ${r.error}` : ""} ·{" "}
+                                {new Date(r.created_at).toLocaleString()}
+                              </p>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+                <button
+                  onClick={() => setLearnedDismissedFor(sessionLearning.session_id)}
+                  className="shrink-0 cursor-pointer border-none bg-transparent text-[11px] font-medium text-ink-faint hover:text-ink"
+                >
+                  Dismiss
+                </button>
+              </div>
             </div>
           </div>
         )}
