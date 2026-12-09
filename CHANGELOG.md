@@ -29,7 +29,7 @@ versions.
   revisions are kept), and closed sessions show what they taught the agent.
 - Desktop update checks now poll hourly instead of every four hours.
 
-## [0.2.7] — 2026-12-04 "Agent Interaction & Continuity"
+## [0.2.7] — 2026-12-07 "Agent Interaction & Continuity"
 
 ### Added
 

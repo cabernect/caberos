@@ -33,7 +33,7 @@ Adding a new integration (Notion, GitHub, Slack) is a new capability, not a new 
 
 ## v0.2.7 — Agent Interaction & Continuity
 
-*Released 2026-12-04. See the
+*Released 2026-12-07. See the
 [changelog](CHANGELOG.md) and the
 [v0.2.7 plan](docs/plans/v0.2.7-release-plan.md) for scope and evidence.*
 
