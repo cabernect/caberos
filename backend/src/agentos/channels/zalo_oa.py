@@ -265,7 +265,7 @@ class ZaloOAChannel(Channel):
                         "parts": parts,
                     }
             except Exception as e:
-                log.error("Zalo OA deliver failed: %s", e)
+                log.error("Zalo OA deliver failed: %r", e)
                 parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
                 return {
                     "success": False,
@@ -337,7 +337,7 @@ class ZaloOAChannel(Channel):
                 },
             )
         except Exception as e:
-            log.error("Zalo OA file send failed (%s): %s", filename, e)
+            log.error("Zalo OA file send failed (%s): %r", filename, e)
             return self._file_part(f, filename, "uncertain", type(e).__name__)
 
         if resp.get("error") == 0 or resp.get("error") is None:

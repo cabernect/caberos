@@ -299,7 +299,7 @@ class TelegramChannel(Channel):
                         "parts": parts,
                     }
             except Exception as e:
-                log.error("Telegram deliver failed: %s", e)
+                log.error("Telegram deliver failed: %r", e)
                 parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
                 return {
                     "success": False,
@@ -338,7 +338,7 @@ class TelegramChannel(Channel):
                 f.data,
             )
         except Exception as e:
-            log.error("Telegram file send failed (%s): %s", filename, e)
+            log.error("Telegram file send failed (%s): %r", filename, e)
             return {
                 "kind": "file",
                 "file_id": f.id,

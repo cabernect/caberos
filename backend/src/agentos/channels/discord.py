@@ -228,7 +228,7 @@ class DiscordChannel(Channel):
                 last_message_id = resp.get("id")
                 parts.append({"kind": "text", "status": "sent", "message_id": last_message_id})
             except Exception as e:
-                log.error("Discord deliver failed: %s", e)
+                log.error("Discord deliver failed: %r", e)
                 parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
                 return {
                     "success": False,
@@ -270,7 +270,7 @@ class DiscordChannel(Channel):
                 f.data,
             )
         except Exception as e:
-            log.error("Discord file send failed (%s): %s", filename, e)
+            log.error("Discord file send failed (%s): %r", filename, e)
             return {
                 "kind": "file",
                 "file_id": f.id,

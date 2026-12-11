@@ -280,7 +280,7 @@ class ZaloBotChannel(Channel):
                     )
                 parts.append({"kind": "text", "status": "sent", "message_id": last_message_id})
             except Exception as e:
-                log.error("Zalo Bot deliver failed: %s", e)
+                log.error("Zalo Bot deliver failed: %r", e)
                 parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
                 return {
                     "success": False,
@@ -318,7 +318,7 @@ class ZaloBotChannel(Channel):
                 method, fields, file_field, filename, mime or None, f.data
             )
         except Exception as e:
-            log.error("Zalo Bot file send failed (%s): %s", filename, e)
+            log.error("Zalo Bot file send failed (%s): %r", filename, e)
             return {
                 "kind": "file",
                 "file_id": f.id,
@@ -465,7 +465,7 @@ class ZaloBotChannel(Channel):
                 log.info("Zalo Bot poll loop cancelled for agent %s", self.agent_id)
                 raise
             except Exception as e:
-                log.error("Zalo Bot poll loop error: %s", e)
+                log.error("Zalo Bot poll loop error: %r", e)
                 await asyncio.sleep(error_backoff)
                 error_backoff = min(error_backoff * 2, 300)  # cap at 5 min
 
