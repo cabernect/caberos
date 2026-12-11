@@ -2374,6 +2374,15 @@ export function Conversation() {
                 <span>
                   This is a {channelName} conversation — messages are received and replied to from {channelName}.
                 </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCompact()}
+                  disabled={compacting}
+                  title="Compress this session's context — spends a small summarization call"
+                  className="rounded-[8px] border border-line px-2.5 py-1 text-[12px] font-medium text-ink-2 transition-colors hover:bg-sunken disabled:opacity-50"
+                >
+                  {compacting ? "Compacting…" : "Compact context"}
+                </button>
               </div>
             );
           }
