@@ -19,14 +19,32 @@ versions.
   `sent`/`failed`/`uncertain` recorded on the occurrence and a resend action
   that never reruns the work. The destination must be an enabled channel
   owned by the same agent whose allow-list already contains the chat.
-- Text-based HITL on channels: chats explicitly linked for decisions receive
-  pending approval/question prompts and can reply `approve <ref>`,
-  `reject <ref>` or `answer <ref> …`. Replies resolve through the same
-  decision lifecycle as the dashboard — the first valid response wins across
-  surfaces, and channel approvals cannot create session grants.
+- Channel media both ways: all four adapters (Telegram, Discord, Zalo Bot,
+  Zalo OA) receive supported media into the agent workspace like dashboard
+  uploads — downloads happen only after the chat passes the allow-list,
+  oversized/unsupported media gets a visible reply, and media captions never
+  trigger `chatid` or decision commands. Outbound files go through the new
+  opt-in `channel_send_file` capability: the agent selects a workspace file,
+  CaberOS snapshots the bytes with a SHA-256 hash, and delivery attaches
+  per-part receipts (`sent`/`failed`/`uncertain`) to the run or schedule
+  occurrence. Schedules opt in via `file_policy: "selected"` on the result
+  destination; resends reuse the retained snapshot bytes.
+- Text-based HITL on channels: whoever may message the bot may decide —
+  decision authority follows the channel's allowed-senders policy. Pending
+  approval/question prompts are posted to the chat and can be resolved with
+  `approve <ref>`, `reject <ref>` or `answer <ref> …` on any channel that
+  receives text. Replies resolve through the same decision lifecycle as the
+  dashboard — the first valid response wins across surfaces, and channel
+  approvals cannot create session grants.
 - Memory visibility: Agent Settings → Memory lists learned durable entries
-  with a forget action (soft-revoke; original conversations and notebook
-  revisions are kept), and closed sessions show what they taught the agent.
+  with correct (revision-checked) and forget (soft-revoke) actions —
+  original conversations and notebook revisions are kept — and closed
+  sessions show what they taught the agent.
+- Spend and trace totals now reconcile to the model-call ledger:
+  Overview, Spend (agent and platform scopes), per-run costs and the new
+  session-learning spend bucket all read the same accounting, including
+  media, compaction and session-close calls that run totals previously
+  dropped.
 - Desktop update checks now poll hourly instead of every four hours.
 
 ## [0.2.7] — 2026-12-07 "Agent Interaction & Continuity"
