@@ -89,8 +89,8 @@ select = ["E", "F", "I", "UP"]
 "src/agentos/skills/loader.py" = ["E501"]
 
 [tool.uv]
-# litellm caps filelock<4.0; 4.2.1+ carries the local-lock race/symlink fixes.
-override-dependencies = ["filelock>=4.2.1"]
+# litellm caps filelock<4.0; 4.5.0 clears the Dependabot lock-file advisories.
+override-dependencies = ["filelock>=4.5.0"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
