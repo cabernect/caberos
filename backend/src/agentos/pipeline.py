@@ -293,6 +293,11 @@ class Attachment:
     filename: str = ""  # original filename (for display + audit)
     base64_encoded: bool = False
     room_file_id: str | None = None
+    # Platform download reference (v0.2.8/W6) — set by channel adapters that
+    # defer byte download until after the inbound access check. The owning
+    # channel resolves it via materialize_attachments(); pipelines never
+    # interpret it.
+    remote: dict[str, Any] | None = None
 
 
 def _dedupe_attachment_target(workspace_path: str, filename: str, index: int) -> str:
@@ -401,6 +406,10 @@ class InboundMessage:
     skill: str | None = None  # slash command: /skillname → auto-load this skill into context
     # W8: {schedule_id, revision_id, occurrence_id, auto_approve, max_cost}
     schedule_context: dict | None = None
+    # Channel-level reply that skips the agent run entirely (v0.2.8/W6) —
+    # e.g. "this platform can't receive photos yet". Channels deliver it
+    # themselves after the access check; the pipeline never sees it.
+    notice: str | None = None
 
 
 # Ensure capabilities are registered
@@ -770,6 +779,7 @@ class Pipeline:
                 # W8: schedule context — pre-approved capability scope (inside
                 # the agent ceiling) and an optional per-run cost limit.
                 _sched_ctx = message.schedule_context or {}
+                syscall_handler._schedule_context = _sched_ctx or None
                 if _sched_ctx:
                     syscall_handler._schedule_auto_approve = set(
                         _sched_ctx.get("auto_approve") or []

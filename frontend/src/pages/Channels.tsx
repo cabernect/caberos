@@ -236,6 +236,15 @@ export function Channels() {
     }
   };
 
+  const handleApprovalPolicyChange = async (ch: ChannelInfo, policy: string) => {
+    try {
+      await api.updateChannel(ch.id, { approval_policy: policy });
+      await fetchData();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to update approval policy");
+    }
+  };
+
   const handleAddChatId = async (ch: ChannelInfo) => {
     const id = (chatIdDraft[ch.id] || "").trim();
     if (!id) return;
@@ -441,11 +450,25 @@ export function Channels() {
                           ]}
                           onChange={(v) => handlePolicyChange(ch, v)}
                         />
+                        <FieldSelect
+                          label="Approval policy"
+                          value={ch.approval_policy ?? "deny"}
+                          options={[
+                            { value: "auto_approve", label: "Auto-approve" },
+                            { value: "operator", label: "Ask operator" },
+                            { value: "deny", label: "Deny" },
+                          ]}
+                          onChange={(v) => handleApprovalPolicyChange(ch, v)}
+                        />
                       </div>
 
                       {/* Allow-list state */}
                       {restricted && (
                         <div className="mt-3">
+                          <p className="mb-2 text-[11px] text-ink-3">
+                            Don't know your chat ID? Message the bot{" "}
+                            <code>chatid</code> — it replies with yours.
+                          </p>
                           {emptyList ? (
                             <div className="flex items-center justify-between gap-3 rounded-lg bg-accent-tint px-3 py-2.5">
                               <p className="flex items-center gap-2 text-[12.5px] text-ink">
@@ -505,6 +528,27 @@ export function Channels() {
                             </div>
                           )}
                         </div>
+                      )}
+
+                      {/* Decision replies follow the allow-list: any chat that
+                          may message the bot can also answer pending
+                          approvals/questions with approve/reject/answer
+                          commands (v0.2.8). Only relevant when the channel
+                          actually posts prompts (operator policy). */}
+                      {ch.approval_policy === "operator" && (
+                        <p className="mt-3 text-[11px] text-ink-3">
+                          Chats allowed to message this bot can also reply{" "}
+                          <code>approve &lt;ref&gt;</code>, <code>reject &lt;ref&gt;</code> or{" "}
+                          <code>answer &lt;ref&gt; …</code> to pending approval and
+                          question prompts — no dashboard needed. On an open
+                          channel, anyone who finds the bot can decide.
+                        </p>
+                      )}
+                      {ch.approval_policy === "auto_approve" && (
+                        <p className="mt-3 text-[11px] text-ink-3">
+                          Auto-approve runs approval-required tools without asking —
+                          no prompts are posted to chat.
+                        </p>
                       )}
 
                       {/* Webhook URL (only shown for webhook mode) */}

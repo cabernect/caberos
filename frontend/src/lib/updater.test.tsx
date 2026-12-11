@@ -46,18 +46,18 @@ describe("update polling", () => {
     const view = render(<><UpdateChecker /><Status /></>);
     await act(() => vi.advanceTimersByTimeAsync(3000));
     expect(screen.getByText("error")).toBeInTheDocument();
-    await act(() => vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1000));
+    await act(() => vi.advanceTimersByTimeAsync(60 * 60 * 1000));
     expect(screen.getByText("up-to-date")).toBeInTheDocument();
     expect(mocks.check).toHaveBeenCalledTimes(2);
     view.unmount();
-    await vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1000);
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
     expect(mocks.check).toHaveBeenCalledTimes(2);
   });
 
   it("does not check in web mode", async () => {
     vi.unstubAllGlobals();
     render(<UpdateChecker />);
-    await vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1000);
+    await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
     expect(mocks.check).not.toHaveBeenCalled();
   });
 
@@ -66,10 +66,10 @@ describe("update polling", () => {
     render(<UpdateChecker />);
     await act(() => vi.advanceTimersByTimeAsync(3000));
     fireEvent.click(screen.getByRole("button", { name: "Later" }));
-    await act(() => vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1000));
+    await act(() => vi.advanceTimersByTimeAsync(60 * 60 * 1000));
     expect(screen.queryByText("New update available")).not.toBeInTheDocument();
     mocks.check.mockResolvedValue(available("0.2.5"));
-    await act(() => vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1000));
+    await act(() => vi.advanceTimersByTimeAsync(60 * 60 * 1000));
     expect(screen.getByText(/v0.2.5 is ready/)).toBeInTheDocument();
   });
 
@@ -112,17 +112,17 @@ describe("update polling", () => {
     await act(async () => { install = downloadAndInstallUpdate(); });
     expect(screen.getByText("downloading")).toBeInTheDocument();
     const checks = mocks.check.mock.calls.length;
-    await act(() => vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1000));
+    await act(() => vi.advanceTimersByTimeAsync(60 * 60 * 1000));
     await act(async () => { await refreshUpdates(); resetUpdater(); });
     expect(mocks.check).toHaveBeenCalledTimes(checks);
     expect(screen.getByText("downloading")).toBeInTheDocument();
     await act(async () => { onEvent({ event: "Finished" }); });
     expect(screen.getByText("installing")).toBeInTheDocument();
-    await act(() => vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1000));
+    await act(() => vi.advanceTimersByTimeAsync(60 * 60 * 1000));
     expect(mocks.check).toHaveBeenCalledTimes(checks);
     await act(async () => { finish(); await install; });
     expect(screen.getByText("ready")).toBeInTheDocument();
-    await act(() => vi.advanceTimersByTimeAsync(4 * 60 * 60 * 1000));
+    await act(() => vi.advanceTimersByTimeAsync(60 * 60 * 1000));
     expect(mocks.check).toHaveBeenCalledTimes(checks);
   });
 });

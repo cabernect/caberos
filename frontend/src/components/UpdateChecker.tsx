@@ -10,11 +10,11 @@ import {
 } from "@/lib/updater";
 
 /**
- * Auto-check for updates on startup and every four hours in desktop mode.
+ * Auto-check for updates on startup and every hour in desktop mode.
  * Shows a popup alert if a new version is available.
  * Does nothing in web mode.
  */
-const UPDATE_POLL_MS = 4 * 60 * 60 * 1000;
+const UPDATE_POLL_MS = 60 * 60 * 1000;
 
 export function UpdateChecker() {
   const updater = useUpdater();

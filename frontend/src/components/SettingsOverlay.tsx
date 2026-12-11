@@ -5,11 +5,13 @@ import {
 } from "lucide-react";
 import { api, ApiError } from "@/lib/api";
 import { useConfirm } from "@/lib/confirmHook";
+import { ConfirmProvider } from "@/lib/confirm";
 import type {
   Agent,
   CapabilityGrant,
   CapabilityInfo,
   ChannelInfo,
+  MemoryEntry,
   ModelInfo,
   Provider,
   Skill,
@@ -1276,6 +1278,245 @@ Durable preferences and standing facts…"
         </div>
       )}
       {notice && <p className="text-[12px] text-[var(--olive,#4d7c0f)]">{notice}</p>}
+      <DurableEntries agentId={agentId} />
+    </div>
+  );
+}
+
+// Durable memory entries learned from conversations — scoped recall
+// evidence, separate from the curated notebook above. Revoking soft-deletes:
+// the row stays as provenance but leaves future recall (v0.2.8).
+// Own ConfirmProvider so the tab works outside the app-level one (tests).
+function DurableEntries({ agentId }: { agentId: string }) {
+  return (
+    <ConfirmProvider>
+      <DurableEntriesList agentId={agentId} />
+    </ConfirmProvider>
+  );
+}
+
+const ENTRY_PAGE = 50;
+
+function DurableEntriesList({ agentId }: { agentId: string }) {
+  const [entries, setEntries] = useState<MemoryEntry[] | null>(null);
+  const [statusFilter, setStatusFilter] = useState<"active" | "revoked" | "all">("active");
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [revoking, setRevoking] = useState<string | null>(null);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [editValue, setEditValue] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
+  const { confirm } = useConfirm();
+
+  const load = useCallback(
+    async (status: string, offset: number, append: boolean) => {
+      try {
+        const rows = await api.listMemoryEntries(agentId, {
+          status,
+          limit: ENTRY_PAGE,
+          offset,
+        });
+        setEntries((prev) => (append ? [...(prev ?? []), ...rows] : rows));
+        setHasMore(rows.length === ENTRY_PAGE);
+      } catch {
+        if (!append) setEntries([]);
+      }
+    },
+    [agentId],
+  );
+
+  useEffect(() => {
+    setEntries(null);
+    setHasMore(false);
+    load(statusFilter, 0, false);
+  }, [load, statusFilter]);
+
+  const loadMore = async () => {
+    setLoadingMore(true);
+    try {
+      await load(statusFilter, entries?.length ?? 0, true);
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const handleRevoke = async (entry: MemoryEntry) => {
+    const ok = await confirm({
+      title: "Forget this memory?",
+      message: `Forget "${entry.key}"? Future recall will exclude it. The original conversation and notebook revisions are kept.`,
+      confirmLabel: "Forget",
+      danger: true,
+    });
+    if (!ok) return;
+    setRevoking(entry.id);
+    try {
+      await api.undoMemoryEntry(agentId, entry.id);
+      await load(statusFilter, 0, false);
+    } finally {
+      setRevoking(null);
+    }
+  };
+
+  const startEdit = (entry: MemoryEntry) => {
+    setEditing(entry.id);
+    setEditValue(entry.value);
+  };
+
+  const saveEdit = async (entry: MemoryEntry) => {
+    const value = editValue.trim();
+    if (!value || value === entry.value) {
+      setEditing(null);
+      return;
+    }
+    setSavingEdit(true);
+    try {
+      await api.correctMemoryEntry(agentId, entry.id, value, entry.revision);
+      setEditing(null);
+      await load(statusFilter, 0, false);
+    } catch (e) {
+      // Revision conflict — reload so the operator edits the latest value.
+      await load(statusFilter, 0, false);
+      setEditing(null);
+      alert(e instanceof Error ? e.message : "Correction failed — the entry changed; reloaded latest.");
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  if (entries === null) return null;
+
+  return (
+    <div>
+      <div className="mb-1 flex items-center justify-between gap-2">
+        <p className="text-[12px] font-medium text-ink-2">
+          Learned entries{" "}
+          <span className="font-normal text-ink-3">
+            — facts the agent stored from conversations
+          </span>
+        </p>
+        <div className="flex shrink-0 gap-1">
+          {(["active", "revoked", "all"] as const).map((s) => (
+            <button
+              key={s}
+              onClick={() => setStatusFilter(s)}
+              className={`cursor-pointer rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize ${
+                statusFilter === s
+                  ? "border-accent bg-accent-tint text-accent"
+                  : "border-line bg-transparent text-ink-3 hover:text-ink"
+              }`}
+            >
+              {s}
+            </button>
+          ))}
+        </div>
+      </div>
+      {entries.length === 0 && (
+        <p className="text-[12px] text-ink-3">
+          {statusFilter === "revoked"
+            ? "No forgotten entries."
+            : "Nothing learned yet — entries appear as conversations close."}
+        </p>
+      )}
+      <div className="max-h-72 space-y-1.5 overflow-y-auto">
+        {entries.map((e) => (
+          <div
+            key={e.id}
+            className={`rounded-md border px-3 py-2 ${
+              e.revoked_at ? "border-dashed opacity-60" : ""
+            }`}
+            style={{ borderColor: "var(--border)", background: "var(--ground)" }}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-[12px] font-medium text-ink">
+                  {e.key}
+                  {e.revoked_at && (
+                    <span className="ml-1.5 text-[10px] font-normal uppercase text-ink-3">
+                      forgotten
+                    </span>
+                  )}
+                  {e.corrected_at && !e.revoked_at && (
+                    <span className="ml-1.5 text-[10px] font-normal uppercase text-ink-3">
+                      corrected
+                    </span>
+                  )}
+                </p>
+                {editing === e.id ? (
+                  <div className="mt-1">
+                    <textarea
+                      value={editValue}
+                      onChange={(ev) => setEditValue(ev.target.value)}
+                      rows={2}
+                      autoFocus
+                      className="w-full rounded border border-line bg-surface px-2 py-1 text-[12px] text-ink focus:border-accent focus:outline-none"
+                    />
+                    <div className="mt-1 flex gap-2">
+                      <button
+                        onClick={() => saveEdit(e)}
+                        disabled={savingEdit}
+                        className="cursor-pointer border-none bg-transparent text-[11px] font-medium text-accent hover:underline disabled:opacity-50"
+                      >
+                        {savingEdit ? "Saving…" : "Save correction"}
+                      </button>
+                      <button
+                        onClick={() => setEditing(null)}
+                        className="cursor-pointer border-none bg-transparent text-[11px] text-ink-3 hover:text-ink"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p
+                    className={`text-[12px] text-ink-2 ${e.revoked_at ? "line-through" : ""}`}
+                    title={e.value}
+                  >
+                    {e.value}
+                  </p>
+                )}
+                {(e.tags.length > 0 || (e.cited_session_ids?.length ?? 0) > 0) && (
+                  <p className="mt-0.5 font-mono text-[10px] text-ink-3">
+                    {e.tags.join(" · ")}
+                    {(e.cited_session_ids?.length ?? 0) > 0 &&
+                      ` · cited by ${e.cited_session_ids!.length} session${e.cited_session_ids!.length === 1 ? "" : "s"}`}
+                  </p>
+                )}
+              </div>
+              {!e.revoked_at && editing !== e.id && (
+                <div className="flex shrink-0 gap-2">
+                  <button
+                    onClick={() => startEdit(e)}
+                    className="cursor-pointer border-none bg-transparent text-[11px] font-medium text-ink-3 hover:text-ink"
+                  >
+                    Correct
+                  </button>
+                  <button
+                    onClick={() => handleRevoke(e)}
+                    disabled={revoking === e.id}
+                    className="cursor-pointer border-none bg-transparent text-[11px] font-medium text-ink-3 hover:text-danger disabled:opacity-50"
+                  >
+                    {revoking === e.id ? "Forgetting…" : "Forget"}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+      {hasMore && (
+        <button
+          onClick={loadMore}
+          disabled={loadingMore}
+          className="mt-1.5 cursor-pointer border-none bg-transparent text-[11px] font-medium text-accent hover:underline disabled:opacity-50"
+        >
+          {loadingMore ? "Loading…" : "Load more"}
+        </button>
+      )}
+      <p className="mt-1 text-[11px] text-ink-3">
+        Correcting replaces the value for future recall and clears its source
+        citations; forgetting excludes the entry entirely. Neither erases the
+        original conversation or notebook revisions.
+      </p>
     </div>
   );
 }

@@ -27,6 +27,21 @@ class OutputConstraints:
 
 
 @dataclass
+class OutboundFile:
+    """One selected file queued for channel delivery (v0.2.8/W6).
+
+    ``data`` is the immutable snapshot captured at selection time — never a
+    live workspace path, so a retry cannot silently send changed bytes.
+    """
+
+    id: str  # ChannelOutboundFile row id — correlates delivery receipts
+    filename: str
+    mime_type: str
+    data: bytes
+    caption: str | None = None
+
+
+@dataclass
 class OutboundMessage:
     """Normalized outbound reply (produced by pipeline, consumed by channels)."""
 
@@ -34,6 +49,7 @@ class OutboundMessage:
     text: str
     chat_id: str  # platform-specific chat/channel ID to deliver to
     reply_to_message_id: str | None = None  # original message ID (for reply threading)
+    files: list[OutboundFile] = field(default_factory=list)
 
 
 class Channel(ABC):
@@ -47,6 +63,12 @@ class Channel(ABC):
 
     platform: str = ""  # "telegram", "discord", "zalo", ...
     constraints: OutputConstraints = OutputConstraints()
+    # Verified per-direction media support (v0.2.8/W6). Adapters declare what
+    # they actually implement — the support matrix in the W6 spec is the
+    # audit record; these flags gate selection and delivery, never assume
+    # parity across platforms.
+    supports_inbound_media: bool = False
+    supports_outbound_files: bool = False
 
     def __init__(self, bot_token: str, agent_id: str, webhook_secret: str = ""):
         self.bot_token = bot_token
@@ -76,8 +98,24 @@ class Channel(ABC):
 
         Returns a dict with at least {"success": bool, "error": str | None}.
         May split long messages into multiple API calls per output_constraints.
+        When ``outbound.files`` is non-empty, implementations that support
+        file delivery SHOULD also return a ``parts`` list with one entry per
+        text/file part: {"kind": "text"|"file", "file_id"?, "filename"?,
+        "status": "sent"|"failed"|"uncertain", "message_id"?, "error"?}.
+        Implementations without file support must reject non-empty files
+        visibly instead of silently dropping them.
         """
         ...
+
+    async def materialize_attachments(self, inbound: Any) -> None:
+        """Resolve deferred media downloads after the access check (W6).
+
+        Called by ingress paths once ``chat_allowed`` has passed and before
+        the agent run. Adapters that stage ``Attachment.remote`` references
+        download bounded bytes into ``Attachment.data`` here; the default is
+        a no-op for text-only channels.
+        """
+        return None
 
     async def send_typing(self, chat_id: str) -> None:
         """Send a typing indicator to the platform (if supported)."""

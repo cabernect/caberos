@@ -14,6 +14,7 @@ Idempotency guard: session.closed = True.
 """
 
 import asyncio
+import json
 import weakref
 from datetime import UTC, datetime
 from typing import Any
@@ -317,6 +318,7 @@ async def close_session(
         if rows:
             _CLOSING.add(session.id)
             session_activity.broadcast_close(session.id, session.agent_id, "started")
+            learn_stage = "setup"
             try:
                 # Freeze the terminal-run set BEFORE any model call — a run
                 # completing mid-close must not leak into the learner's
@@ -325,6 +327,7 @@ async def close_session(
                 # Commit before the model calls — no provider awaits while a
                 # write transaction holds the SQLite writer lock (B31).
                 await db.commit()
+                learn_stage = "summary"
                 summary = await _generate_session_summary(
                     db,
                     agent_config,
@@ -356,6 +359,7 @@ async def close_session(
 
                 from .auto_extract import auto_extract_memory
 
+                learn_stage = "extract"
                 learn = await auto_extract_memory(
                     db,
                     agent_config,
@@ -370,7 +374,29 @@ async def close_session(
                     raise RuntimeError(
                         f"Core update conflict during session close: {learn['core_conflict']}"
                     )
+                # Persist the bounded learning outcome — the session-learning
+                # view distinguishes "no changes" from "not recorded" from
+                # "failed" using this receipt (v0.2.8/W3, contract D05).
+                session.learning_receipt = json.dumps(
+                    {
+                        "status": "completed",
+                        "saved": learn.get("saved", 0),
+                        "core_updated": bool(learn.get("core_updated")),
+                        "clarifications": len(learn.get("clarifications") or []),
+                        "rejected": learn.get("rejected", 0),
+                    }
+                )
             except BaseException:
+                # Record the failed stage best-effort — the session stays
+                # open for retry, and the receipt keeps "failed" visible
+                # instead of silently looking like "not recorded".
+                try:
+                    session.learning_receipt = json.dumps(
+                        {"status": "failed", "stage": learn_stage}
+                    )
+                    await db.commit()
+                except Exception:
+                    await db.rollback()
                 session_activity.broadcast_close(session.id, session.agent_id, "failed")
                 raise
             else:
@@ -402,6 +428,16 @@ async def close_session(
         if updated.rowcount == 0:
             await db.refresh(session)
             return
+
+        # Sessions with no learnable transcript skip the learner entirely —
+        # record an honest empty receipt so the learning view reads
+        # "no changes" instead of "not recorded". Legacy closed sessions
+        # keep NULL (their close predates receipts).
+        if session.learning_receipt is None:
+            session.learning_receipt = json.dumps(
+                {"status": "completed", "saved": 0, "core_updated": False, "empty": True}
+            )
+            await db.commit()
 
         try:
             from ..browser.registry import browser_registry

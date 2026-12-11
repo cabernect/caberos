@@ -9,7 +9,45 @@ Each GitHub release attaches the same desktop artifacts: a macOS Apple Silicon
 and `latest.json` — the manifest the in-app updater polls to discover new
 versions.
 
-## [0.2.7] — 2026-12-04 "Agent Interaction & Continuity"
+## [0.2.8] — 2026-12-11 "Reliable Everyday Automation"
+
+### Added
+
+- Scheduled result delivery: a schedule can pin an optional channel
+  destination (`channel_config_id` + `chat_id`). Each completed occurrence's
+  final answer is delivered through the channel adapter, with
+  `sent`/`failed`/`uncertain` recorded on the occurrence and a resend action
+  that never reruns the work. The destination must be an enabled channel
+  owned by the same agent whose allow-list already contains the chat.
+- Channel media both ways: all four adapters (Telegram, Discord, Zalo Bot,
+  Zalo OA) receive supported media into the agent workspace like dashboard
+  uploads — downloads happen only after the chat passes the allow-list,
+  oversized/unsupported media gets a visible reply, and media captions never
+  trigger `chatid` or decision commands. Outbound files go through the new
+  opt-in `channel_send_file` capability: the agent selects a workspace file,
+  CaberOS snapshots the bytes with a SHA-256 hash, and delivery attaches
+  per-part receipts (`sent`/`failed`/`uncertain`) to the run or schedule
+  occurrence. Schedules opt in via `file_policy: "selected"` on the result
+  destination; resends reuse the retained snapshot bytes.
+- Text-based HITL on channels: whoever may message the bot may decide —
+  decision authority follows the channel's allowed-senders policy. Pending
+  approval/question prompts are posted to the chat and can be resolved with
+  `approve <ref>`, `reject <ref>` or `answer <ref> …` on any channel that
+  receives text. Replies resolve through the same decision lifecycle as the
+  dashboard — the first valid response wins across surfaces, and channel
+  approvals cannot create session grants.
+- Memory visibility: Agent Settings → Memory lists learned durable entries
+  with correct (revision-checked) and forget (soft-revoke) actions —
+  original conversations and notebook revisions are kept — and closed
+  sessions show what they taught the agent.
+- Spend and trace totals now reconcile to the model-call ledger:
+  Overview, Spend (agent and platform scopes), per-run costs and the new
+  session-learning spend bucket all read the same accounting, including
+  media, compaction and session-close calls that run totals previously
+  dropped.
+- Desktop update checks now poll hourly instead of every four hours.
+
+## [0.2.7] — 2026-12-07 "Agent Interaction & Continuity"
 
 ### Added
 
@@ -521,7 +559,11 @@ versions.
   mediation, approvals, audit trail, chat UI, channels, and Tauri desktop app
   for macOS.
 
-[Unreleased]: https://github.com/cabernect/caberos/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/cabernect/caberos/compare/v0.2.8...HEAD
+[0.2.8]: https://github.com/cabernect/caberos/compare/v0.2.7...v0.2.8
+[0.2.7]: https://github.com/cabernect/caberos/compare/v0.2.6...v0.2.7
+[0.2.6]: https://github.com/cabernect/caberos/compare/v0.2.5...v0.2.6
+[0.2.5]: https://github.com/cabernect/caberos/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/cabernect/caberos/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/cabernect/caberos/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/cabernect/caberos/compare/v0.2.1...v0.2.2

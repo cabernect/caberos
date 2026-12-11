@@ -127,4 +127,9 @@ Document không được đưa vào mọi prompt; chỉ excerpt hoặc visual co
 
 ## Review và xóa
 
-Sửa `MEMORY.md` trong Memory settings, inspect/remove document trong Knowledge Vault, dùng memory API để inspect triple hoặc clear scope. Xóa conversation xóa message và run data theo database operation local. Đưa data directory vào backup nếu cần giữ memory và history.
+- Sửa `MEMORY.md` trong Memory settings của agent.
+- Tab Memory liệt kê **learned entries** — các fact bền mà agent đã lưu từ conversation. Lọc theo trạng thái (**active**, **revoked**, hoặc **all**) và phân trang danh sách dài. Mỗi entry hiển thị tags, ngày tạo và số session đã cite nó.
+- **Correct** sửa giá trị của entry và yêu cầu revision hiện tại, nên edit cũ sẽ thất bại thay vì âm thầm ghi đè bản mới hơn. Correction vẫn giữ provenance: entry ghi lại ai sửa và khi nào, đồng thời xóa source references lúc extraction vì giá trị mới không còn đến từ các message đó.
+- **Forget** thu hồi mềm một entry: entry rời khỏi recall tương lai nhưng vẫn được giữ làm provenance, và revoke một entry đã revoked sẽ trả về thời điểm revoke gốc thay vì tạo mới. Forget không xóa conversation gốc hay các notebook revision.
+- Session đã đóng hiển thị thẻ **Session learning** với trạng thái rõ ràng: `completed` (kèm summary lúc close), `no_changes` (learning chạy nhưng không giữ gì mới), `failed` (lần close lỗi và sẽ retry), hoặc `not_recorded` (đóng trước khi có receipt). **Details** mở rộng để xem các memory entry session đó đã đóng góp — kể cả entry sau đó bị correct hay forget — cùng các model-call receipt ghi lại các bước learning.
+- Inspect/remove document trong Knowledge Vault, dùng memory API để inspect triple hoặc clear scope. Xóa conversation xóa message và run data theo database operation local. Đưa data directory vào backup nếu cần giữ memory và history.

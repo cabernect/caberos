@@ -1,0 +1,303 @@
+---
+import Icon from "./Icon.astro";
+const { isVietnamese: vi = false } = Astro.props;
+const nodes = [
+  { id: "memory", icon: "layers", title: vi ? "Bộ nhớ & file" : "Memory & files", detail: vi ? "Lưu trên máy. Nội dung liên quan có thể được chọn vào prompt gửi tới model cloud." : "Stored on your machine. Relevant content can be selected into prompts sent to a cloud model." },
+  { id: "you", icon: "chat", title: vi ? "Bạn" : "You", detail: vi ? "Bạn giao việc, chọn model và cấu hình quyền cho agent." : "You set the task, choose a model, and configure the agent's permissions." },
+  { id: "traces", icon: "activity", title: vi ? "Lịch sử & trace" : "Activity & traces", detail: vi ? "Run và capability call để lại bản ghi local để bạn kiểm tra. Đây là sơ đồ minh họa, không phải log đang chạy." : "Runs and capability calls leave local records you can inspect. This is an architecture illustration, not running logs." },
+  { id: "runtime", icon: "spark", title: vi ? "Agent runtime" : "Agent runtime", detail: vi ? "Vòng lặp suy luận, hành động và quan sát chạy trong CaberOS trên máy của bạn." : "The reason, act, observe loop is hosted by CaberOS on your computer." },
+  { id: "gate", icon: "shield", title: vi ? "Quyền & approval" : "Permissions & approvals", detail: vi ? "Capability call đi qua ranh giới kiểm tra quyền, approval theo chính sách và ghi audit. Bộ nhớ không tự cấp thêm quyền." : "Capability calls cross a boundary that checks permissions, requests approval according to policy, and records the action. Memory never grants new permissions." },
+  { id: "services", icon: "plug", title: vi ? "Dịch vụ kết nối" : "Connected services", detail: vi ? "Tool, MCP server hoặc kênh chat bạn cấu hình. Dùng model local không tự làm các dịch vụ này thành offline." : "Tools, MCP servers, or chat channels you configure. Choosing a local model does not make these services offline." },
+] as const;
+const edges = [
+  { key: "request", from: "you", to: "runtime", title: vi ? "Yêu cầu" : "Request", detail: nodes[1].detail },
+  { key: "context", from: "memory", to: "runtime", title: vi ? "Context" : "Context", detail: nodes[0].detail },
+  { key: "model", from: "runtime", to: "model", title: vi ? "Đầu vào model" : "Model input", detail: "" },
+  { key: "tool", from: "runtime", to: "gate", title: vi ? "Capability call" : "Capability call", detail: nodes[4].detail },
+  { key: "tool", from: "gate", to: "services", title: "", detail: "" },
+  { key: "audit", from: "gate", to: "traces", title: vi ? "Audit" : "Audit record", detail: nodes[2].detail },
+];
+const cloudTitle = vi ? "Model cloud" : "Cloud model";
+const localTitle = vi ? "Model local" : "Local model";
+const cloudDetail = vi ? "Prompt và context được chọn đi tới provider bạn kết nối. Dữ liệu vẫn được lưu local, nhưng suy luận cloud cần gửi nội dung ra ngoài." : "Prompts and selected context go to the provider you connect. Storage stays local, but cloud inference sends content outside your machine.";
+const localDetail = vi ? "Suy luận bằng model chạy trên máy. Tool và dịch vụ kết nối vẫn có thể gửi dữ liệu ra ngoài theo quyền bạn cấp." : "Inference uses a model running on your computer. Connected tools and services can still send data outside according to your grants.";
+---
+
+<section class="architecture-section" id="architecture" aria-labelledby="architecture-title" data-architecture>
+  <div class="container">
+    <div class="architecture-heading" data-reveal>
+      <div>
+        <p class="architecture-eyebrow">{vi ? "Bên trong CaberOS" : "Under the surface"}</p>
+        <h2 id="architecture-title">{vi ? "Máy của bạn ở trung tâm." : "Your machine is the center."}</h2>
+      </div>
+      <p>{vi ? "Khám phá các kết nối. Chọn local hoặc cloud để thấy ranh giới thay đổi — không thay đổi cấu hình thật." : "Explore the connections. Switch local or cloud to see the boundary change—not your real configuration."}</p>
+    </div>
+    <div class="architecture-toolbar" data-reveal style="--reveal-delay: 80ms">
+      <span>{vi ? "Nơi model suy luận" : "Where inference happens"}</span>
+      <div role="group" aria-label={vi ? "Chế độ model minh họa" : "Illustrative model location"}>
+        <button type="button" data-model-mode="cloud" aria-pressed="true" data-model-title={cloudTitle} data-model-detail={cloudDetail} disabled>{cloudTitle}</button>
+        <button type="button" data-model-mode="local" aria-pressed="false" data-model-title={localTitle} data-model-detail={localDetail} disabled>{localTitle}</button>
+      </div>
+      <button type="button" class="motion-toggle" data-motion-toggle aria-pressed="false" data-pause-label={vi ? "Dừng chuyển động" : "Pause motion"} data-resume-label={vi ? "Tiếp tục chuyển động" : "Resume motion"} data-reduced-label={vi ? "Đã giảm chuyển động" : "Motion reduced"} disabled>{vi ? "Dừng chuyển động" : "Pause motion"}</button>
+    </div>
+    <div class="architecture-stage" data-architecture-stage>
+      <svg class="architecture-wires" aria-hidden="true">
+        <defs><marker id="architecture-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="var(--olive)" /></marker></defs>
+        {edges.map((edge, i) => (
+          <g class="architecture-link">
+            <path id={`architecture-edge-${i}`} class="architecture-edge" data-edge={edge.key} data-from={edge.from} data-to={edge.to} marker-end="url(#architecture-arrow)" />
+            <g class="architecture-packet">
+              <circle class="packet-halo" r="7" />
+              <circle class="packet-core" r="2.6" />
+              <animateMotion dur={`${2 + i * .18}s`} begin={`${i * .3}s`} repeatCount="indefinite">
+                <mpath href={`#architecture-edge-${i}`} />
+              </animateMotion>
+            </g>
+          </g>
+        ))}
+      </svg>
+      <div class="machine-boundary">
+        <p class="boundary-label"><Icon name="shield" size={14} />{vi ? "Trên máy của bạn" : "On your computer"}<span>CaberOS</span></p>
+        <div class="machine-nodes">
+          {nodes.filter((node) => node.id !== "services").map((node, i) => (
+            <button type="button" class={`architecture-node node-${node.id}`} data-node={node.id} data-title={node.title} data-detail={node.detail} style={`--node-delay:${i * 65}ms`} aria-pressed="false" aria-describedby="architecture-detail" disabled><Icon name={node.icon} size={23} /><span>{node.title}</span></button>
+          ))}
+          <div class="local-model-slot" data-local-model-slot><span class="local-placeholder">{vi ? "Vị trí cho model local" : "Room for a local model"}</span></div>
+        </div>
+      </div>
+      <div class="external-nodes">
+        <div data-cloud-model-slot>
+          <button type="button" class="architecture-node node-model" data-node="model" data-title={cloudTitle} data-detail={cloudDetail} aria-pressed="true" aria-describedby="architecture-detail" disabled><Icon name="spark" size={23} /><span data-model-label>{cloudTitle}</span></button>
+        </div>
+        <button type="button" class="architecture-node node-services" data-node="services" data-title={nodes[5].title} data-detail={nodes[5].detail} aria-pressed="false" aria-describedby="architecture-detail" disabled><Icon name="plug" size={23} /><span>{nodes[5].title}</span></button>
+        <span class="external-caption">{vi ? "Ngoài ranh giới máy" : "Outside the machine boundary"}</span>
+      </div>
+    </div>
+    <div class="connection-picker" role="group" aria-label={vi ? "Khám phá luồng dữ liệu" : "Explore a data flow"}>
+      {edges.filter((edge) => edge.title).map((edge) => <button type="button" data-connection={edge.key} data-title={edge.title} data-detail={edge.detail} aria-pressed="false" aria-describedby="architecture-detail" disabled><span aria-hidden="true">↗</span>{edge.title}</button>)}
+    </div>
+    <div class="architecture-detail" id="architecture-detail">
+      <span class="detail-index" aria-hidden="true">↳</span>
+      <div><h3 data-architecture-detail-title>{cloudTitle}</h3><p data-architecture-detail-body>{cloudDetail}</p></div>
+      <span class="illustration-label">{vi ? "Luồng minh họa · Không phải run thật" : "Illustrative flow · Not a live run"}</span>
+    </div>
+    <noscript><p class="architecture-fallback">{vi ? "Bật JavaScript để khám phá từng kết nối và đổi vị trí model. Agent, bộ nhớ và bản ghi ở trên máy; model cloud và dịch vụ được kết nối ở bên ngoài." : "Enable JavaScript to explore connections and switch model location. The runtime, storage, and records are on your machine; cloud models and connected services are outside it."}</p></noscript>
+  </div>
+</section>
+
+<script>
+  const explorer = document.querySelector<HTMLElement>("[data-architecture]");
+  if (explorer) {
+    const stage = explorer.querySelector<HTMLElement>("[data-architecture-stage]")!;
+    const svg = explorer.querySelector<SVGSVGElement>(".architecture-wires")!;
+    const model = explorer.querySelector<HTMLButtonElement>('[data-node="model"]')!;
+    const controls = [...explorer.querySelectorAll<HTMLButtonElement>("[data-node], [data-connection]")];
+    const motion = matchMedia("(prefers-reduced-motion: reduce)");
+    const motionToggle = explorer.querySelector<HTMLButtonElement>("[data-motion-toggle]")!;
+    let inView = false;
+    let motionPaused = false;
+    let modelMove: Animation | undefined;
+    let moveFrame = 0;
+    let mode = "cloud";
+    let selected = model;
+    const show = (button: HTMLButtonElement) => {
+      const key = button.dataset.connection;
+      explorer.querySelector("[data-architecture-detail-title]")!.textContent = button.dataset.title ?? "";
+      const modeButton = explorer.querySelector<HTMLButtonElement>(`[data-model-mode="${mode}"]`)!;
+      explorer.querySelector("[data-architecture-detail-body]")!.textContent = key === "model" ? modeButton.dataset.modelDetail! : button.dataset.detail!;
+      const connected = new Set<string>();
+      explorer.querySelectorAll<SVGPathElement>("[data-edge]").forEach((path) => {
+        const highlighted = key ? path.dataset.edge === key : [path.dataset.from, path.dataset.to].includes(button.dataset.node);
+        path.dataset.highlight = String(highlighted);
+        path.parentElement!.dataset.highlight = String(highlighted);
+        if (highlighted) {
+          connected.add(path.dataset.from!);
+          connected.add(path.dataset.to!);
+        }
+      });
+      controls.forEach((control) => {
+        control.setAttribute("aria-pressed", String(control === selected));
+        if (control.dataset.node) control.dataset.connected = String(connected.has(control.dataset.node));
+        if (control.dataset.connection) control.dataset.preview = String(control === button);
+      });
+    };
+    // Endpoints are measured so the same connections survive model moves and mobile stacking.
+    const draw = () => {
+      const bounds = stage.getBoundingClientRect();
+      svg.setAttribute("viewBox", `0 0 ${bounds.width} ${bounds.height}`);
+      explorer.querySelectorAll<SVGPathElement>("[data-edge]").forEach((path) => {
+        const a = explorer.querySelector<HTMLElement>(`[data-node="${path.dataset.from}"]`)!.getBoundingClientRect();
+        const b = explorer.querySelector<HTMLElement>(`[data-node="${path.dataset.to}"]`)!.getBoundingClientRect();
+        const dx = b.x + b.width / 2 - a.x - a.width / 2;
+        const dy = b.y + b.height / 2 - a.y - a.height / 2;
+        const horizontal = Math.abs(dx) > Math.abs(dy);
+        const sign = Math.sign(horizontal ? dx : dy);
+        const x1 = a.x - bounds.x + a.width / 2 + (horizontal ? sign * a.width / 2 : 0);
+        const y1 = a.y - bounds.y + a.height / 2 + (horizontal ? 0 : sign * a.height / 2);
+        const x2 = b.x - bounds.x + b.width / 2 - (horizontal ? sign * (b.width / 2 + 5) : 0);
+        const y2 = b.y - bounds.y + b.height / 2 - (horizontal ? 0 : sign * (b.height / 2 + 5));
+        const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+        path.setAttribute("d", horizontal ? `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}` : `M${x1},${y1} C${x1},${my} ${x2},${my} ${x2},${y2}`);
+      });
+    };
+    svg.pauseAnimations();
+    const updateMotion = () => {
+      const running = inView && !document.hidden && !motion.matches && !motionPaused;
+      explorer.dataset.motion = running ? "running" : "paused";
+      if (running) svg.unpauseAnimations();
+      else {
+        svg.pauseAnimations();
+        modelMove?.cancel();
+        cancelAnimationFrame(moveFrame);
+        draw();
+      }
+      motionToggle.disabled = motion.matches;
+      motionToggle.setAttribute("aria-pressed", String(motionPaused));
+      motionToggle.textContent = motion.matches ? motionToggle.dataset.reducedLabel! : motionPaused ? motionToggle.dataset.resumeLabel! : motionToggle.dataset.pauseLabel!;
+    };
+    explorer.querySelectorAll<HTMLButtonElement>("button").forEach((button) => { button.disabled = false; });
+    controls.forEach((button) => {
+      button.addEventListener("pointerenter", () => show(button));
+      button.addEventListener("pointerleave", () => show(selected));
+      button.addEventListener("focus", () => show(button));
+      button.addEventListener("blur", () => show(selected));
+      button.addEventListener("click", () => { selected = button; show(button); });
+    });
+    explorer.querySelectorAll<HTMLButtonElement>("[data-model-mode]").forEach((button) => {
+      button.addEventListener("click", () => {
+        modelMove?.cancel();
+        cancelAnimationFrame(moveFrame);
+        const before = model.getBoundingClientRect();
+        mode = button.dataset.modelMode!;
+        explorer.dataset.modelMode = mode;
+        explorer.querySelectorAll("[data-model-mode]").forEach((control) => control.setAttribute("aria-pressed", String(control === button)));
+        explorer.querySelector(`[data-${mode}-model-slot]`)!.append(model);
+        const placeholder = explorer.querySelector<HTMLElement>(".local-placeholder")!;
+        placeholder.hidden = mode === "local";
+        model.dataset.title = button.dataset.modelTitle;
+        model.dataset.detail = button.dataset.modelDetail;
+        model.querySelector("[data-model-label]")!.textContent = button.dataset.modelTitle!;
+        selected = model;
+        show(model);
+        draw();
+        if (explorer.dataset.motion === "running") {
+          const after = model.getBoundingClientRect();
+          modelMove = model.animate([
+            { translate: `${before.x - after.x}px ${before.y - after.y}px`, opacity: .55 },
+            { translate: "0 0", opacity: 1 },
+          ], { duration: 480, easing: "cubic-bezier(.22, 1, .36, 1)" });
+          const followModel = () => {
+            draw();
+            if (modelMove?.playState === "running") moveFrame = requestAnimationFrame(followModel);
+          };
+          followModel();
+        }
+      });
+    });
+    motionToggle.addEventListener("click", () => {
+      motionPaused = !motionPaused;
+      updateMotion();
+    });
+    motion.addEventListener("change", updateMotion);
+    document.addEventListener("visibilitychange", updateMotion);
+    show(model);
+    draw();
+    updateMotion();
+    new ResizeObserver(draw).observe(stage);
+    document.fonts.ready.then(draw);
+    const observer = new IntersectionObserver((entries) => {
+      inView = entries[0].intersectionRatio >= .15;
+      if (inView) {
+        explorer.classList.add("architecture-seen");
+      }
+      updateMotion();
+    }, { threshold: .15 });
+    observer.observe(stage);
+  }
+</script>
+
+<style>
+  .architecture-section { padding: 52px 0; border-top: 1px solid var(--line); scroll-margin-top: 90px; }
+  .architecture-heading { display: flex; justify-content: space-between; align-items: end; gap: 36px; margin-bottom: 32px; }
+  .architecture-eyebrow { margin: 0 0 18px; font-family: "Geist Mono", monospace; color: var(--olive-dark); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+  h2 { margin: 0; font-size: clamp(1.9rem, 3.4vw, 2.7rem); line-height: 1.08; letter-spacing: -.045em; font-weight: 500; }
+  .architecture-heading > p { max-width: 340px; margin: 0; color: var(--ink-2); font-size: 13px; line-height: 1.8; }
+  button { font: inherit; cursor: pointer; }
+  button:disabled { cursor: default; }
+  .architecture-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 24px; font-size: 12px; color: var(--ink-2); }
+  .architecture-toolbar > div { display: flex; gap: 5px; padding: 4px; border: 1px solid var(--line); border-radius: 8px; margin-left: auto; }
+  .architecture-toolbar button { min-height: 40px; padding: 8px 14px; border: 0; border-radius: 5px; background: transparent; color: var(--ink-2); font-size: 12px; }
+  .architecture-toolbar button[aria-pressed="true"] { background: var(--ink); color: var(--paper); }
+  .architecture-toolbar .motion-toggle { border: 1px solid var(--line); min-height: 44px; font-size: 11px; }
+  .motion-toggle:disabled { opacity: .6; }
+  .architecture-stage { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 180px; gap: 80px; padding: 24px 0; }
+  .architecture-wires { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; overflow: visible; pointer-events: none; }
+  .architecture-edge { fill: none; stroke: var(--ink-3); stroke-width: 1.2px; opacity: .35; color: var(--ink-3); transition: stroke 200ms, opacity 200ms; }
+  .architecture-edge[data-highlight="true"] { stroke: var(--olive); color: var(--olive); opacity: 1; stroke-width: 2px; }
+  .architecture-link[data-highlight="true"] .architecture-edge { filter: drop-shadow(0 0 3px var(--olive-soft)); }
+  .architecture-packet { display: none; fill: var(--olive); opacity: .25; transition: opacity 200ms; }
+  [data-motion="running"] .architecture-packet { display: block; }
+  .architecture-link[data-highlight="true"] .architecture-packet { opacity: 1; }
+  .packet-halo { opacity: .15; }
+  .packet-core { stroke: var(--paper); stroke-width: 1px; }
+  .machine-boundary { padding: 24px; border: 1px dashed var(--olive); border-radius: 14px; background: radial-gradient(ellipse at 50% 100%, var(--olive-soft), transparent 75%); }
+  .boundary-label { display: flex; gap: 8px; align-items: center; margin: 0 0 30px; color: var(--olive-dark); font-family: "Geist Mono", monospace; font-size: 10px; text-transform: uppercase; letter-spacing: .04em; }
+  .boundary-label span { margin-left: auto; color: var(--ink-3); }
+  .machine-nodes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: 92px 92px; gap: 54px 28px; align-items: center; }
+  .architecture-node { position: relative; z-index: 2; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; min-width: 0; width: 100%; min-height: 92px; padding: 14px 8px; border: 1px solid var(--line); border-radius: 9px; background: var(--white); color: var(--ink); text-align: center; font-size: 12px; line-height: 1.4; transition: border-color 200ms, box-shadow 200ms, background 200ms; }
+  .architecture-node svg { color: var(--olive); transition: transform 220ms ease; }
+  .architecture-node:hover svg, .architecture-node:focus-visible svg { transform: translateY(-3px); }
+  .architecture-node[data-connected="true"] { border-color: var(--olive); background: var(--olive-soft); }
+  .architecture-node[data-connected="true"]::after { content: ""; position: absolute; inset: -4px; border: 1px solid var(--olive); border-radius: 12px; pointer-events: none; opacity: .12; }
+  [data-motion="running"] .architecture-node[data-connected="true"]::after { animation: architecture-signal 2.8s ease-in-out infinite; }
+  .architecture-node:hover, .architecture-node:focus-visible, .architecture-node[aria-pressed="true"] { border-color: var(--olive); box-shadow: 0 0 0 3px var(--olive-soft); }
+  .node-runtime { grid-column: 2; grid-row: 2; background: var(--olive-soft); border-color: var(--olive); font-weight: 600; }
+  .node-gate { grid-column: 3; grid-row: 2; }
+  .local-model-slot { grid-column: 1; grid-row: 2; min-width: 0; }
+  .local-placeholder { display: block; max-width: 120px; margin: auto; font-size: 11px; line-height: 1.7; color: var(--ink-3); text-align: center; }
+  .local-placeholder[hidden] { display: none; }
+  .external-nodes { display: grid; grid-template-rows: 1fr 1fr auto; align-items: center; gap: 20px; }
+  .external-caption { font-size: 10px; color: var(--ink-3); text-align: center; }
+  .connection-picker { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .connection-picker button { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--ink-2); font-size: 11px; }
+  .connection-picker button:hover, .connection-picker button[aria-pressed="true"], .connection-picker button[data-preview="true"] { background: var(--olive-soft); border-color: var(--olive); color: var(--olive-dark); }
+  .connection-picker button span { color: var(--olive); }
+  .architecture-detail { display: flex; align-items: start; gap: 14px; min-height: 120px; padding: 24px 0 0; }
+  .detail-index { color: var(--olive); font-size: 22px; }
+  .architecture-detail h3 { margin: 0 0 8px; font-size: 17px; font-weight: 500; letter-spacing: -.025em; }
+  .architecture-detail p { max-width: 760px; margin: 0; font-size: 13px; line-height: 1.8; color: var(--ink-2); }
+  .illustration-label { margin-left: auto; padding-top: 3px; max-width: 160px; color: var(--ink-3); font-family: "Geist Mono", monospace; font-size: 10px; text-align: right; flex-shrink: 0; line-height: 1.7; }
+  .architecture-fallback { color: var(--ink-2); font-size: 13px; line-height: 1.8; }
+  .architecture-seen .architecture-node { animation: architecture-arrive 500ms var(--node-delay, 0ms) ease both; animation-play-state: paused; }
+  [data-motion="running"].architecture-seen .architecture-node { animation-play-state: running; }
+  @keyframes architecture-arrive { from { opacity: .3; transform: translateY(5px); } to { opacity: 1; transform: none; } }
+  @keyframes architecture-signal { 0%, 100% { opacity: .08; } 50% { opacity: .35; } }
+  [data-motion="paused"] .architecture-node, [data-motion="paused"] .architecture-node svg { transition: none; }
+  @media (max-width: 980px) {
+    .architecture-stage { grid-template-columns: minmax(0, 1fr) 150px; gap: 38px; }
+    .machine-boundary { padding: 20px; }
+    .machine-nodes { gap: 48px 18px; }
+    .architecture-heading { flex-direction: column; align-items: start; gap: 16px; }
+    .architecture-heading > p { max-width: 600px; }
+  }
+  @media (max-width: 640px) {
+    .architecture-stage { grid-template-columns: 1fr; gap: 36px; padding-top: 12px; }
+    .external-nodes { grid-template-columns: 1fr 1fr; grid-template-rows: auto auto; gap: 24px; min-height: 116px; }
+    .external-caption { grid-column: span 2; }
+    .architecture-node { min-height: 86px; font-size: 10px; padding: 12px 5px; }
+    .machine-boundary { padding: 18px 12px; }
+    .machine-nodes { gap: 36px 12px; }
+    .boundary-label { font-size: 9px; gap: 5px; }
+    .architecture-toolbar { align-items: start; flex-direction: column; gap: 10px; }
+    .architecture-toolbar > div { margin-left: 0; }
+    .architecture-toolbar button { min-height: 44px; }
+    .local-placeholder { font-size: 9px; }
+    .illustration-label { display: none; }
+    .architecture-detail { min-height: 156px; }
+    .connection-picker { gap: 6px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .architecture-node, .architecture-node::after, .architecture-node svg, .architecture-edge, .architecture-packet { animation: none !important; transition: none !important; }
+    .architecture-packet { display: none !important; }
+  }
+</style>

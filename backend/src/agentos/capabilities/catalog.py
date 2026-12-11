@@ -32,7 +32,10 @@ SCHEDULE_CAPABILITY_NAMES = (
     "schedule_create",
     "schedule_update",
 )
-_OPT_IN_CAPABILITY_NAMES = frozenset(SCHEDULE_CAPABILITY_NAMES)
+# W6: external file delivery is opt-in only — the legacy all-tools grant
+# must never silently gain the ability to push workspace files to a chat.
+CHANNEL_FILE_CAPABILITY_NAMES = ("channel_send_file",)
+_OPT_IN_CAPABILITY_NAMES = frozenset(SCHEDULE_CAPABILITY_NAMES + CHANNEL_FILE_CAPABILITY_NAMES)
 
 
 def mcp_server_grant_name(server_id: str) -> str:

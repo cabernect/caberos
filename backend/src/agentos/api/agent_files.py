@@ -6,11 +6,11 @@ import os
 import re
 from collections import OrderedDict
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import require_operator
@@ -347,50 +347,123 @@ async def restore_memory(
     }
 
 
+def _entry_response(e: Any, cited_sessions: dict[str, list[str]] | None = None) -> dict:
+    import json as _j
+
+    out = {
+        "id": e.id,
+        "contact_id": e.contact_id,
+        "key": e.key,
+        "value": e.value,
+        "tags": _j.loads(e.tags or "[]"),
+        "source_refs": _j.loads(e.source_refs or "[]"),
+        "run_id": e.run_id,
+        "revoked_at": str(e.revoked_at) if e.revoked_at else None,
+        "revision": e.revision,
+        "corrected_by": e.corrected_by,
+        "corrected_at": str(e.corrected_at) if e.corrected_at else None,
+        "created_at": str(e.created_at),
+    }
+    if cited_sessions is not None:
+        out["cited_session_ids"] = cited_sessions.get(e.id, [])
+    return out
+
+
 @router.get("/{agent_id}/memory/entries")
 async def list_memory_entries(
     agent_id: str,
     contact_id: str | None = None,
+    status: str = "all",
+    limit: int = 50,
+    offset: int = 0,
     operator: Operator = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
 ) -> list[dict]:
-    """Durable memory entries with provenance — scoped listing."""
+    """Durable memory entries with provenance — scoped, filtered, paginated.
+
+    ``status``: ``active`` (not revoked), ``revoked``, or ``all`` (default —
+    preserves the pre-filter listing shape). ``limit`` is capped at 200.
+    Each entry carries ``cited_session_ids`` — the sessions whose user
+    messages back it — so per-session attribution never implies exclusive
+    ownership (contract D05).
+    """
     from ..models.memory import MemoryEntry
+    from ..models.run import Message, Run
+
+    if status not in ("active", "revoked", "all"):
+        raise HTTPException(status_code=422, detail="status must be active|revoked|all")
+    limit = max(1, min(limit, 200))
+    offset = max(0, offset)
 
     stmt = select(MemoryEntry).where(MemoryEntry.agent_id == agent_id)
     if contact_id:
         stmt = stmt.where(MemoryEntry.contact_id == contact_id)
-    rows = (
-        (await db.execute(stmt.order_by(MemoryEntry.created_at.desc(), MemoryEntry.id).limit(50)))
+    if status == "active":
+        stmt = stmt.where(MemoryEntry.revoked_at.is_(None))
+    elif status == "revoked":
+        stmt = stmt.where(MemoryEntry.revoked_at.is_not(None))
+    rows = list(
+        (
+            await db.execute(
+                stmt.order_by(MemoryEntry.created_at.desc(), MemoryEntry.id)
+                .limit(limit)
+                .offset(offset)
+            )
+        )
         .scalars()
         .all()
     )
+    if not rows:
+        return []
+
+    # Session attribution: source_refs are user-message ids; resolve them to
+    # sessions in one bounded query across all listed entries.
     import json as _j
 
-    return [
-        {
-            "id": e.id,
-            "contact_id": e.contact_id,
-            "key": e.key,
-            "value": e.value,
-            "tags": _j.loads(e.tags or "[]"),
-            "source_refs": _j.loads(e.source_refs or "[]"),
-            "revoked_at": str(e.revoked_at) if e.revoked_at else None,
-            "created_at": str(e.created_at),
-        }
-        for e in rows
-    ]
+    all_refs: set[str] = set()
+    refs_by_entry: dict[str, list[str]] = {}
+    for e in rows:
+        refs = [r for r in _j.loads(e.source_refs or "[]") if isinstance(r, str)]
+        refs_by_entry[e.id] = refs
+        all_refs.update(refs)
+    msg_to_session: dict[str, str] = {}
+    if all_refs:
+        ref_rows = (
+            await db.execute(
+                select(Message.id, Run.session_id)
+                .join(Run, Message.run_id == Run.id)
+                .where(Message.id.in_(all_refs))
+            )
+        ).all()
+        msg_to_session = {mid: sid for mid, sid in ref_rows}
+    cited: dict[str, list[str]] = {}
+    for e in rows:
+        sids = sorted({msg_to_session[r] for r in refs_by_entry[e.id] if r in msg_to_session})
+        cited[e.id] = sids[:20]
+    return [_entry_response(e, cited) for e in rows]
 
 
-@router.post("/{agent_id}/memory/entries/{entry_id}/undo")
-async def undo_memory_entry(
+class MemoryEntryCorrection(BaseModel):
+    value: str
+    expected_revision: int
+
+
+@router.patch("/{agent_id}/memory/entries/{entry_id}")
+async def correct_memory_entry(
     agent_id: str,
     entry_id: str,
+    req: MemoryEntryCorrection,
     operator: Operator = Depends(require_operator),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """Soft-revoke a durable entry — never hard-deleted; revoked rows stay
-    as provenance but are excluded from recall."""
+    """Operator correction with optimistic concurrency (contract D05).
+
+    The new value replaces the old one, ``source_refs`` are cleared — old
+    citations must not support a claim they never backed — and attribution
+    records who corrected it. ``expected_revision`` must match the current
+    revision or the write is refused with 409. Revoked entries are terminal:
+    revoke first, then the entry can never be corrected back to life.
+    """
     from datetime import UTC, datetime
 
     from ..models.memory import MemoryEntry
@@ -400,8 +473,77 @@ async def undo_memory_entry(
     )
     if entry is None:
         raise HTTPException(status_code=404, detail="Entry not found")
-    entry.revoked_at = datetime.now(UTC)
+    if entry.revoked_at is not None:
+        raise HTTPException(status_code=409, detail="Revoked entries cannot be corrected")
+    if req.expected_revision != entry.revision:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "revision_conflict",
+                "current_revision": entry.revision,
+            },
+        )
+    value = req.value.strip()
+    if not value:
+        raise HTTPException(status_code=422, detail="value must not be empty")
+    # Conditional update — the revision/revoked predicates make the check
+    # atomic, so two concurrent corrections cannot both pass on the same
+    # expected_revision and silently overwrite each other.
+    result = await db.execute(
+        update(MemoryEntry)
+        .where(
+            MemoryEntry.id == entry_id,
+            MemoryEntry.agent_id == agent_id,
+            MemoryEntry.revision == req.expected_revision,
+            MemoryEntry.revoked_at.is_(None),
+        )
+        .values(
+            value=value,
+            source_refs="[]",
+            revision=MemoryEntry.revision + 1,
+            corrected_by=operator.id,
+            corrected_at=datetime.now(UTC),
+        )
+    )
+    if result.rowcount != 1:
+        fresh = await db.get(MemoryEntry, entry_id)
+        if fresh is not None and fresh.revoked_at is not None:
+            raise HTTPException(status_code=409, detail="Revoked entries cannot be corrected")
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "revision_conflict",
+                "current_revision": fresh.revision if fresh is not None else None,
+            },
+        )
     await db.commit()
+    await db.refresh(entry)
+    return _entry_response(entry)
+
+
+@router.post("/{agent_id}/memory/entries/{entry_id}/undo")
+async def undo_memory_entry(
+    agent_id: str,
+    entry_id: str,
+    operator: Operator = Depends(require_operator),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Soft-revoke a durable entry — idempotent; revoked rows stay as
+    provenance but are excluded from recall. Repeating the call returns the
+    original revocation timestamp unchanged."""
+    from datetime import UTC, datetime
+
+    from ..models.memory import MemoryEntry
+
+    entry = await db.scalar(
+        select(MemoryEntry).where(MemoryEntry.id == entry_id, MemoryEntry.agent_id == agent_id)
+    )
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Entry not found")
+    if entry.revoked_at is None:
+        entry.revoked_at = datetime.now(UTC)
+        await db.commit()
+        await db.refresh(entry)
     return {"ok": True, "id": entry.id, "revoked_at": str(entry.revoked_at)}
 
 

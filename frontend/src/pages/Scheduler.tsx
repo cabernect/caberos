@@ -29,6 +29,7 @@ import { api } from "@/lib/api";
 import { DOW_NAMES, describeCron, shortWhen, triggerSummary } from "@/lib/scheduleFormat";
 import type {
   Agent,
+  ChannelInfo,
   HeartbeatStatus,
   Schedule,
   ScheduleOccurrence,
@@ -596,6 +597,7 @@ function ScheduleRow({
 }) {
   const managed = sched.managed === "heartbeat";
   const [occurrences, setOccurrences] = useState<ScheduleOccurrence[] | null>(null);
+  const [redelivering, setRedelivering] = useState<string | null>(null);
 
   useEffect(() => {
     if (historyOpen) {
@@ -605,6 +607,20 @@ function ScheduleRow({
         .catch(() => setOccurrences([]));
     }
   }, [historyOpen, sched.id]);
+
+  const handleRedeliver = async (occ: ScheduleOccurrence) => {
+    setRedelivering(occ.id);
+    try {
+      const updated = await api.redeliverScheduleOccurrence(occ.id);
+      setOccurrences(
+        (prev) => prev?.map((o) => (o.id === occ.id ? updated : o)) ?? prev,
+      );
+    } catch {
+      // surfaced on next history reload
+    } finally {
+      setRedelivering(null);
+    }
+  };
 
   const iconBtn =
     "flex h-7 w-7 items-center justify-center rounded-md border border-line bg-surface text-ink-2 transition hover:border-ink-3 hover:text-ink disabled:cursor-not-allowed disabled:opacity-40";
@@ -792,6 +808,36 @@ function ScheduleRow({
                         run {occ.run_id.slice(0, 8)}
                       </span>
                     )}
+                    {occ.delivery_status && (
+                      <span
+                        className={`font-mono text-[10px] ${
+                          occ.delivery_status === "sent"
+                            ? "text-success"
+                            : occ.delivery_status === "uncertain"
+                              ? "text-warning"
+                              : "text-danger"
+                        }`}
+                        title={occ.delivery_error ?? undefined}
+                      >
+                        {occ.delivery_status === "sent"
+                          ? "delivered"
+                          : occ.delivery_status === "uncertain"
+                            ? "delivery uncertain"
+                            : "delivery failed"}
+                      </span>
+                    )}
+                    {(occ.delivery_status === "failed" ||
+                      occ.delivery_status === "uncertain") &&
+                      occ.run_id && (
+                        <button
+                          onClick={() => handleRedeliver(occ)}
+                          disabled={redelivering === occ.id}
+                          className="ml-auto cursor-pointer border-none bg-transparent text-[11px] font-medium text-accent hover:underline disabled:opacity-50"
+                          title="Resend the recorded result — does not rerun the task"
+                        >
+                          {redelivering === occ.id ? "Sending…" : "Resend"}
+                        </button>
+                      )}
                     {occ.error && (
                       <span className="ml-auto truncate font-mono text-[10px] text-danger" title={occ.error}>
                         {occ.error.substring(0, 60)}
@@ -1227,6 +1273,14 @@ function FullScheduleForm({
   const [backoff, setBackoff] = useState(init?.policies?.failure.backoff_seconds ?? 60);
   const [autoApprove, setAutoApprove] = useState<string[]>(init?.auto_approve ?? []);
   const [maxCost, setMaxCost] = useState<string>(init?.max_cost != null ? String(init.max_cost) : "");
+  const [destChannelId, setDestChannelId] = useState(
+    init?.result_destination?.channel_config_id ?? "",
+  );
+  const [destChatId, setDestChatId] = useState(init?.result_destination?.chat_id ?? "");
+  const [destFilePolicy, setDestFilePolicy] = useState(
+    init?.result_destination?.file_policy === "selected",
+  );
+  const [agentChannels, setAgentChannels] = useState<ChannelInfo[]>([]);
   const [agentCaps, setAgentCaps] = useState<Agent | null>(null);
   const [preview, setPreview] = useState<string[] | null>(null);
   const [previewTz, setPreviewTz] = useState<string>("UTC");
@@ -1236,6 +1290,16 @@ function FullScheduleForm({
   useEffect(() => {
     if (agentId) api.getAgent(agentId).then(setAgentCaps).catch(() => setAgentCaps(null));
   }, [agentId]);
+
+  useEffect(() => {
+    api
+      .listChannels()
+      .then((chs) =>
+        setAgentChannels(chs.filter((c) => c.agent_id === agentId && c.enabled)),
+      )
+      .catch(() => setAgentChannels([]));
+  }, [agentId]);
+
   const approvalCaps = (agentCaps?.capabilities ?? []).filter((c) => c.require_approval);
 
   const buildCronExpr = (): string => {
@@ -1300,6 +1364,14 @@ function FullScheduleForm({
       plan_revision_id: schedule?.plan_revision_id ?? null,
       model_override: schedule?.model_override ?? null,
       skill: schedule?.skill ?? null,
+      result_destination:
+        destChannelId && destChatId.trim()
+          ? {
+              channel_config_id: destChannelId,
+              chat_id: destChatId.trim(),
+              ...(destFilePolicy ? { file_policy: "selected" } : {}),
+            }
+          : null,
     };
     try {
       if (schedule) await api.updateSchedule(schedule.id, payload);
@@ -1339,7 +1411,13 @@ function FullScheduleForm({
             <label className="mb-1.5 block text-[12px] font-medium text-ink-2">Agent</label>
             <Select
               value={agentId}
-              onChange={setAgentId}
+              onChange={(v) => {
+                setAgentId(v);
+                // Channels are per-agent — a stale destination would fail
+                // server-side validation anyway; clear it up front.
+                setDestChannelId("");
+                setDestChatId("");
+              }}
               options={agents.map((a) => ({ value: a.id, label: a.name }))}
               className={fld}
               align="left" panelClassName="text-[13px]"
@@ -1569,6 +1647,69 @@ function FullScheduleForm({
             Pre-approval skips the prompt — it never widens the agent's capability ceiling.
           </p>
         </div>
+
+        {agentChannels.length > 0 && (
+          <div>
+            <label className="mb-1.5 block text-[12px] font-medium text-ink-2">
+              Deliver results to
+            </label>
+            <div className="grid grid-cols-2 gap-3">
+              <Select
+                value={destChannelId}
+                onChange={(v) => {
+                  setDestChannelId(v);
+                  setDestChatId("");
+                }}
+                options={[
+                  { value: "", label: "Dashboard only" },
+                  ...agentChannels.map((c) => ({
+                    value: c.id,
+                    label: `${c.platform} · ${c.mode}`,
+                  })),
+                ]}
+                ariaLabel="Result delivery channel"
+              />
+              {destChannelId ? (
+                <input
+                  type="text"
+                  value={destChatId}
+                  onChange={(e) => setDestChatId(e.target.value)}
+                  placeholder="Chat ID — message the bot 'chatid' to learn yours"
+                  className={`${fld} font-mono`}
+                />
+              ) : (
+                <p className="flex items-center text-[12px] text-ink-3">
+                  Results stay in CaberOS — a notification links to the run.
+                </p>
+              )}
+            </div>
+            {destChannelId && (
+              <p className="mt-1 text-[11px] text-ink-3">
+                Each completed run's final answer is sent to this chat. On a
+                restricted channel the chat must be in its allow-list; message
+                the bot <code>chatid</code> to learn your ID. Delivery
+                failures are recorded on the occurrence and can be resent
+                without rerunning the task.
+              </p>
+            )}
+            {destChannelId &&
+              agentChannels.find((c) => c.id === destChannelId)?.supports_outbound_files && (
+                <label className="mt-2 flex cursor-pointer items-center gap-2 text-[13px] text-ink-2">
+                  <input
+                    type="checkbox"
+                    checked={destFilePolicy}
+                    onChange={(e) => setDestFilePolicy(e.target.checked)}
+                    className="cursor-pointer accent-[var(--accent)]"
+                  />
+                  Include files the agent selects
+                  <span className="text-[11px] text-ink-3">
+                    — only files the run explicitly queues are sent, as saved
+                    snapshots
+                  </span>
+                </label>
+              )}
+          </div>
+        )}
 
         <div className="grid grid-cols-2 gap-3">
           <div>

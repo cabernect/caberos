@@ -257,6 +257,24 @@ NORMAL_SKILL_MAINTENANCE_POLICY = (
     "skill are still ordinary tasks you may carry out within your permissions."
 )
 
+
+def channel_delivery_note(channel: str) -> str:
+    """Prompt section for runs delivered over an external messaging channel.
+
+    Only injected when ``channel_send_file`` is actually granted — telling an
+    agent to call a capability it doesn't have would produce failed calls.
+    """
+    return (
+        "## Delivery channel\n\n"
+        f"This conversation is delivered over **{channel}**. The user cannot "
+        "open workspace file paths there — writing a path in your reply does "
+        "NOT deliver the file. When the user should receive a file (a "
+        "generated image, document, etc.), you MUST call `channel_send_file` "
+        "with its workspace-relative path; your reply text and the file are "
+        "sent together when the run completes."
+    )
+
+
 REFLECTION_SYSTEM_PROMPT = """You are performing CaberOS session-close skill
 reflection, not executing the user's task again. Inspect the completed experience
 and decide whether a concrete reusable procedure should be created or corrected.

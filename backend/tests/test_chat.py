@@ -76,6 +76,7 @@ async def test_list_sessions_exposes_active_run_for_reconnect(db):
             "active_run_status": "running",
             "workspace_path": None,
             "learning": False,
+            "summary": None,
         }
     ]
 

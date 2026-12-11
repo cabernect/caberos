@@ -1,0 +1,703 @@
+"""v0.2.8 — scheduled result delivery and channel decision replies.
+
+Covers the shared contracts: destination validation never widens channel
+allow-lists, delivery records sent/failed/uncertain without rerunning work,
+and text commands resolve pending approvals/elicitations for any chat the
+channel's access policy lets through.
+"""
+
+import asyncio
+import json
+import uuid
+from datetime import UTC, datetime
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import select
+
+from agentos import scheduler as svc
+from agentos.channels.base import Channel, OutboundMessage
+from agentos.channels.decisions import (
+    chat_may_decide,
+    decision_ref,
+    format_approval_prompt,
+    format_elicitation_prompt,
+    maybe_handle_decision,
+    try_channel_decision,
+)
+from agentos.channels.registry import _active_channels
+from agentos.models.agent import Agent
+from agentos.models.approval import ApprovalRequest
+from agentos.models.channel_config import ChannelConfig
+from agentos.models.contact import Contact
+from agentos.models.elicitation import ElicitationRequest
+from agentos.models.run import Message, Run
+from agentos.models.schedule import Schedule, ScheduleOccurrence
+from agentos.models.session import Session
+from agentos.syscall.approval_registry import approval_registry
+from agentos.syscall.elicitation_registry import elicitation_registry
+
+AGENT_ID = "deliv-agent"
+PLATFORM = "telegram"
+CHAT = "chat-1"
+OTHER_CHAT = "chat-2"
+OUTSIDER_CHAT = "chat-3"
+
+
+class _FakeChannel(Channel):
+    platform = PLATFORM
+
+    def __init__(self, agent_id: str):
+        super().__init__("token", agent_id)
+        self.delivered: list[OutboundMessage] = []
+
+    async def receive(self, raw_payload):
+        return None
+
+    async def deliver(self, outbound: OutboundMessage) -> dict:
+        self.delivered.append(outbound)
+        return {"success": True, "error": None}
+
+
+@pytest_asyncio.fixture
+async def env(db, monkeypatch):
+    """Agent + restricted channel config + fake active channel."""
+    db.add(Agent(id=AGENT_ID, name="Delivery Agent", enabled=True))
+    db.add(
+        ChannelConfig(
+            id="chan-1",
+            platform=PLATFORM,
+            agent_id=AGENT_ID,
+            encrypted_bot_token="x",
+            enabled=True,
+            extra_config=json.dumps({"allowed_chat_ids": [CHAT, OTHER_CHAT]}),
+        )
+    )
+    await db.commit()
+
+    ch = _FakeChannel(AGENT_ID)
+    _active_channels[(PLATFORM, AGENT_ID)] = ch
+    yield ch
+    _active_channels.pop((PLATFORM, AGENT_ID), None)
+
+
+async def _seed_run(db, *, session_channel: str | None = None) -> tuple[Run, Session]:
+    contact = Contact(
+        id="c1",
+        channel=session_channel or "dashboard_chat",
+        bot_id=AGENT_ID,
+        external_user_id=CHAT,
+    )
+    session = Session(
+        id="s1",
+        agent_id=AGENT_ID,
+        contact_id="c1",
+        channel=session_channel,
+        external_user_id=CHAT if session_channel else None,
+    )
+    run = Run(
+        id="r1",
+        session_id="s1",
+        contact_id="c1",
+        agent_id=AGENT_ID,
+        status="completed",
+        trigger="schedule",
+    )
+    db.add_all([contact, session, run])
+    await db.commit()
+    return run, session
+
+
+# --- chat_may_decide -------------------------------------------------------------
+
+
+def test_chat_may_decide_follows_channel_policy():
+    # Open channel (no allow-list) → anyone who can chat can decide.
+    assert chat_may_decide(None, "anyone") is True
+    assert chat_may_decide("{}", "anyone") is True
+    assert chat_may_decide(json.dumps({"allowed_chat_ids": None}), "anyone") is True
+    # Restricted channel → only listed chats.
+    cfg = json.dumps({"allowed_chat_ids": ["a", 2]})
+    assert chat_may_decide(cfg, "a") is True
+    assert chat_may_decide(cfg, "2") is True
+    assert chat_may_decide(cfg, "b") is False
+    assert chat_may_decide(json.dumps({"allowed_chat_ids": []}), "a") is False
+    # Bad shapes fail closed.
+    assert chat_may_decide("not json", "a") is False
+    assert chat_may_decide(json.dumps({"allowed_chat_ids": "a"}), "a") is False
+
+
+def test_decision_ref_is_short_prefix():
+    assert decision_ref("abcdef12-3456") == "abcdef12"
+
+
+# --- validate_result_destination ----------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_validate_destination_accepts_none(db):
+    assert await svc.validate_result_destination(db, AGENT_ID, None) is None
+
+
+@pytest.mark.asyncio
+async def test_validate_destination_rejects_bad_shape(db, env):
+    assert await svc.validate_result_destination(db, AGENT_ID, "x")
+    assert await svc.validate_result_destination(db, AGENT_ID, {})
+    assert await svc.validate_result_destination(db, AGENT_ID, {"channel_config_id": "chan-1"})
+
+
+@pytest.mark.asyncio
+async def test_validate_destination_rejects_unknown_channel(db, env):
+    err = await svc.validate_result_destination(
+        db,
+        AGENT_ID,
+        {"channel_config_id": "nope", "chat_id": CHAT},
+    )
+    assert "not found" in err
+
+
+@pytest.mark.asyncio
+async def test_validate_destination_rejects_chat_outside_allowlist(db, env):
+    err = await svc.validate_result_destination(
+        db,
+        AGENT_ID,
+        {"channel_config_id": "chan-1", "chat_id": "unlisted"},
+    )
+    assert "allowed_chat_ids" in err
+
+
+@pytest.mark.asyncio
+async def test_validate_destination_rejects_foreign_agent(db, env):
+    err = await svc.validate_result_destination(
+        db,
+        "other-agent",
+        {"channel_config_id": "chan-1", "chat_id": CHAT},
+    )
+    assert "other agent" in err
+
+
+@pytest.mark.asyncio
+async def test_validate_destination_accepts_listed_chat(db, env):
+    assert (
+        await svc.validate_result_destination(
+            db,
+            AGENT_ID,
+            {"channel_config_id": "chan-1", "chat_id": CHAT},
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_validate_destination_open_channel_accepts_any_chat(db):
+    db.add(Agent(id="open-agent", name="Open Agent", enabled=True))
+    db.add(
+        ChannelConfig(
+            id="chan-open",
+            platform=PLATFORM,
+            agent_id="open-agent",
+            encrypted_bot_token="x",
+            enabled=True,
+            extra_config=None,
+        )
+    )
+    await db.commit()
+    assert (
+        await svc.validate_result_destination(
+            db,
+            "open-agent",
+            {"channel_config_id": "chan-open", "chat_id": "any-chat"},
+        )
+        is None
+    )
+
+
+# --- _deliver_result ------------------------------------------------------------
+
+
+async def _seed_occurrence(db, *, with_answer: bool = True) -> ScheduleOccurrence:
+    await _seed_run(db)
+    sched = Schedule(agent_id=AGENT_ID, name="s", enabled=True)
+    db.add(sched)
+    await db.flush()
+    cfg = {
+        "trigger": {"kind": "interval", "every_seconds": 3600},
+        "task_prompt": "report",
+        "result_destination": {"channel_config_id": "chan-1", "chat_id": CHAT},
+    }
+    rev = await svc.write_revision(db, sched, cfg)
+    if with_answer:
+        db.add(Message(run_id="r1", role="assistant", content="the report", seq=1))
+    occ = ScheduleOccurrence(
+        id="occ-1",
+        schedule_id=sched.id,
+        revision_id=rev.id,
+        run_id="r1",
+        scheduled_for=datetime.now(UTC),
+        status="completed",
+    )
+    db.add(occ)
+    await db.commit()
+    return occ
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_sends_final_answer(db, env):
+    occ = await _seed_occurrence(db)
+    await svc._deliver_result("occ-1")
+    await db.refresh(occ)
+    assert occ.delivery_status == "sent"
+    assert occ.delivery_error is None
+    assert len(env.delivered) == 1
+    assert env.delivered[0].chat_id == CHAT
+    assert env.delivered[0].text == "the report"
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_fails_without_answer(db, env):
+    occ = await _seed_occurrence(db, with_answer=False)
+    await svc._deliver_result("occ-1")
+    await db.refresh(occ)
+    assert occ.delivery_status == "failed"
+    assert "no result text" in occ.delivery_error
+    assert env.delivered == []
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_fails_when_channel_disconnected(db, env, monkeypatch):
+    occ = await _seed_occurrence(db)
+    _active_channels.pop((PLATFORM, AGENT_ID))
+    await svc._deliver_result("occ-1")
+    await db.refresh(occ)
+    assert occ.delivery_status == "failed"
+    assert "not connected" in occ.delivery_error
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_skips_without_destination(db, env):
+    await _seed_run(db)
+    sched = Schedule(agent_id=AGENT_ID, name="s", enabled=True)
+    db.add(sched)
+    await db.flush()
+    rev = await svc.write_revision(
+        db, sched, {"trigger": {"kind": "interval", "every_seconds": 60}}
+    )
+    occ = ScheduleOccurrence(
+        id="occ-2",
+        schedule_id=sched.id,
+        revision_id=rev.id,
+        run_id="r1",
+        scheduled_for=datetime.now(UTC),
+        status="completed",
+    )
+    db.add(occ)
+    await db.commit()
+    await svc._deliver_result("occ-2")
+    await db.refresh(occ)
+    assert occ.delivery_status is None
+    assert env.delivered == []
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_rejects_chat_removed_from_allowlist(db, env):
+    """Creation-time validation is not enough — the chat may be delisted
+    afterwards. Dispatch must re-check the channel's current policy."""
+    occ = await _seed_occurrence(db)
+    cfg = await db.get(ChannelConfig, "chan-1")
+    cfg.extra_config = json.dumps({"allowed_chat_ids": [OTHER_CHAT]})
+    await db.commit()
+
+    await svc._deliver_result("occ-1")
+    await db.refresh(occ)
+    assert occ.delivery_status == "failed"
+    assert "allow-list" in occ.delivery_error
+    assert env.delivered == []
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_claim_sends_once_and_resend_reclaims(db, env):
+    occ = await _seed_occurrence(db)
+    # Two concurrent dispatches — exactly one may claim and send.
+    await asyncio.gather(svc._deliver_result("occ-1"), svc._deliver_result("occ-1"))
+    await db.refresh(occ)
+    assert occ.delivery_status == "sent"
+    assert len(env.delivered) == 1
+
+    # The automatic path never re-claims a settled delivery.
+    await svc._deliver_result("occ-1")
+    assert len(env.delivered) == 1
+
+    # Explicit resend may.
+    await svc._deliver_result("occ-1", resend=True)
+    assert len(env.delivered) == 2
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_does_not_steal_inflight_claim(db, env):
+    occ = await _seed_occurrence(db)
+    occ.delivery_status = "sending"
+    await db.commit()
+
+    await svc._deliver_result("occ-1")
+    await svc._deliver_result("occ-1", resend=True)
+    assert env.delivered == []
+    await db.refresh(occ)
+    assert occ.delivery_status == "sending"
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_sends_complete_answer(db, env):
+    """Long reports must reach the adapter whole — chunking is the
+    adapter's job, not a silent 3900-char slice."""
+    await _seed_occurrence(db)
+    msg = await db.scalar(select(Message).where(Message.run_id == "r1"))
+    answer = "y" * 5000 + "TAIL"
+    msg.content = answer
+    await db.commit()
+
+    await svc._deliver_result("occ-1")
+    assert env.delivered[0].text == answer
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_pre_claim_error_cannot_settle(db, env, monkeypatch):
+    """An invocation that fails before acquiring the claim must not touch
+    another sender's active 'sending' claim."""
+    occ = await _seed_occurrence(db)
+    occ.delivery_status = "sending"
+    await db.commit()
+
+    def _boom(rev):
+        raise RuntimeError("revision config exploded")
+
+    monkeypatch.setattr(svc, "_rev_config", _boom)
+    await svc._deliver_result("occ-1")
+    await svc._deliver_result("occ-1", resend=True)
+
+    await db.refresh(occ)
+    assert occ.delivery_status == "sending"
+    assert env.delivered == []
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_cancelled_claim_settles_uncertain(db, env, monkeypatch):
+    """The claim holder's own cancellation settles its claim to uncertain —
+    the send may have reached the provider."""
+    occ = await _seed_occurrence(db)
+
+    async def _cancel(outbound):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(env, "deliver", _cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await svc._deliver_result("occ-1")
+
+    await db.refresh(occ)
+    assert occ.delivery_status == "uncertain"
+    assert env.delivered == []
+
+
+@pytest.mark.asyncio
+async def test_channel_chats_survives_session_history(db, env):
+    """ChannelChatOut.last_active is a datetime — the picker endpoint must
+    not raise a Pydantic ValidationError once a chat has session history."""
+    from agentos.api.channels import list_channel_chats
+
+    db.add(Contact(id="c-tg", channel=PLATFORM, bot_id=AGENT_ID, external_user_id=CHAT))
+    db.add(
+        Session(
+            id="s-tg",
+            agent_id=AGENT_ID,
+            contact_id="c-tg",
+            channel=PLATFORM,
+            external_user_id=CHAT,
+        )
+    )
+    await db.commit()
+
+    out = await list_channel_chats("chan-1", db, None)
+    chats = {c.chat_id: c for c in out["chats"]}
+    assert chats[CHAT].last_active is not None
+    assert chats[CHAT].model_dump()["last_active"] is not None
+
+
+# --- channel decision commands ---------------------------------------------------
+
+
+class _Inbound:
+    def __init__(self, text: str, chat_id: str = CHAT):
+        self.text = text
+        self.external_user_id = chat_id
+        self.session_id = "s1"
+        self.message_id = "m1"
+
+
+@pytest.mark.asyncio
+async def test_decision_ignores_normal_text(db, env):
+    assert (
+        await try_channel_decision(
+            platform=PLATFORM, agent_id=AGENT_ID, chat_id=CHAT, text="hello there"
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_decision_rejects_chat_outside_allowlist(db, env):
+    reply = await try_channel_decision(
+        platform=PLATFORM, agent_id=AGENT_ID, chat_id=OUTSIDER_CHAT, text="approve abc12345"
+    )
+    assert "cannot send decisions" in reply
+
+
+@pytest.mark.asyncio
+async def test_decision_allows_any_chat_on_open_channel(db):
+    db.add(
+        ChannelConfig(
+            id="chan-open",
+            platform=PLATFORM,
+            agent_id="open-agent",
+            encrypted_bot_token="x",
+            enabled=True,
+            extra_config=None,  # open channel — no allow-list
+        )
+    )
+    db.add(Agent(id="open-agent", name="Open Agent", enabled=True))
+    await db.commit()
+    reply = await try_channel_decision(
+        platform=PLATFORM, agent_id="open-agent", chat_id="stranger", text="approve deadbeef"
+    )
+    assert "cannot send decisions" not in reply
+
+
+@pytest.mark.asyncio
+async def test_decision_approve_resolves_pending(db, env):
+    await _seed_run(db)
+    approval = ApprovalRequest(
+        id=str(uuid.uuid4()),
+        run_id="r1",
+        call_id="call-1",
+        capability_name="terminal",
+        args="{}",
+        status="pending",
+    )
+    db.add(approval)
+    await db.commit()
+    approval_registry.register(approval.id, session_id="s1", capability="terminal", args={})
+
+    ref = decision_ref(approval.id)
+    reply = await try_channel_decision(
+        platform=PLATFORM, agent_id=AGENT_ID, chat_id=CHAT, text=f"approve {ref}"
+    )
+    assert "approved" in reply
+
+    await db.refresh(approval)
+    assert approval.status == "approved"
+    assert approval.decided_by == f"{PLATFORM}:{CHAT}"
+
+    # Duplicate command reports the recorded outcome — never re-decides.
+    reply2 = await try_channel_decision(
+        platform=PLATFORM, agent_id=AGENT_ID, chat_id=CHAT, text=f"reject {ref}"
+    )
+    assert "already approved" in reply2
+    await db.refresh(approval)
+    assert approval.status == "approved"
+    approval_registry.cleanup(approval.id)
+
+
+@pytest.mark.asyncio
+async def test_decision_reject_pending(db, env):
+    await _seed_run(db)
+    approval = ApprovalRequest(
+        id=str(uuid.uuid4()),
+        run_id="r1",
+        call_id="call-2",
+        capability_name="terminal",
+        args="{}",
+        status="pending",
+    )
+    db.add(approval)
+    await db.commit()
+    approval_registry.register(approval.id, session_id="s1", capability="terminal", args={})
+
+    ref = decision_ref(approval.id)
+    reply = await try_channel_decision(
+        platform=PLATFORM, agent_id=AGENT_ID, chat_id=CHAT, text=f"reject {ref}"
+    )
+    assert "rejected" in reply
+    await db.refresh(approval)
+    assert approval.status == "rejected"
+    approval_registry.cleanup(approval.id)
+
+
+@pytest.mark.asyncio
+async def test_decision_answer_elicitation(db, env):
+    await _seed_run(db)
+    elicitation = ElicitationRequest(
+        id=str(uuid.uuid4()),
+        run_id="r1",
+        call_id="call-3",
+        question="Which market?",
+        options=json.dumps([{"label": "VN"}, {"label": "US"}]),
+        status="pending",
+    )
+    db.add(elicitation)
+    await db.commit()
+    elicitation_registry.register(elicitation.id)
+
+    ref = decision_ref(elicitation.id)
+    reply = await try_channel_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        chat_id=CHAT,
+        text=f"answer {ref} Vietnam",
+    )
+    assert "accepted" in reply
+    await db.refresh(elicitation)
+    assert elicitation.status == "answered"
+    assert elicitation.response == "Vietnam"
+    elicitation_registry.cleanup(elicitation.id)
+
+
+@pytest.mark.asyncio
+async def test_decision_usage_errors(db, env):
+    reply = await try_channel_decision(
+        platform=PLATFORM, agent_id=AGENT_ID, chat_id=CHAT, text="answer abc12345"
+    )
+    assert "Usage" in reply
+    reply = await try_channel_decision(
+        platform=PLATFORM, agent_id=AGENT_ID, chat_id=CHAT, text="approve abc12345 extra"
+    )
+    assert "Usage" in reply
+    reply = await try_channel_decision(
+        platform=PLATFORM, agent_id=AGENT_ID, chat_id=CHAT, text="approve deadbeef"
+    )
+    assert "No approval" in reply
+
+
+@pytest.mark.asyncio
+async def test_maybe_handle_decision_delivers_reply(db, env):
+    consumed = await maybe_handle_decision(
+        platform=PLATFORM, agent_id=AGENT_ID, inbound=_Inbound("approve deadbeef")
+    )
+    assert consumed is True
+    assert len(env.delivered) == 1
+    assert "No approval" in env.delivered[0].text
+
+    consumed = await maybe_handle_decision(
+        platform=PLATFORM, agent_id=AGENT_ID, inbound=_Inbound("just chatting")
+    )
+    assert consumed is False
+    assert len(env.delivered) == 1
+
+
+@pytest.mark.asyncio
+async def test_chatid_command_replies_with_chat_id(db, env):
+    for text in ("chatid", "/chatid", "myid"):
+        env.delivered.clear()
+        consumed = await maybe_handle_decision(
+            platform=PLATFORM, agent_id=AGENT_ID, inbound=_Inbound(text)
+        )
+        assert consumed is True
+        assert len(env.delivered) == 1
+        assert CHAT in env.delivered[0].text
+        assert PLATFORM in env.delivered[0].text
+
+
+# --- notify_pending_decision -----------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_notify_pending_decision_posts_to_linked_chat(db, env):
+    from agentos.channels.decisions import notify_pending_decision
+
+    await _seed_run(db, session_channel=PLATFORM)
+    approval = ApprovalRequest(
+        id=str(uuid.uuid4()),
+        run_id="r1",
+        call_id="call-9",
+        capability_name="terminal",
+        args='{"cmd": "rm -rf /tmp/x"}',
+        status="pending",
+    )
+    db.add(approval)
+    await db.commit()
+
+    await notify_pending_decision(run_id="r1", request_id=approval.id, kind="approval")
+    assert len(env.delivered) == 1
+    text = env.delivered[0].text
+    assert f"approve {decision_ref(approval.id)}" in text
+    assert "terminal" in text
+
+
+@pytest.mark.asyncio
+async def test_notify_pending_decision_skips_undecidable_chat(db, env):
+    from agentos.channels.decisions import notify_pending_decision
+
+    # Session chat is outside the allow-list — it could never have created a
+    # session in practice, but the gate must still fail closed.
+    contact = Contact(id="c2", channel=PLATFORM, bot_id=AGENT_ID, external_user_id=OUTSIDER_CHAT)
+    session = Session(
+        id="s2",
+        agent_id=AGENT_ID,
+        contact_id="c2",
+        channel=PLATFORM,
+        external_user_id=OUTSIDER_CHAT,
+    )
+    run = Run(
+        id="r2",
+        session_id="s2",
+        contact_id="c2",
+        agent_id=AGENT_ID,
+        status="running",
+        trigger="user_message",
+    )
+    db.add_all([contact, session, run])
+    approval = ApprovalRequest(
+        id=str(uuid.uuid4()),
+        run_id="r2",
+        call_id="call-10",
+        capability_name="terminal",
+        args="{}",
+        status="pending",
+    )
+    db.add(approval)
+    await db.commit()
+
+    await notify_pending_decision(run_id="r2", request_id=approval.id, kind="approval")
+    assert env.delivered == []
+
+
+# --- prompt formatting ------------------------------------------------------------
+
+
+def test_format_approval_prompt_includes_ref_and_deadline():
+    approval = ApprovalRequest(
+        id="abcdef12-0000",
+        run_id="r",
+        call_id="c",
+        capability_name="terminal",
+        args="{}",
+        status="pending",
+        deadline_at=datetime(2030, 1, 1, tzinfo=UTC),
+    )
+    text = format_approval_prompt(approval, '{"cmd": "ls"}')
+    assert "Approval abcdef12" in text
+    assert "terminal" in text
+    assert "approve abcdef12" in text
+    assert "Expires" in text
+
+
+def test_format_elicitation_prompt_lists_options():
+    elicitation = ElicitationRequest(
+        id="1234abcd-0000",
+        run_id="r",
+        call_id="c",
+        question="Which market?",
+        options=json.dumps([{"label": "VN"}, {"label": "US"}]),
+        status="pending",
+    )
+    text = format_elicitation_prompt(elicitation)
+    assert "Question 1234abcd" in text
+    assert "VN / US" in text
+    assert "answer 1234abcd" in text

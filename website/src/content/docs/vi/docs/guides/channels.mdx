@@ -11,14 +11,14 @@ Channel thay đổi transport, không thay đổi authority. Capability, memory 
 
 ## Platform hỗ trợ
 
-| Platform | Inbound | Output | Giới hạn | Typing indicator |
-| --- | --- | --- | --- | --- |
-| Telegram | Polling hoặc webhook | Markdown | 4.096 ký tự/message | Có |
-| Discord | Webhook | Markdown | 2.000 ký tự/message | Không |
-| Zalo OA | Webhook | Plain text | Không có hard limit cho customer-service message | Không |
-| Zalo Bot Platform | Polling hoặc webhook | Markdown | 2.000 ký tự/message | Có |
+| Platform | Inbound | Media vào | Media ra | Output | Giới hạn | Typing indicator |
+| --- | --- | --- | --- | --- | --- | --- |
+| Telegram | Polling hoặc webhook | Ảnh, tài liệu | Ảnh, tài liệu | Markdown | 4.096 ký tự/message | Có |
+| Discord | Webhook | Attachment | File tới 25 MiB/file | Markdown | 2.000 ký tự/message | Không |
+| Zalo OA | Webhook | Ảnh, file | Ảnh ≤1 MB, PDF/DOC/DOCX/CSV ≤5 MB | Plain text | Không có hard limit cho customer-service message | Không |
+| Zalo Bot Platform | Polling hoặc webhook | Ảnh, file | Ảnh, file | Markdown | 2.000 ký tự/message | Có |
 
-Reply dài được chia gần newline hoặc word boundary. Plain-text channel bỏ Markdown cơ bản. Chỉ payload text được hỗ trợ mới tạo run.
+Reply dài được chia gần newline hoặc word boundary. Plain-text channel bỏ Markdown cơ bản. Message text tạo run; trên mọi adapter, media được hỗ trợ cũng tạo run — file được lưu vào workspace của agent như upload từ dashboard, caption (hoặc placeholder) trở thành prompt. Media mà platform không hỗ trợ nhận reply "không hỗ trợ" rõ ràng thay vì bị bỏ qua âm thầm. Link media của platform chỉ được tải từ CDN host đã biết của platform đó, sau khi chat vượt qua allow-list.
 
 ## Trước khi kết nối
 
@@ -62,17 +62,35 @@ Webhook route không dùng operator session; hãy cấu hình secret và không 
 
 Tạo bot bằng BotFather, thêm Telegram channel, bind agent và chọn Polling cho local hoặc Webhook cho HTTPS public. Webhook cần đăng ký URL và secret với Telegram. Adapter gửi typing indicator và chia reply trên 4.096 ký tự.
 
+### Ảnh và file trên Telegram
+
+**Gửi file cho bot.** Ảnh và document Telegram chỉ được tải xuống sau khi chat vượt qua allow-list của channel, rồi lưu vào workspace của agent dưới `attachments/` giống hệt upload từ dashboard — agent đọc bằng file tool thông thường. Caption trở thành prompt; file không caption vẫn chạy với prompt placeholder. Giới hạn media giống dashboard: ảnh 15 MiB, file khác 20 MiB. File quá lớn hoặc không tải được sẽ có reply báo rõ, không bao giờ chạy thiếu attachment một cách âm thầm.
+
+Caption của media không thể kích hoạt `chatid` hay decision command — ảnh caption `approve a1b2c3d4` chỉ là text cho agent, không phải consent.
+
+**Gửi file ngược lại.** Agent không thể đẩy đường dẫn workspace tùy ý ra chat. Nó phải chủ động chọn file qua capability `channel_send_file` — grant opt-in bạn thêm cho từng agent (không bao giờ nằm trong bộ all-tools mặc định). Tool kiểm tra path nằm trong workspace, snapshot bytes kèm SHA-256, rồi xếp lịch gửi về đúng conversation gốc khi run kết thúc. Giới hạn: 8 file / 40 MiB mỗi run, ảnh tới 15 MiB, file khác tới 20 MiB.
+
+Mỗi file được gửi riêng: ảnh nhỏ đi dạng photo, còn lại dạng document. Receipt ghi kết quả từng phần — file lỗi không làm text có vẻ đã tới, kết quả transport mơ hồ được đánh dấu *uncertain* thay vì gửi lại mù. Gửi lại dùng snapshot bytes đã lưu, nên sửa file trong workspace sau đó không đổi thứ được gửi.
+
+Với schedule, file chỉ được gửi khi result destination bật **Include files the agent selects** (`file_policy: "selected"`). Schedule chỉ-gửi-text vẫn chỉ gửi text — schedule hiện có không bị ảnh hưởng.
+
 ## Discord
 
-Tạo application/bot trong Discord developer portal, bật message-content intent, thêm bot vào server hoặc DM, rồi thêm Discord channel ở webhook mode. Discord polling hiện không được hỗ trợ bởi dashboard; reply chia ở 2.000 ký tự.
+Tạo application/bot trong Discord developer portal, bật message-content intent, thêm bot vào server hoặc DM, rồi thêm Discord channel ở webhook mode. Discord polling hiện không được hỗ trợ bởi dashboard; reply chia ở 2.000 ký tự. Lưu ý: message chat thường chỉ tới được CaberOS nếu có gateway adapter forward — hiện chưa implement; thực tế Discord hiện hoạt động qua slash command hoặc payload do hệ thống ngoài forward.
+
+**Media.** Attachment của message (ảnh và file) được tải từ Discord CDN chỉ sau khi chat vượt qua allow-list, rồi lưu như upload từ dashboard. File được chọn gửi ngược lại qua multipart upload của Discord — mỗi file thành một message riêng, ảnh hiển thị inline. Discord giới hạn 25 MiB/file trên server chưa boost; file lớn hơn fail rõ ràng theo từng phần.
 
 ## Zalo OA
 
 Tạo/chọn Zalo Official Account, lấy access token, thêm **Zalo OA** channel ở webhook mode, cấu hình HTTPS webhook và secret rồi gửi customer-service text. Zalo OA không có polling API; output là plain text.
 
+**Media.** Event `user_send_image`/`user_send_file` tạo attachment từ payload message; download bị giới hạn trong Zalo CDN host và file có checksum được verify. File gửi đi bị giới hạn hơn nhiều so với platform khác: upload API của Zalo OA chỉ nhận ảnh (JPG/PNG) tới 1 MB và file PDF/DOC/DOCX/CSV tới 5 MB — loại khác fail rõ ràng theo từng file.
+
 ## Zalo Bot Platform
 
 Tạo bot trong Zalo Bot Manager, thêm token, tạo **Zalo Bot** channel, chọn polling cho local hoặc webhook cho public và test bằng destination chat ID. Adapter hỗ trợ typing indicator và Markdown 2.000 ký tự.
+
+**Media.** Event `message.image.received` và `message.file.received` tạo attachment (`photo_url`/`file_url` chỉ được tải sau khi qua allow-list; Zalo lưu ý link có thể hết hạn). Link được gửi dưới dạng `message.link.received` được xử lý như text. Chiều gửi: ảnh JPEG/PNG/WebP nhỏ đi qua `sendPhoto`, còn lại qua `sendFile`. Sticker, voice và loại media khác nhận reply "không hỗ trợ" rõ ràng.
 
 ## Contact và session mapping
 
@@ -87,6 +105,24 @@ CaberOS resolve contact theo platform, bot/agent binding và external user ID. H
 | `auto_approve` | Tiếp tục không cần interactive confirmation. |
 
 Policy thiếu/không rõ fail closed thành deny. Policy chỉ ảnh hưởng call đã được grant nhưng cần approval. Khi test channel mới, dùng `deny` trước.
+
+## Decision replies
+
+Channel cũng có thể trả lời approval và câu hỏi làm rõ đang chờ trực tiếp, không cần mở dashboard. Ai được phép nhắn bot thì được phép quyết định — quyền decision đi theo cùng policy allowed-senders với chat. Trên channel mở, bất kỳ ai tìm thấy bot đều có thể approve; trên channel giới hạn, chỉ các chat trong allow-list mới quyết định được.
+
+Khi một run thuộc session của channel cần quyết định, CaberOS sẽ gửi prompt tới chat đó:
+
+```text
+Approval a1b2c3d4: terminal needs your decision.
+Args: {"cmd": "ls"}
+Reply "approve a1b2c3d4" or "reject a1b2c3d4".
+```
+
+Câu hỏi hoạt động tương tự với `answer <ref> <câu trả lời>`. Command được parse deterministic — model không bao giờ diễn giải việc một tin nhắn có tính là đồng ý hay không. Việc resolve dùng chung lifecycle với dashboard: response hợp lệ đầu tiên thắng, response thứ hai sẽ báo trạng thái đã ghi, và request đã hết hạn hoặc đã quyết định không thể hồi sinh. Approval qua channel không tạo session grant.
+
+Tính năng này hoạt động trên mọi channel nhận được tin nhắn text — Telegram, Zalo Bot (polling), và Discord/Zalo OA (webhook). Channel chỉ gửi notification không thể nhận decision.
+
+Để tìm chat ID, nhắn cho bot `chatid` (hoặc `/chatid`, `myid`) — bot sẽ trả lời kèm chat ID đó, kể cả khi chat chưa nằm trong allow-list. ID chỉ được echo lại cho chính người gửi nên an toàn để dùng khi onboarding.
 
 ## Test delivery
 

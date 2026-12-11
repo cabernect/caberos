@@ -31,9 +31,31 @@ An operating system's job is identity, permissions, resource accounting, mediate
 
 Adding a new integration (Notion, GitHub, Slack) is a new capability, not a new subsystem. The design doesn't change.
 
+## v0.2.8 — Reliable Everyday Automation
+
+*Released 2026-12-11 — W5 integrated verification passed. See the
+[changelog](CHANGELOG.md) and the
+[v0.2.8 plan](docs/plans/v0.2.8-release-plan.md) for scope and evidence.*
+
+- **Scheduled result delivery** — a schedule can pin a channel destination;
+  each completed occurrence's final answer is delivered with honest
+  `sent`/`failed`/`uncertain` receipts, and resend never reruns the work.
+- **Channel media both ways** — Telegram, Discord, Zalo Bot and Zalo OA
+  receive supported media into the workspace; outbound files go through the
+  opt-in `channel_send_file` capability with per-part delivery receipts.
+  Schedules opt in via `file_policy: "selected"`.
+- **Text-based HITL on channels** — pending approvals and questions are
+  posted to the chat and resolved with `approve|reject|answer <ref>`;
+  decision authority follows each channel's allowed-senders policy.
+- **Memory visibility** — learned durable entries are listed with
+  revision-checked correct and soft-revoke forget actions.
+- **Honest spend accounting** — Overview, Spend, per-run costs and the
+  session-learning bucket all reconcile to the model-call ledger,
+  including media, compaction and session-close calls.
+
 ## v0.2.7 — Agent Interaction & Continuity
 
-*Released 2026-12-04. See the
+*Released 2026-12-07. See the
 [changelog](CHANGELOG.md) and the
 [v0.2.7 plan](docs/plans/v0.2.7-release-plan.md) for scope and evidence.*
 
@@ -106,13 +128,16 @@ and [v0.2.1 release plan](docs/plans/v0.2.1-release-plan.md).*
 
 ### Roadmap
 
-- **Current release: v0.2.7** — Agent Interaction & Continuity, built on
-  the released v0.2.6 Agent Rooms & Collaboration baseline.
-- **Later candidate** — workflows/sequence execution remain uncommitted; no
-  workflow engine, automatic sequence runner or delivery date.
+- **Current release: v0.2.8** — Reliable Everyday
+  Automation: scheduled-result delivery, channel media and decisions,
+  memory visibility and ledger-reconciled spend. Built on the released
+  v0.2.7 Agent Interaction & Continuity baseline.
+- **Next direction** — workflows/sequence execution remain an uncommitted
+  candidate; no workflow engine, automatic sequence runner or delivery
+  date.
 - **Release history and boundaries** — see the [changelog](CHANGELOG.md) and
-  [product roadmap](docs/PRODUCT.md#roadmap). Remote terminals, realtime voice,
-  video generation and agent-authored apps are not part of v0.2.7.
+  [product roadmap](docs/PRODUCT.md#roadmap). Remote terminals, realtime voice
+  and agent-authored apps are not part of v0.2.8.
 
 ## Features
 
@@ -614,6 +639,22 @@ Use the Playwright MCP server for real-browser testing. See `AGENTS.md` for deta
 
 ## Roadmap
 
+### Current And Next
+
+- **v0.2.7 (released)** — rooms from v0.2.6 plus decision lifecycle,
+  conversational scheduling, per-agent autonomy and memory-layer improvements.
+- **v0.2.8 (released)** — explicit scheduled-result
+  delivery, channel media and text-based decisions, focused memory controls
+  and ledger-reconciled spend/trace accounting. See the
+  [plan](docs/plans/v0.2.8-release-plan.md) and
+  [evidence](docs/plans/v0.2.8/test_result/) for journeys, failure cases and
+  acceptance checks.
+
+### Earlier Release Highlights
+
+The following records summarize earlier releases; deferred items are not
+promises for v0.2.8.
+
 ### v0.1 (released)
 
 - [x] Real-model chat, SSE streaming, files, sandbox, approvals, and elicitation
@@ -624,7 +665,7 @@ Use the Playwright MCP server for real-browser testing. See `AGENTS.md` for deta
 - [x] Stable HITL, concurrent runs, SQLite resilience, and durable run lifecycle
 - [x] Operator notifications, web extraction/pagination, and MCP runtime hardening
 
-### v0.2.0 — Agent Workbench (integrated on `feat/v0.2.0`, release pending)
+### v0.2.0 — Agent Workbench (released)
 
 - [x] Artifact Studio — DOCX/PPTX/XLSX/PDF from structured specs; immutable revisions, restore, external-edit conflict handling
 - [x] Workspace, composer, and chat previews for documents, slides, sheets, PDFs, media, and code
@@ -644,7 +685,7 @@ Use the Playwright MCP server for real-browser testing. See `AGENTS.md` for deta
 
 See the detailed [`v0.2.0 release plan`](docs/plans/v0.2-release-plan.md).
 
-### v0.2.1 — Honest Vault, Workspace & Tools (implemented on release branch)
+### v0.2.1 — Honest Vault, Workspace & Tools (released)
 
 - [x] Visible, session-scoped `/compact` outcomes
 - [x] Existing-folder selection, session workspace pins, and provenance-aware previews
@@ -653,7 +694,7 @@ See the detailed [`v0.2.0 release plan`](docs/plans/v0.2-release-plan.md).
 - [x] Batch dictation and explicit Read Aloud
 - [x] Local terminal backend selection and execution lifecycle hardening
 
-### v0.2.2 and later — Connected Knowledge, Tasks & Richer Preview (planned)
+### Uncommitted Backlog — Connected Knowledge And Tasks
 
 - [ ] OneDrive and SharePoint file/folder Knowledge Sources
 - [ ] Google Drive and Shared Drive file/folder Knowledge Sources
@@ -670,7 +711,8 @@ planned rather than delivered by v0.2.1.
 - [ ] Task → Plan → Run → Artifact relationships
 - [ ] Webhook, inbox, calendar, file-change, and connector event triggers
 - [ ] Reusable approved automation templates
-- [ ] Inline approval and elicitation through supported external channels
+- [x] Inline approval and elicitation through supported external channels
+  (shipped in v0.2.8 for text decisions on all adapters)
 
 ### Later
 

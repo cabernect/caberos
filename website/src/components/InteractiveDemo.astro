@@ -1,0 +1,429 @@
+---
+import Icon from "./Icon.astro";
+import { demoContent } from "./product-demo-content";
+
+interface Props {
+  isVietnamese?: boolean;
+  variant?: "hero" | "story" | "inspector";
+}
+const { isVietnamese: vi = false, variant = "hero" } = Astro.props;
+const copy = demoContent(vi);
+const task = copy.tasks[0];
+---
+
+<div class={`experience experience-${variant}`} data-demo-root data-locale={vi ? "vi" : "en"} data-decision="pending" data-reveal={variant === "hero" ? "" : undefined} data-reveal-initial={variant === "hero" ? "" : undefined}>
+  {variant === "hero" && (
+    <>
+      <div class="demo-topline"><span class="example-dot"></span>{vi ? "Thử một ví dụ" : "A little room to explore"}<span class="example-badge">{vi ? "Tương tác" : "Interactive"}</span></div>
+      <div class="task-picker" role="group" aria-label={vi ? "Chọn tác vụ mẫu" : "Choose a sample task"}>
+        {copy.tasks.map((item, i) => (
+          <button type="button" data-task-index={i} aria-pressed={i === 0 ? "true" : "false"} disabled>{item.label}</button>
+        ))}
+      </div>
+      <div class="playground">
+        <div class="playground-bar"><span class="workspace-label"><Icon name="layers" size={15} />{vi ? "Workspace của bạn" : "Your workspace"}</span><span class="run-status" data-demo-text="status">{copy.pending}</span></div>
+        <div class="request-block">
+          <span class="small-label">{vi ? "Bạn giao việc" : "You ask"}</span>
+          <p data-demo-text="prompt">{task.prompt}</p>
+        </div>
+        <div class="proposed-action">
+          <span class="tool-symbol"><Icon name="terminal" size={19} /></span>
+          <div><span class="small-label">{vi ? "Bước đề xuất" : "Proposed next step"}</span><code data-demo-text="tool">{task.tool}</code></div>
+          <div class="boundary-hint">
+            <button type="button" class="scope-button" data-hint aria-pressed="false" aria-describedby="hero-boundary-tip" aria-label={vi ? "Giải thích phạm vi truy cập" : "Explain the access boundary"}><Icon name="shield" size={16} /><span>{vi ? "Phạm vi" : "Boundary"}</span></button>
+            <span class="boundary-tip" role="tooltip" id="hero-boundary-tip" data-demo-text="boundary">{task.boundary}</span>
+          </div>
+        </div>
+        <div class="decision-slot">
+          <div data-when="pending" class="permission-panel">
+            <div class="permission-heading"><Icon name="shield" size={19} /><b>{vi ? "Cho phép bước này?" : "Let this step happen?"}</b></div>
+            <code class="target" data-demo-text="target">{task.target}</code>
+            <p class="policy-note">{vi ? "Chính sách mẫu: hỏi trước. Bạn có thể thử cả hai lựa chọn." : "Example policy: ask first. Try either choice."}</p>
+            <div class="decision-actions">
+              <button type="button" class="demo-button primary" data-choose="allowed" disabled>{vi ? "Cho phép một lần" : "Allow once"}<Icon name="arrow" size={14} /></button>
+              <button type="button" class="demo-button" data-choose="denied" disabled>{vi ? "Từ chối" : "Deny"}</button>
+            </div>
+          </div>
+          <div data-when="allowed" hidden class="result-panel">
+            <span class="result-kicker"><Icon name="check" size={17} />{vi ? "Kết quả mẫu" : "Sample result"}</span>
+            <h3 tabindex="-1" data-outcome-focus data-demo-text="title">{task.title}</h3>
+            <p data-demo-text="summary">{task.summary}</p>
+            <button type="button" class="demo-button primary" data-open-report>{vi ? "Mở bản mẫu" : "Open the sample"}<Icon name="book" size={15} /></button>
+          </div>
+          <div data-when="denied" hidden class="denied-panel">
+            <span class="result-kicker"><Icon name="shield" size={17} />{vi ? "Ranh giới được giữ" : "Boundary respected"}</span>
+            <h3 tabindex="-1" data-outcome-focus>{vi ? "Không là không." : "No means no."}</h3>
+            <p>{copy.denyText}</p>
+            <button type="button" class="demo-button" data-reset>{vi ? "Thử lựa chọn khác" : "Try another decision"}<Icon name="arrow" size={15} /></button>
+          </div>
+        </div>
+        <div class="run-rail" aria-label={vi ? "Các bước trong ví dụ" : "Example steps"}>
+          {copy.steps.map((step, i) => <span data-rail-step={i}><i>{`0${i + 1}`}</i>{step}</span>)}
+        </div>
+      </div>
+      <div class="demo-caption"><span>{vi ? "Ví dụ minh họa · Không gọi AI hay dịch vụ ngoài" : "Illustrative demo · No AI calls or external requests"}</span><button type="button" data-reset disabled>{vi ? "Làm lại" : "Reset"} <span aria-hidden="true">↺</span></button></div>
+      <p class="demo-announcement" role="status" aria-live="polite" data-announcement></p>
+      <noscript><p class="fallback-note">{vi ? "Bật JavaScript để thử các lựa chọn. Đây là minh họa tĩnh, không phải agent đang chạy." : "Enable JavaScript to try the choices. This is a static illustration, not a running agent."}</p></noscript>
+      <dialog class="sample-dialog" aria-labelledby="sample-title" data-report>
+        <div class="report-toolbar"><span><Icon name="book" size={16} /><span data-demo-text="file">{task.file}</span></span><form method="dialog"><button class="demo-button" aria-label={vi ? "Đóng bản mẫu" : "Close sample"}>{vi ? "Đóng" : "Close"} <span aria-hidden="true">×</span></button></form></div>
+        <div class="report-body">
+          <span class="small-label">{vi ? "Nội dung mẫu soạn sẵn · Không phải kết quả AI" : "Prepared sample · Not generated by AI"}</span>
+          <h2 id="sample-title" data-demo-text="title">{task.title}</h2>
+          <p data-demo-text="summary">{task.summary}</p>
+          <ol>{task.points.map((point, i) => <li data-point={i}>{point}</li>)}</ol>
+          <p class="report-source" data-demo-text="source">{task.source}</p>
+        </div>
+      </dialog>
+    </>
+  )}
+  {variant === "story" && (
+    <section class="story-section" id="demo" aria-labelledby="demo-title">
+      <div class="story-heading" data-reveal>
+        <p class="section-eyebrow">{vi ? "Từ ý định đến kết quả" : "From intent to outcome"}</p>
+        <h2 id="demo-title">{vi ? "Tự chủ làm việc.\nKhông vượt ranh giới." : "Independent work.\nNot unchecked action."}</h2>
+        <p>{vi ? "Cuộn để khám phá cùng ví dụ bạn vừa chọn. Không phải video, không phải tác vụ thật." : "Scroll through the example you chose. Not a video. Not a live agent."}</p>
+      </div>
+      <div class="story-layout">
+        <div class="story-visual" data-reveal>
+          <div class="story-visual-top"><span class="small-label">{vi ? "Bên trong ví dụ" : "Inside the example"}</span><span class="stage-counter" data-stage-number>01 / 04</span></div>
+          <div class="story-path" aria-hidden="true">
+            <span class="path-node"><Icon name="chat" size={25} /></span><span class="path-link"></span><span class="path-node"><Icon name="shield" size={25} /></span><span class="path-link"></span><span class="path-node"><Icon name="book" size={25} /></span>
+          </div>
+          {copy.steps.map((step, i) => (
+            <div class="story-panel" data-story-panel={i} hidden={i !== 0}>
+              <span class="section-eyebrow">{`0${i + 1}`} / {step}</span>
+              {i === 0 && <><h3 data-demo-text="prompt">{task.prompt}</h3><p>{vi ? "Bạn xác định mục tiêu. Agent tìm bước tiếp theo." : "You set the goal. The agent finds a next step."}</p></>}
+              {i === 1 && <><h3><code data-demo-text="tool">{task.tool}</code></h3><code class="story-target" data-demo-text="target">{task.target}</code><p data-demo-text="boundary">{task.boundary}</p></>}
+              {i === 2 && <><h3 data-demo-text="status">{copy.pending}</h3><p data-demo-text="decisionDetail">{copy.pendingText}</p><div class="decision-actions" data-when="pending"><button type="button" class="demo-button primary" data-choose="allowed" disabled>{vi ? "Cho phép ví dụ" : "Allow example"}</button><button type="button" class="demo-button" data-choose="denied" disabled>{vi ? "Từ chối" : "Deny"}</button></div></>}
+              {i === 3 && <><h3 data-demo-text="outcomeTitle">{copy.pending}</h3><p data-demo-text="decisionDetail">{copy.pendingText}</p><button type="button" class="demo-button primary" data-open-report data-when="allowed" hidden>{vi ? "Xem bản mẫu" : "Explore the sample"}<Icon name="arrow" size={15} /></button><a class="inline-link" href="#hero-title" data-when="pending">{vi ? "Thử quyết định ở đầu trang" : "Try the decision at the top"} <Icon name="arrow" size={15} /></a><button type="button" class="demo-button" data-reset data-when="denied" hidden>{vi ? "Thử lại" : "Try again"}</button></>}
+            </div>
+          ))}
+          <div class="story-stage-controls" role="group" aria-label={vi ? "Khám phá từng bước" : "Explore each step"}>
+            {copy.steps.map((step, i) => <button type="button" data-stage={i} aria-pressed={i === 0 ? "true" : "false"} disabled aria-label={`${i + 1}. ${step}`}>{`0${i + 1}`}</button>)}
+          </div>
+        </div>
+        <ol class="story-chapters">
+          {copy.stages.map(([title, description], i) => (
+            <li class="story-chapter" data-chapter={i} data-reveal>
+              <span class="chapter-number">{`0${i + 1}`}</span>
+              <h3>{title}</h3><p>{description}</p>
+              <code class="mobile-story-detail" data-demo-text={["prompt", "target", "status", "outcomeTitle"][i]}>{[task.prompt, task.target, copy.pending, copy.pending][i]}</code>
+            </li>
+          ))}
+        </ol>
+      </div>
+    </section>
+  )}
+  {variant === "inspector" && (
+    <div class="activity-inspector" data-reveal>
+      <div class="inspector-heading"><Icon name="activity" size={20} /><div><span class="small-label">{vi ? "Cùng ví dụ bạn đã chọn" : "The same example you chose"}</span><h3>{vi ? "Mở từng bước." : "Leave nothing a black box."}</h3></div></div>
+      <p class="inspector-intro" data-demo-text="prompt">{task.prompt}</p>
+      <div class="activity-list">
+        <details class="activity-row" open>
+          <summary><span class="activity-marker"></span><span>{vi ? "Yêu cầu đã nhận" : "Request received"}</span><span class="row-plus" aria-hidden="true">+</span></summary>
+          <div class="activity-detail"><p data-demo-text="prompt">{task.prompt}</p><span>{vi ? "Nguồn: lựa chọn của bạn trên trang này." : "Source: your selection on this page."}</span></div>
+        </details>
+        <details class="activity-row">
+          <summary><span class="activity-marker"></span><span>{vi ? "Tool & phạm vi" : "Tool & scope"}</span><span class="row-plus" aria-hidden="true">+</span></summary>
+          <div class="activity-detail"><code data-demo-text="tool">{task.tool}</code><p data-demo-text="target">{task.target}</p><span data-demo-text="boundary">{task.boundary}</span></div>
+        </details>
+        <details class="activity-row">
+          <summary><span class="activity-marker decision-marker"></span><span data-demo-text="status">{copy.pending}</span><span class="row-plus" aria-hidden="true">+</span></summary>
+          <div class="activity-detail"><p data-demo-text="decisionDetail">{copy.pendingText}</p><span>{vi ? "Chính sách ví dụ: hỏi trước. Không đổi quyền thật." : "Example policy: ask first. No real permissions change."}</span></div>
+        </details>
+        <details class="activity-row">
+          <summary><span class="activity-marker outcome-marker"></span><span>{vi ? "Kết quả" : "Outcome"}</span><span class="row-plus" aria-hidden="true">+</span></summary>
+          <div class="activity-detail"><p data-demo-text="decisionDetail">{copy.pendingText}</p><button type="button" class="demo-button" data-when="allowed" hidden data-open-report>{vi ? "Mở bản mẫu" : "Open sample"}</button><a class="inline-link" href="#hero-title" data-when="pending">{vi ? "Thử lựa chọn của bạn" : "Make your choice"} <Icon name="arrow" size={15} /></a><button type="button" class="demo-button" data-reset data-when="denied" hidden>{vi ? "Làm lại ví dụ" : "Reset example"}</button></div>
+        </details>
+      </div>
+      <p class="inspector-footer"><Icon name="shield" size={14} />{vi ? "Minh họa tương tác, không phải log chạy thật. Không bịa token hay chi phí." : "Interactive illustration, not execution logs. No invented tokens or costs."}</p>
+    </div>
+  )}
+</div>
+
+<script>
+  import { demoContent } from "./product-demo-content";
+
+  const roots = [...document.querySelectorAll<HTMLElement>("[data-demo-root]")];
+  const hero = document.querySelector<HTMLElement>(".experience-hero");
+  if (hero) {
+    const copy = demoContent(hero.dataset.locale === "vi");
+    type Decision = "pending" | "allowed" | "denied";
+    let selected = 0;
+    let decision: Decision = "pending";
+    const report = hero.querySelector<HTMLDialogElement>("[data-report]");
+    const announcement = hero.querySelector<HTMLElement>("[data-announcement]");
+    const motion = matchMedia("(prefers-reduced-motion: reduce)");
+
+    const render = () => {
+      const task = copy.tasks[selected];
+      const values: Record<string, string> = {
+        ...task, points: "", status: copy[decision],
+        decisionDetail: decision === "pending" ? copy.pendingText : decision === "allowed" ? copy.allowText : copy.denyText,
+        outcomeTitle: decision === "allowed" ? task.title : copy[decision],
+      };
+      for (const root of roots) {
+        root.dataset.decision = decision;
+        root.querySelectorAll<HTMLElement>("[data-demo-text]").forEach((el) => {
+          el.textContent = values[el.dataset.demoText ?? ""] ?? "";
+        });
+        root.querySelectorAll<HTMLElement>("[data-when]").forEach((el) => {
+          el.hidden = el.dataset.when !== decision;
+        });
+        root.querySelectorAll<HTMLButtonElement>("[data-task-index]").forEach((button) => {
+          button.setAttribute("aria-pressed", String(Number(button.dataset.taskIndex) === selected));
+        });
+        root.querySelectorAll<HTMLElement>("[data-point]").forEach((el) => {
+          el.textContent = task.points[Number(el.dataset.point)];
+        });
+        root.querySelectorAll<HTMLElement>("[data-rail-step]").forEach((el) => {
+          const step = Number(el.dataset.railStep);
+          el.dataset.active = String(decision === "allowed" || step < 3);
+        });
+      }
+    };
+
+    roots.forEach((root) => {
+      root.querySelectorAll<HTMLButtonElement>("button[disabled]").forEach((button) => { button.disabled = false; });
+      root.addEventListener("click", (event) => {
+        const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>("button") : null;
+        if (!button) return;
+        if (button.hasAttribute("data-task-index")) {
+          selected = Number(button.dataset.taskIndex);
+          decision = "pending";
+        } else if (button.hasAttribute("data-choose")) {
+          decision = button.dataset.choose === "allowed" ? "allowed" : "denied";
+        } else if (button.hasAttribute("data-reset")) {
+          decision = "pending";
+        } else if (button.hasAttribute("data-open-report")) {
+          if (decision === "allowed") report?.showModal();
+          return;
+        } else if (button.hasAttribute("data-hint")) {
+          const hint = button.parentElement;
+          if (hint) {
+            const pinned = hint.toggleAttribute("data-pinned");
+            hint.toggleAttribute("data-dismissed", !pinned);
+            button.setAttribute("aria-pressed", String(pinned));
+          }
+          return;
+        } else return;
+        render();
+        if (announcement) announcement.textContent = `${copy.tasks[selected].label}. ${copy[decision]}.`;
+        if (button.hasAttribute("data-choose") && root === hero) {
+          hero.querySelector<HTMLElement>(`[data-when="${decision}"] [data-outcome-focus]`)?.focus({ preventScroll: true });
+        } else if (button.hasAttribute("data-reset") && root === hero) {
+          hero.querySelector<HTMLButtonElement>('[data-choose="allowed"]')?.focus({ preventScroll: true });
+        } else if (button.hasAttribute("data-choose") || button.hasAttribute("data-reset")) {
+          const next = root.querySelector<HTMLElement>('[data-story-panel]:not([hidden]) h3, .inspector-heading h3');
+          next?.setAttribute("tabindex", "-1");
+          next?.focus({ preventScroll: true });
+        }
+        if (button.hasAttribute("data-task-index") && !motion.matches) {
+          hero.querySelectorAll<HTMLElement>(".request-block, .proposed-action").forEach((el, i) => {
+            el.animate([{ opacity: 0, transform: "translateY(8px)" }, { opacity: 1, transform: "none" }], {
+              duration: 320, delay: i * 90, easing: "ease-out", fill: "backwards",
+            });
+          });
+        }
+      });
+    });
+    hero.querySelectorAll<HTMLElement>(".boundary-hint").forEach((hint) => {
+      hint.addEventListener("pointerenter", () => hint.removeAttribute("data-dismissed"));
+      hint.addEventListener("focusin", () => hint.removeAttribute("data-dismissed"));
+    });
+    const dismissHints = () => {
+      hero.querySelectorAll<HTMLElement>(".boundary-hint").forEach((hint) => {
+        hint.removeAttribute("data-pinned");
+        hint.setAttribute("data-dismissed", "");
+        hint.querySelector("button")?.setAttribute("aria-pressed", "false");
+      });
+    };
+    document.addEventListener("click", (event) => {
+      if (event.target instanceof Element && !event.target.closest(".boundary-hint")) dismissHints();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") dismissHints();
+    });
+    render();
+  }
+
+  const story = document.querySelector<HTMLElement>(".experience-story");
+  if (story) {
+    const chapters = [...story.querySelectorAll<HTMLElement>("[data-chapter]")];
+    const showStage = (stage: number) => {
+      story.dataset.stage = String(stage);
+      story.querySelectorAll<HTMLElement>("[data-story-panel]").forEach((panel) => { panel.hidden = Number(panel.dataset.storyPanel) !== stage; });
+      story.querySelectorAll<HTMLElement>("[data-stage]").forEach((button) => button.setAttribute("aria-pressed", String(Number(button.dataset.stage) === stage)));
+      const counter = story.querySelector("[data-stage-number]");
+      if (counter) counter.textContent = `0${stage + 1} / 04`;
+      chapters.forEach((chapter, i) => { chapter.dataset.current = String(i === stage); });
+    };
+    story.querySelectorAll<HTMLButtonElement>("[data-stage]").forEach((button) => {
+      button.addEventListener("click", () => showStage(Number(button.dataset.stage)));
+    });
+    if ("IntersectionObserver" in window) {
+      const observer = new IntersectionObserver(() => {
+        if (!matchMedia("(min-width: 801px)").matches) return;
+        const nearest = chapters.reduce((best, chapter, i) => {
+          const distance = Math.abs(chapter.getBoundingClientRect().top - innerHeight * .4);
+          return distance < best.distance ? { distance, index: i } : best;
+        }, { distance: Infinity, index: 0 });
+        showStage(nearest.index);
+      }, { rootMargin: "-20% 0px -35% 0px", threshold: [0, .25, .5, .75, 1] });
+      chapters.forEach((chapter) => observer.observe(chapter));
+    }
+    showStage(0);
+  }
+</script>
+
+<style>
+  .experience { min-width: 0; }
+  .experience [hidden] { display: none !important; }
+  .experience button { font: inherit; cursor: pointer; }
+  .experience button:disabled { cursor: default; opacity: .6; }
+  .demo-topline { display: flex; align-items: center; gap: 8px; margin-bottom: 18px; color: var(--ink-2); font-size: 12px; }
+  .example-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--olive); }
+  .example-badge { margin-left: auto; border: 1px solid var(--line); padding: 4px 7px; border-radius: 4px; font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }
+  .task-picker { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+  .task-picker button { flex: 1 1 auto; padding: 10px 12px; min-height: 44px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--ink-2); font-size: 11px; transition: background 180ms, color 180ms; }
+  .task-picker button:hover, .task-picker button[aria-pressed="true"] { background: var(--olive-soft); color: var(--olive-dark); border-color: var(--olive); }
+  .playground { position: relative; border: 1px solid var(--line); border-radius: 14px; background: var(--white); box-shadow: 0 28px 64px -32px rgba(30, 35, 15, .3); }
+  .playground-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 16px 20px; border-bottom: 1px solid var(--line); font-size: 11px; }
+  .workspace-label { display: inline-flex; gap: 8px; align-items: center; color: var(--ink-2); }
+  .run-status { color: var(--olive-dark); font-weight: 500; }
+  .request-block { margin: 24px 22px 20px 68px; padding: 18px 20px; border-radius: 12px 12px 2px 12px; background: var(--ink); color: var(--paper); }
+  .small-label { display: block; font-family: "Geist Mono", monospace; font-size: 10px; font-weight: 400; letter-spacing: .04em; text-transform: uppercase; }
+  .request-block .small-label { opacity: .65; }
+  .request-block p { margin: 8px 0 0; font-size: 15px; line-height: 1.55; letter-spacing: -.015em; }
+  .proposed-action { position: relative; display: flex; align-items: center; gap: 12px; margin: 0 22px; padding: 12px 0 18px; }
+  .proposed-action::before { content: ""; position: absolute; top: -20px; left: 18px; height: 20px; border-left: 1px dashed var(--line); }
+  .tool-symbol { display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid var(--line); border-radius: 9px; color: var(--olive); }
+  .proposed-action .small-label { margin-bottom: 4px; color: var(--ink-3); }
+  code { font-family: "Geist Mono", monospace; font-size: 12px; overflow-wrap: anywhere; }
+  .boundary-hint { position: relative; margin-left: auto; }
+  .scope-button { display: flex; align-items: center; gap: 5px; min-height: 44px; padding: 0 8px; color: var(--olive-dark); border: 0; background: transparent; font-size: 11px !important; border-radius: 6px; }
+  .scope-button:hover { background: var(--olive-soft); }
+  .boundary-tip { display: none; position: absolute; z-index: 5; width: min(270px, 68vw); right: 0; bottom: calc(100% + 6px); padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--ink); color: var(--paper); box-shadow: var(--shadow); font-size: 12px; line-height: 1.65; }
+  .boundary-tip::after { content: ""; position: absolute; inset: 100% 0 auto; height: 8px; }
+  .boundary-hint:not([data-dismissed]):hover .boundary-tip, .boundary-hint:not([data-dismissed]):focus-within .boundary-tip, .boundary-hint[data-pinned] .boundary-tip { display: block; }
+  .decision-slot { min-height: 226px; padding: 0 22px 22px; }
+  .permission-panel, .result-panel, .denied-panel { padding: 18px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); }
+  .permission-panel { border-color: color-mix(in srgb, var(--amber) 35%, var(--line)); background: var(--cream); }
+  .permission-heading { display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--ink); }
+  .permission-heading svg { color: var(--amber); }
+  .target { display: block; padding: 10px 0 0; color: var(--ink-2); }
+  .policy-note { margin: 10px 0 14px; font-size: 11px; line-height: 1.6; color: var(--ink-2); }
+  .decision-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .demo-button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; padding: 10px 13px; border: 1px solid var(--line); border-radius: 6px; background: var(--white); color: var(--ink); font-size: 12px !important; font-weight: 500 !important; transition: background 180ms, border-color 180ms; }
+  .demo-button:hover { border-color: var(--olive); background: var(--olive-soft); }
+  .demo-button.primary { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+  .demo-button.primary:hover { background: var(--olive-dark); color: var(--paper); border-color: var(--olive-dark); }
+  .result-panel { background: var(--olive-soft); border-color: var(--olive); animation: result-arrive 350ms ease both; }
+  .result-kicker { display: flex; align-items: center; gap: 6px; color: var(--olive-dark); font-size: 11px; }
+  .result-panel h3, .denied-panel h3 { margin: 12px 0 8px; color: var(--ink); font-size: 22px; font-weight: 500; letter-spacing: -.04em; }
+  .result-panel p, .denied-panel p { margin: 0 0 16px; font-size: 12px; color: var(--ink-2); line-height: 1.65; }
+  .run-rail { display: grid; grid-template-columns: repeat(4, 1fr); padding: 14px 22px; gap: 10px; border-top: 1px solid var(--line); background: linear-gradient(90deg, var(--olive-soft), transparent); border-radius: 0 0 14px 14px; }
+  .run-rail span { color: var(--ink-3); font-size: 10px; line-height: 1.5; }
+  .run-rail i { display: block; width: fit-content; margin-bottom: 5px; font-family: "Geist Mono", monospace; font-size: 10px; font-style: normal; }
+  .run-rail [data-active="true"] { color: var(--olive-dark); }
+  .run-rail [data-active="true"] i { box-shadow: 0 2px var(--olive); }
+  .demo-caption { display: flex; align-items: start; justify-content: space-between; gap: 12px; margin-top: 14px; color: var(--ink-3); font-size: 10px; line-height: 1.7; }
+  .demo-caption > span { max-width: 80%; }
+  .demo-caption button { display: flex; gap: 6px; align-items: center; min-height: 32px; padding: 0; border: 0; background: transparent; color: var(--olive-dark); font-size: 11px; }
+  .demo-announcement { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .fallback-note { color: var(--ink-2); font-size: 12px; line-height: 1.7; }
+  .sample-dialog { position: fixed; width: min(620px, calc(100% - 32px)); max-height: calc(100dvh - 48px); padding: 0; overflow-y: auto; border: 1px solid var(--line); border-radius: 14px; background: var(--paper); color: var(--ink); box-shadow: var(--shadow); }
+  .sample-dialog::backdrop { background: rgba(12, 15, 8, .65); backdrop-filter: blur(5px); }
+  .report-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); font-size: 12px; }
+  .report-toolbar > span { display: flex; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+  .report-body { padding: 30px; }
+  .report-body .small-label { color: var(--olive-dark); line-height: 1.7; }
+  .report-body h2 { margin: 20px 0 12px; font-size: 32px; line-height: 1.1; letter-spacing: -.04em; font-weight: 500; }
+  .report-body p, .report-body li { font-size: 14px; line-height: 1.8; }
+  .report-body ol { padding-left: 20px; }
+  .report-body li { padding: 8px 0 8px 8px; }
+  .report-source { padding-top: 16px; border-top: 1px solid var(--line); color: var(--ink-2); font-size: 12px !important; }
+  .story-section { padding: 80px 0 32px; border-top: 1px solid var(--line); scroll-margin-top: 96px; }
+  .section-eyebrow { margin: 0 0 24px; color: var(--olive-dark); font-family: "Geist Mono", monospace; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
+  .story-heading h2 { white-space: pre-line; margin: 0 0 22px; font-size: clamp(2rem, 4.2vw, 3.6rem); font-weight: 500; letter-spacing: -.055em; line-height: 1.07; }
+  .story-heading > p:last-child { color: var(--ink-2); font-size: 14px; line-height: 1.8; }
+  .story-layout { display: grid; grid-template-columns: 1.1fr 1fr; gap: 100px; margin-top: 48px; align-items: start; }
+  .story-visual { position: sticky; top: 120px; min-height: 430px; padding: 28px; border: 1px solid var(--line); border-radius: 14px; background: radial-gradient(ellipse at 30% 0, var(--olive-soft), transparent 80%), var(--white); overflow: hidden; }
+  .story-visual-top { display: flex; justify-content: space-between; gap: 10px; color: var(--ink-2); }
+  .stage-counter { font-family: "Geist Mono", monospace; font-size: 11px; color: var(--olive-dark); }
+  .story-path { display: flex; align-items: center; margin: 38px 0; }
+  .path-node { display: grid; place-items: center; flex-shrink: 0; width: 62px; height: 62px; border: 1px solid var(--line); border-radius: 16px; background: var(--paper); color: var(--olive-dark); transition: background 300ms, border-color 300ms; }
+  .path-link { flex: 1; border-top: 1px dashed var(--olive); opacity: .5; }
+  [data-stage="0"] .path-node:first-child, [data-stage="1"] .path-node:nth-child(3), [data-stage="2"] .path-node:nth-child(3), [data-stage="3"] .path-node:last-child { background: var(--olive-soft); border-color: var(--olive); }
+  .story-panel { min-height: 205px; animation: result-arrive 300ms ease both; }
+  .story-panel .section-eyebrow { display: block; margin-bottom: 12px; }
+  .story-panel h3 { margin: 0 0 16px; font-size: 26px; font-weight: 500; line-height: 1.2; letter-spacing: -.035em; }
+  .story-panel h3 code { font-size: 25px; }
+  .story-panel p { margin: 0 0 20px; color: var(--ink-2); font-size: 14px; line-height: 1.8; }
+  .story-target { display: block; margin-bottom: 16px; color: var(--olive-dark); }
+  .inline-link { display: inline-flex; gap: 8px; align-items: center; color: var(--olive-dark); min-height: 44px; font-size: 12px; text-decoration: underline; text-underline-offset: 4px; }
+  .story-stage-controls { display: flex; gap: 8px; margin-top: 14px; }
+  .story-stage-controls button { min-width: 44px; min-height: 44px; border: 1px solid var(--line); border-radius: 50%; background: transparent; color: var(--ink-2); font-family: "Geist Mono", monospace; font-size: 11px; }
+  .story-stage-controls button:hover, .story-stage-controls button[aria-pressed="true"] { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+  .story-chapters { list-style: none; padding: 0; margin: 0; }
+  .story-chapter { min-height: 50vh; padding: 50px 0 70px; border-top: 1px solid var(--line); }
+  .chapter-number { color: var(--ink-3); font-family: "Geist Mono", monospace; font-size: 12px; transition: color 200ms; }
+  .story-chapter[data-current="true"] .chapter-number { color: var(--olive-dark); }
+  .story-chapter h3 { margin: 22px 0 14px; font-size: clamp(1.6rem, 2.6vw, 2.1rem); font-weight: 500; line-height: 1.15; letter-spacing: -.04em; }
+  .story-chapter p { color: var(--ink-2); font-size: 14px; line-height: 1.8; }
+  .mobile-story-detail { display: none; }
+  .experience-inspector { position: sticky; top: 110px; }
+  .activity-inspector { padding: 30px; border: 1px solid var(--line); border-radius: 12px; background: var(--white); }
+  .inspector-heading { display: flex; align-items: center; gap: 14px; color: var(--olive-dark); }
+  .inspector-heading h3 { margin: 8px 0 0; color: var(--ink); font-size: 24px; line-height: 1.2; font-weight: 500; letter-spacing: -.04em; }
+  .inspector-intro { margin: 20px 0 26px; color: var(--ink-2); font-size: 13px; line-height: 1.7; }
+  .activity-row { border-top: 1px solid var(--line); }
+  .activity-row summary { display: flex; align-items: center; gap: 12px; min-height: 62px; padding: 12px 0; cursor: pointer; list-style: none; font-size: 13px; }
+  .activity-row summary::-webkit-details-marker { display: none; }
+  .activity-marker { width: 7px; height: 7px; flex-shrink: 0; border-radius: 50%; border: 1px solid var(--olive); background: var(--olive-soft); }
+  .decision-marker { border-color: var(--amber); background: var(--cream); }
+  [data-decision="allowed"] .decision-marker, [data-decision="allowed"] .outcome-marker { background: var(--olive); border-color: var(--olive); }
+  [data-decision="denied"] .decision-marker { background: var(--ink-3); border-color: var(--ink-3); }
+  .row-plus { margin-left: auto; color: var(--ink-3); font-size: 20px; transition: transform 200ms; }
+  .activity-row[open] .row-plus { transform: rotate(45deg); }
+  .activity-detail { padding: 0 0 22px 19px; }
+  .activity-detail p { margin: 0 0 10px; font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
+  .activity-detail > span { display: block; font-size: 11px; line-height: 1.8; color: var(--ink-2); }
+  .activity-detail code { display: block; margin-bottom: 10px; color: var(--olive-dark); }
+  .inspector-footer { display: flex; align-items: start; gap: 8px; margin: 20px 0 0; color: var(--ink-3); font-size: 10px; line-height: 1.8; }
+  .inspector-footer svg { flex-shrink: 0; margin-top: 2px; }
+  @keyframes result-arrive { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  @media (max-width: 980px) {
+    .experience-inspector { position: static; }
+    .story-layout { gap: 40px; }
+  }
+  @media (max-width: 800px) {
+    .story-layout { grid-template-columns: 1fr; gap: 36px; }
+    .story-visual { position: static; min-height: 0; }
+    .story-chapter { min-height: 0; padding: 26px 0; }
+    .story-chapter h3 { margin-top: 12px; }
+    .story-chapter p { margin-bottom: 12px; }
+    .mobile-story-detail { display: block; color: var(--olive-dark); font-size: 11px; line-height: 1.8; }
+    .story-section { padding-top: 56px; }
+  }
+  @media (max-width: 480px) {
+    .playground-bar { padding: 14px; font-size: 10px; }
+    .request-block { margin: 20px 14px 14px 40px; padding: 16px; }
+    .request-block p { font-size: 14px; }
+    .proposed-action { margin: 0 14px; gap: 8px; }
+    .proposed-action code { font-size: 11px; }
+    .decision-slot { padding: 0 14px 14px; min-height: 240px; }
+    .permission-panel, .result-panel, .denied-panel { padding: 16px; }
+    .run-rail { padding: 14px; gap: 6px; }
+    .run-rail span { font-size: 9px; }
+    .demo-topline { font-size: 11px; }
+    .task-picker button { padding: 9px 8px; font-size: 10px; }
+    .activity-inspector { padding: 22px; }
+    .story-visual { padding: 22px; }
+    .report-toolbar { padding: 12px 16px; }
+    .report-body { padding: 24px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .experience *, .experience *::before, .experience *::after { animation: none !important; transition: none !important; }
+  }
+</style>

@@ -133,6 +133,15 @@ class ScheduleOccurrence(Base, IdMixin):
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Result delivery to an external channel (v0.2.8): NULL status means no
+    # delivery was requested. "sent"/"failed"/"uncertain" record the last
+    # attempt; a delivery retry never reruns the occurrence's agent work.
+    delivery_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    delivery_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # W6: compact JSON receipt of the last delivery attempt — per-part
+    # outcomes (text/file message ids, per-file sent/failed/uncertain) so a
+    # partial file delivery is inspectable without re-sending anything.
+    delivery_receipt: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), default=lambda: datetime.now(UTC), nullable=False
     )

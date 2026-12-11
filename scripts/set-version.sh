@@ -37,6 +37,18 @@ sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" backend/pyproject.toml
 rm -f backend/pyproject.toml.bak
 echo "  ✓ backend/pyproject.toml"
 
+# 1b. backend/uv.lock — uv records the editable package's own version there;
+# without this the lockfile drifts (e.g. stayed 0.2.6 while pyproject said
+# 0.2.7). `uv lock` resolves and rewrites it.
+if [ -f backend/uv.lock ]; then
+  if command -v uv >/dev/null 2>&1; then
+    (cd backend && uv lock) >/dev/null
+    echo "  ✓ backend/uv.lock"
+  else
+    echo "  ⚠ uv not on PATH — backend/uv.lock NOT updated; run 'cd backend && uv lock'"
+  fi
+fi
+
 # 2. frontend/package.json
 sed -i.bak "s/\"version\": \".*\"/\"version\": \"$VERSION\"/" frontend/package.json
 rm -f frontend/package.json.bak

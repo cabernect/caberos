@@ -30,7 +30,20 @@ CARGO_VERSION=$(grep '^version = ' frontend/src-tauri/Cargo.toml | head -1 | sed
 TAURI_VERSION=$($PY -c "import json; print(json.load(open('frontend/src-tauri/tauri.conf.json'))['version'])")
 WEBSITE_VERSION=$($PY -c "import json; print(json.load(open('website/package.json'))['version'])")
 
+# backend/uv.lock records the editable agentos package version — check it
+# too so a missed `uv lock` after a bump is caught here.
+LOCK_VERSION=""
+if [ -f backend/uv.lock ]; then
+  LOCK_VERSION=$($PY -c "
+import re
+text = open('backend/uv.lock').read()
+m = re.search(r'\[\[package\]\]\nname = \"agentos\"\nversion = \"([^\"]+)\"', text)
+print(m.group(1) if m else '')
+")
+fi
+
 echo "  backend/pyproject.toml:       $BACKEND_VERSION"
+echo "  backend/uv.lock:              ${LOCK_VERSION:-<missing>}"
 echo "  frontend/package.json:        $PACKAGE_VERSION"
 echo "  frontend/src-tauri/Cargo.toml: $CARGO_VERSION"
 echo "  frontend/src-tauri/tauri.conf: $TAURI_VERSION"
@@ -38,6 +51,9 @@ echo "  website/package.json:          $WEBSITE_VERSION"
 
 # Check if they all agree
 VERSIONS="$BACKEND_VERSION $PACKAGE_VERSION $CARGO_VERSION $TAURI_VERSION $WEBSITE_VERSION"
+if [ -n "$LOCK_VERSION" ]; then
+  VERSIONS="$VERSIONS $LOCK_VERSION"
+fi
 UNIQUE=$(echo "$VERSIONS" | tr ' ' '\n' | sort -u | wc -l | tr -d ' ')
 
 if [ "$UNIQUE" -ne 1 ]; then

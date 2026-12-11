@@ -37,6 +37,90 @@ async def run_spend(db: AsyncSession, run_id: str) -> dict | None:
     return {"cost": sum(cost for cost, _ in calls), "cost_source": source}
 
 
+# Session-lifecycle calls carry a session-anchor run_id, not the run that
+# caused them — counting them would inflate whichever run happened to be
+# the anchor. They belong to the session, so per-run spend excludes them.
+SESSION_LIFECYCLE_OPS = ("session_close_summary", "memory_extract", "session_title")
+
+
+async def runs_ledger_cost(db: AsyncSession, run_ids: list[str]) -> dict[str, tuple[float, bool]]:
+    """run_id → (ledger cost, has_any_calls) for per-run spend display.
+
+    Sums every model_call attributed to the run except session-lifecycle
+    operations. ``has_any_calls`` lets callers fall back to the recorded
+    ``Run.cost`` for pre-ledger runs that have no call rows at all.
+    """
+    if not run_ids:
+        return {}
+    operation = ModelCall.detail["operation"].as_string()
+    rows = (
+        await db.execute(
+            select(
+                ModelCall.run_id,
+                func.coalesce(func.sum(ModelCall.cost), 0.0),
+                func.count(ModelCall.id),
+            )
+            .where(
+                ModelCall.run_id.in_(run_ids),
+                or_(operation.is_(None), operation.not_in(SESSION_LIFECYCLE_OPS)),
+            )
+            .group_by(ModelCall.run_id)
+        )
+    ).all()
+    return {rid: (cost or 0.0, True) for rid, cost, _ in rows if rid is not None}
+
+
+async def lifecycle_spend(
+    db: AsyncSession,
+    *,
+    since: datetime,
+    until: datetime | None = None,
+    agent_id: str | None = None,
+) -> dict:
+    """Spend on session-lifecycle calls (close summary, memory extraction,
+    session title) inside a window.
+
+    These calls anchor to a session's latest run rather than the work that
+    caused them, so per-run cost excludes them — this bucket keeps the
+    remainder visible instead of letting run rows silently under-sum.
+    """
+    operation = ModelCall.detail["operation"].as_string()
+    filters = [
+        ModelCall.created_at >= since,
+        operation.in_(SESSION_LIFECYCLE_OPS),
+        or_(Run.id.is_(None), Run.is_test.is_(False)),
+    ]
+    if until is not None:
+        filters.append(ModelCall.created_at < until)
+    if agent_id is not None:
+        filters.append(ModelCall.agent_id == agent_id)
+    total_cost, call_count = (
+        await db.execute(
+            select(
+                func.coalesce(func.sum(ModelCall.cost), 0.0),
+                func.count(ModelCall.id),
+            )
+            .outerjoin(Run, ModelCall.run_id == Run.id)
+            .where(*filters)
+        )
+    ).one()
+    by_operation = dict(
+        (
+            await db.execute(
+                select(operation, func.coalesce(func.sum(ModelCall.cost), 0.0))
+                .outerjoin(Run, ModelCall.run_id == Run.id)
+                .where(*filters)
+                .group_by(operation)
+            )
+        ).all()
+    )
+    return {
+        "cost": total_cost or 0.0,
+        "calls": call_count or 0,
+        "by_operation": by_operation,
+    }
+
+
 async def platform_spend(
     db: AsyncSession,
     *,

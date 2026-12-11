@@ -546,6 +546,20 @@ class SyscallHandler:
                 extra_kwargs["session_id"] = getattr(session, "id", None)
                 extra_kwargs["sub_agent_id"] = sub_agent_id
 
+        # Channel file-send (W6): DB + run/session scope + destination
+        # context. The tool re-validates everything — these kwargs only
+        # locate the authoritative records, never grant authority.
+        if call.name == "channel_send_file":
+            extra_kwargs["db"] = self.db
+            extra_kwargs["agent_id"] = agent_config.id
+            extra_kwargs["agent_config"] = agent_config
+            extra_kwargs["run_id"] = run_id
+            extra_kwargs["session_id"] = getattr(session, "id", None)
+            extra_kwargs["session_channel"] = getattr(session, "channel", None)
+            extra_kwargs["db_lock"] = getattr(self, "_db_lock", None)
+            extra_kwargs["trigger"] = trigger
+            extra_kwargs["schedule_context"] = getattr(self, "_schedule_context", None)
+
         if call.name in ("capabilities_search", "capabilities_load"):
             extra_kwargs["capability_catalog"] = capability_catalog
 
@@ -1174,6 +1188,15 @@ class SyscallHandler:
         ):
             approval_registry.resolve(approval_id, "approved", "session_allowlist")
 
+        # Best-effort: mirror the pending approval into the run's channel
+        # chat when that chat is linked for decisions (v0.2.8).
+        if pending.decision is None:
+            from ..channels.decisions import notify_pending_decision
+
+            asyncio.create_task(
+                notify_pending_decision(run_id=run_id, request_id=approval_id, kind="approval")
+            )
+
         # Emit pending_approval event so the frontend shows approve/deny buttons
         if event_emitter:
             result_emit = event_emitter(
@@ -1426,6 +1449,17 @@ class SyscallHandler:
             # the ElicitationRequest row records responded_by="test".
             answer = options[0]["label"] if options else ""
             elicitation_registry.resolve(elicitation_id, answer, "test")
+
+        # Best-effort: mirror the pending question into the run's channel
+        # chat when that chat is linked for decisions (v0.2.8).
+        if not pending.event.is_set():
+            from ..channels.decisions import notify_pending_decision
+
+            asyncio.create_task(
+                notify_pending_decision(
+                    run_id=run_id, request_id=elicitation_id, kind="elicitation"
+                )
+            )
 
         # Emit clarifying_question event so the frontend shows the question + input
         if self._event_emitter:

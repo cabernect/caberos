@@ -12,6 +12,7 @@ import type {
   CapabilityGrant,
   CapabilityInfo,
   ChannelInfo,
+  ChannelChat,
   DashboardStats,
   HealthStatus,
   HeartbeatConfig,
@@ -21,6 +22,7 @@ import type {
   McpCatalogEntry,
   McpServerInfo,
   McpToolInfo,
+  MemoryEntry,
   Message,
   ProviderModelsResponse,
   Notification,
@@ -45,6 +47,7 @@ import type {
   SchedulerAlert,
   SessionActivityEvent,
   SessionInfo,
+  SessionLearning,
   Skill,
   SkillDetail,
   SkillImportResult,
@@ -64,6 +67,7 @@ import type {
   WorkspaceEntry,
   InstallJob,
   InstallPlan,
+  LifecycleSpend,
 } from "./types";
 
 // Preview source selector shared by the workspace/preview|raw|pdf-page
@@ -639,6 +643,30 @@ export const api = {
       `/api/agents/${id}/memory/cleanup`,
       { method: "POST" }
     ),
+  listMemoryEntries: (
+    id: string,
+    opts?: { status?: string; contact_id?: string; limit?: number; offset?: number }
+  ) => {
+    const params = new URLSearchParams();
+    if (opts?.status) params.set("status", opts.status);
+    if (opts?.contact_id) params.set("contact_id", opts.contact_id);
+    if (opts?.limit != null) params.set("limit", String(opts.limit));
+    if (opts?.offset != null) params.set("offset", String(opts.offset));
+    const qs = params.toString();
+    return request<MemoryEntry[]>(
+      `/api/agents/${id}/memory/entries${qs ? `?${qs}` : ""}`
+    );
+  },
+  correctMemoryEntry: (id: string, entryId: string, value: string, expectedRevision: number) =>
+    request<MemoryEntry>(`/api/agents/${id}/memory/entries/${entryId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ value, expected_revision: expectedRevision }),
+    }),
+  undoMemoryEntry: (id: string, entryId: string) =>
+    request<{ ok: boolean; id: string; revoked_at: string }>(
+      `/api/agents/${id}/memory/entries/${entryId}/undo`,
+      { method: "POST" }
+    ),
   listAgentSkills: (id: string) => request<Skill[]>(`/api/agents/${id}/skills`),
   listAvailableSkills: (id: string) =>
     request<SkillInfo[]>(`/api/agents/${id}/available-skills`),
@@ -1095,6 +1123,8 @@ export const api = {
   // Sessions
   listSessions: (agentId: string) =>
     request<SessionInfo[]>(`/api/chat/${agentId}/sessions`),
+  getSessionLearning: (agentId: string, sessionId: string) =>
+    request<SessionLearning>(`/api/chat/${agentId}/sessions/${sessionId}/learning`),
   createSession: (agentId: string, title?: string) =>
     request<{ id: string; title: string; status: string; workspace_path?: string | null }>(
       `/api/chat/${agentId}/sessions`,
@@ -1581,6 +1611,11 @@ export const api = {
     request<{ occurrences: ScheduleOccurrence[]; total: number }>(
       `/api/schedules/${id}/occurrences?limit=${limit}&offset=${offset}`,
     ),
+  redeliverScheduleOccurrence: (occurrenceId: string) =>
+    request<ScheduleOccurrence>(
+      `/api/schedules/occurrences/${occurrenceId}/redeliver`,
+      { method: "POST" },
+    ),
 
   // MCP servers
   listMcpServers: () => request<McpServerInfo[]>("/api/mcp/servers"),
@@ -1730,6 +1765,7 @@ export const api = {
       mode?: string;
       agent_id?: string;
       allowed_chat_ids?: string[] | null;
+      approval_policy?: string;
     },
   ) =>
     request<ChannelInfo>(`/api/channels/${id}`, {
@@ -1738,6 +1774,8 @@ export const api = {
     }),
   deleteChannel: (id: string) =>
     request<{ status: string }>(`/api/channels/${id}`, { method: "DELETE" }),
+  listChannelChats: (id: string) =>
+    request<{ chats: ChannelChat[] }>(`/api/channels/${id}/chats`),
   testChannel: (id: string, chat_id: string) =>
     request<{ success: boolean; error: string | null }>(
       `/api/channels/${id}/test`,
@@ -1760,6 +1798,15 @@ export const api = {
     );
   },
   getRunDetail: (runId: string) => request<RunDetail>(`/api/runs/${runId}`),
+  getLifecycleSpend: (params?: { agent_id?: string; since?: string; until?: string }) => {
+    const qs = new URLSearchParams();
+    for (const key of ["agent_id", "since", "until"] as const) {
+      const v = params?.[key];
+      if (v) qs.set(key, v);
+    }
+    const q = qs.toString();
+    return request<LifecycleSpend>(`/api/runs/lifecycle-spend${q ? `?${q}` : ""}`);
+  },
   listAudit: (params?: {
     agent_id?: string;
     capability_name?: string;

@@ -184,3 +184,85 @@ async def test_catalog_and_declared_zero_estimates_have_pricing_coverage(db):
     assert result["total_cost"] == 0.0
     assert result["priced_calls"] == 3
     assert result["unpriced_calls"] == 1
+
+
+async def test_runs_ledger_cost_and_lifecycle_spend_split(db):
+    """Per-run cost counts run-scoped calls; session-lifecycle calls anchored
+    to the same run_id land in the lifecycle bucket instead."""
+    from agentos.services.observability_spend import lifecycle_spend, runs_ledger_cost
+
+    now = datetime.now(UTC)
+    db.add(Run(id="anchor", session_id="s", contact_id="c", agent_id="a", is_test=False))
+    await db.flush()
+    db.add_all(
+        [
+            ModelCall(
+                id="reasoning",
+                run_id="anchor",
+                agent_id="a",
+                kind="chat",
+                purpose="reasoning",
+                cost=1.5,
+                created_at=now,
+            ),
+            ModelCall(
+                id="media",
+                run_id="anchor",
+                agent_id="a",
+                kind="image",
+                purpose="media",
+                cost=0.5,
+                created_at=now,
+            ),
+            ModelCall(
+                id="extract",
+                run_id="anchor",
+                agent_id="a",
+                kind="extract",
+                purpose="reasoning",
+                cost=0.25,
+                detail={"operation": "memory_extract"},
+                created_at=now,
+            ),
+            ModelCall(
+                id="summary",
+                run_id="anchor",
+                agent_id="a",
+                kind="chat",
+                purpose="session_summary",
+                cost=0.1,
+                detail={"operation": "session_close_summary"},
+                created_at=now,
+            ),
+        ]
+    )
+    await db.commit()
+
+    ledger = await runs_ledger_cost(db, ["anchor"])
+    assert ledger["anchor"] == (2.0, True)
+
+    lifecycle = await lifecycle_spend(db, since=now - timedelta(days=1))
+    assert lifecycle["cost"] == pytest.approx(0.35)
+    assert lifecycle["calls"] == 2
+    assert lifecycle["by_operation"] == {
+        "memory_extract": pytest.approx(0.25),
+        "session_close_summary": pytest.approx(0.1),
+    }
+
+    # Runless lifecycle calls still count; agent filter narrows correctly.
+    db.add(
+        ModelCall(
+            id="runless-title",
+            agent_id="b",
+            kind="title",
+            purpose="reasoning",
+            cost=0.05,
+            detail={"operation": "session_title"},
+            created_at=now,
+        )
+    )
+    await db.commit()
+    all_ops = await lifecycle_spend(db, since=now - timedelta(days=1))
+    assert all_ops["cost"] == pytest.approx(0.40)
+    scoped = await lifecycle_spend(db, since=now - timedelta(days=1), agent_id="a")
+    assert scoped["cost"] == pytest.approx(0.35)

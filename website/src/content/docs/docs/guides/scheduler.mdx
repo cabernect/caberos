@@ -107,6 +107,22 @@ When a fire instant arrives, CaberOS:
 
 The result appears in the agent's history and in Observability, linked from the occurrence. Spend reports can separate scheduled and user-message triggers.
 
+## Deliver results to a channel
+
+By default a completed occurrence stays in CaberOS — the result appears in the agent's history and a notification links to the run. A schedule can optionally pin a **channel destination** instead: pick an enabled channel for the same agent and enter a chat ID. On a restricted channel the chat must be in its allowed-senders list; on an open channel any chat ID works. Message the bot `chatid` to learn yours.
+
+When configured, the runtime sends the occurrence's final answer through the channel after the run completes — the agent does not need to call a send tool itself. Delivery is recorded on the occurrence:
+
+- `sent` — the channel accepted the message;
+- `failed` — the channel rejected it or is not connected;
+- `uncertain` — the transport failed mid-send, so the provider may have received it.
+
+Delivery is text-only by default — existing schedules never send files. When the channel supports outbound files (all four built-in adapters do, within each platform's limits), the schedule form offers **Include files the agent selects** (`file_policy: "selected"`). With it enabled, files the run selected via `channel_send_file` — and only those — are delivered alongside the text answer, with a per-part delivery receipt. A schedule can also be created with `file_policy` through the schedule API/tool.
+
+A failed or uncertain delivery can be resent from the occurrence history. Resending delivers the recorded result again — it never reruns the task or incurs generation cost twice. If the previous attempt was `uncertain`, a resend can produce a duplicate message.
+
+Delivery never widens a channel's allow-list: the chat must already be allowed to message the bot, and the channel must belong to the same agent that owns the schedule.
+
 ## Permissions and approvals
 
 A scheduled run does not receive broader authority than the agent:

@@ -589,6 +589,19 @@ class Harness:
         )
         if system_prompt_override is not None:
             ctx.system_prompt = system_prompt_override
+        else:
+            # External-channel runs get delivery guidance only when the file
+            # capability is actually granted — the agent cannot see workspace
+            # paths on Telegram/Discord/Zalo otherwise.
+            session_channel = getattr(ctx.session, "channel", None)
+            if (
+                session_channel
+                and session_channel not in ("dashboard_chat", "heartbeat", "schedule", "room")
+                and "channel_send_file" in ctx.visible_capability_names
+            ):
+                from .base_prompt import channel_delivery_note
+
+                ctx.system_prompt += "\n\n" + channel_delivery_note(session_channel)
         # A successfully rendered forced/slash skill is an activation —
         # recorded once after assembly, on an isolated session so a failed
         # write never poisons the run's shared session.

@@ -68,7 +68,7 @@ All entry points converge on `run_agent()` → `Pipeline.handle_inbound()` → `
 | `artifacts/` | Format handlers — docx/xlsx/pptx spec→bytes, pdf build+inspect |
 | `browser/` | Managed Chrome-for-Testing runtime, CDP session control, profiles, domain leash |
 | `mcp/` | `client.py` (stdio/HTTP), `registry.py`, `credentials.py`, `oauth.py` |
-| `channels/` | `base.py` (Channel ABC), `registry.py`, telegram/discord/zalo_oa/zalo_bot |
+| `channels/` | `base.py` (Channel ABC), `registry.py`, `decisions.py` (text HITL), `media.py` (size limits), telegram/discord/zalo_oa/zalo_bot; `channel_outbound.py` (durable file snapshots + receipts) |
 | `sandbox/` | `seatbelt.py` (macOS), `bwrap.py` (Linux), `docker.py`, MXC (Windows), `workspace.py` (`resolve_within`) |
 | `terminal/` | Background sessions, ownership and cleanup; `resolution.py` (local backend binding), `transport.py` (`SpawnedProcess`, `TerminalTransport`, `LocalTransport`) |
 | `models/` | SQLAlchemy tables — see §4 |
@@ -128,6 +128,25 @@ membership and storage limits. Ordinary workspace files require explicit
 publication. Missing/corrupt retained bytes return 410, not a live substitute.
 Include `room-files/` and `room-avatars/`, as well as the DB, in backups.
 
+### Channel decision replies (v0.2.8)
+
+`channels/decisions.py` intercepts inbound text on every adapter path
+(Telegram/Zalo-Bot poll loops, `api/channels.py` webhook receiver) before
+model dispatch: `approve|reject|answer <ref>` commands resolve pending
+`ApprovalRequest`/`ElicitationRequest` rows through the same
+`resolve_approval`/`resolve_elicitation` pending-only updates, waiter
+registries and `retry_locked_transaction` as the dashboard API — first valid
+response wins across surfaces. Authority follows the channel's inbound
+access policy (`chat_may_decide` mirrors `chat_allowed`): an open channel
+decides for anyone who can message the bot, a restricted channel only for
+allow-listed chats. Channel approvals pass `remember=False` so they cannot
+mint session grants. Refs are the first 8 chars of the request id.
+`maybe_reply_chat_id` answers `chatid`/`myid` before the allow-list check —
+it only echoes the sender's own ID, so unlisted chats can self-discover the
+ID to paste into settings. `notify_pending_decision` mirrors a pending
+prompt into the run's channel chat when that session's chat may decide;
+delivery failures are logged, never raised.
+
 ## 4. Data model (`models/`)
 
 Tables, grouped:
@@ -153,7 +172,7 @@ Routers under `/api` (route counts in `api/*.py`):
 
 `auth` · `providers` (CRUD, model discovery, 1-token validation) · `agents` · `agent_files` (MEMORY.md, workspace, memory mgmt, previews) · `chat` (message, SSE events, run control) · `approvals` · `elicitation` · `knowledge` (documents, sources, index generations, embed spend) · `skills` (scoped views, effective, validate, publish/promote, drafts, import) · `scheduler` (heartbeat facade — legacy shape) · `schedules` (CRUD, pause/resume, run-now, occurrences) · `mcp` (servers, credentials, OAuth, catalog, bindings) · `notifications` · `channels` (CRUD, webhooks, test) · `observability` (runs, timeline, audit, spend, health) · `settings` · `data` (lifecycle/backup) · `browser` (profiles/settings) · `dependencies` (optional tools/runtimes)
 
-Notable reads: `GET /api/home` → aggregated Today payload (agents + live-run state, needs-you items, recent activity); `GET /api/runs/{id}` → projected `timeline`; `GET /api/spend?scope=platform` → ledger totals (`priced_calls`/`unpriced_calls`/`thinking_reported_calls`); `GET /api/model-calls/{id}/context` → re-projected capture.
+Notable reads: `GET /api/home` → aggregated Today payload (agents + live-run state, needs-you items, recent activity); `GET /api/runs/{id}` → projected `timeline`; `GET /api/spend?scope=platform` → ledger totals (`priced_calls`/`unpriced_calls`/`thinking_reported_calls`); `GET /api/stats` and `GET /api/spend` (both scopes) report cost/tokens from the `model_calls` ledger — `Run.cost` only covers a run's reasoning loop and is never summed into totals; per-run cost on `/api/runs` and `/api/runs/{id}` is the ledger sum for that run's own calls (session-lifecycle operations excluded, `Run.cost` fallback for pre-ledger runs); `GET /api/runs/lifecycle-spend` → the session-close/learning spend that anchors to a session's latest run rather than any single run, so Traces rows + this bucket reconcile to ledger totals; `GET /api/model-calls/{id}/context` → re-projected capture.
 
 Room routes under `/api/rooms` require operator authentication: list/create,
 get/update, archive, member changes, paged messages, invocation retry, avatar
@@ -187,6 +206,8 @@ Automatic entry recall is agent + contact scoped and excludes scratch/revoked en
 
 `memory/core.py` publishes notebook-only MEMORY.md with a `core_max_tokens` ceiling (32k default), optimistic hash checks, atomic writes and revision history. Legacy managed identity wrappers are validated against configuration history, archived verbatim, and stripped on the next run. Configured identity is budgeted in the full model input, not the notebook ceiling. Close-time extraction evaluates two outputs: broadly useful confirmed user knowledge updates MEMORY.md; context-dependent knowledge becomes durable MemoryEntries. Pure episodes stay in summary/history. This flow applies across channels, including rooms. Full-input budgeting precedes each turn; mid-run overflow force-compacts once then fails honestly.
 
+**Learning receipts + memory views (v0.2.8, D05).** `close_session` persists a JSON receipt on `Session.learning_receipt` — `{status: completed|failed, saved, core_updated, clarifications, rejected}` or `{status: failed, stage}` on error (session stays open for retry; empty transcripts get `{completed, saved:0, empty:true}`). `NULL` on closed legacy sessions = not recorded. `GET /api/chat/{agent}/sessions/{id}/learning` projects this into `learning_state` (`pending_close`/`still_learning`/`completed`/`no_changes`/`failed`/`not_recorded`), the close summary, per-session contributions (MemoryEntries whose `source_refs` intersect the session's user-message ids — traced via `Message → Run.session_id`, capped 20 cited sessions each), and the session's `ModelCall` receipts (`session_summary` / `memory_extract`). `GET /api/agents/{id}/memory/entries` supports `status` (active/revoked/all), `contact_id`, `limit`/`offset` (cap 200); entries carry `revision`, `corrected_by`/`corrected_at`, `run_id`, and `cited_session_ids`. `PATCH .../entries/{id}` corrects `value` under `expected_revision` optimistic concurrency (409 `revision_conflict` returns `current_revision`), bumps revision, stamps the operator, and clears `source_refs` (the corrected value no longer derives from extraction evidence). `POST .../entries/{id}/undo` revoke is idempotent — repeat calls return the original `revoked_at`.
+
 ## 8. Knowledge Vault pipeline
 
 `ingest` → `extractors` (structured blocks per format) → `chunker` (parent/child per block type) → `indexing` (blue-green generations; `reconcile_stale_builds` at startup) → `retrieval` (FTS5 always; hybrid adds embeddings + RRF + bounded parent expansion) → citations + retrieval trace. Embedding egress: remote providers require audited opt-in; locality test = local provider type or loopback/`*.local` base_url. Ledger records every embed call (operation, tokens, cost, latency).
@@ -209,6 +230,10 @@ chunk snapshots per embedding generation.
 Tick: drain due queued occurrences → fire due schedules → commit → spawn run tasks (never inside the tick transaction). `next_fire_at` persisted; recovery = DB read + missed-run sweep (`skip`/`run_once`/`catch_up≤25`). IANA tz stored separately; DST: nonexistent → first valid instant, ambiguous → once. Occurrence pins `schedule_revision_id`; edits write hash-gated revisions. Heartbeat = managed schedule row; facade endpoints preserved; managed rows reject edit/delete (400).
 
 Agents manage the same engine conversationally through the `schedule_*` tools (`capabilities/tools/schedule.py`): `schedule_propose` normalizes + validates a create/update into a proposal (config, fire-time preview, readiness, `revision_unverified` when the model omits `expected_revision`) without mutating; `schedule_create`/`schedule_update` are approval-gated and re-check proposal freshness against the current revision at apply time. The `schedule-management` built-in skill documents the propose → confirm flow.
+
+Result delivery (v0.2.8): a revision config may pin `result_destination` `{channel_config_id, chat_id}` — validated at write time to an enabled same-agent ChannelConfig whose `allowed_chat_ids` already contains the chat, and re-validated at dispatch time via the same `chat_may_decide` policy check (a chat delisted after scheduling fails delivery, never sends). After a completed occurrence persists, `_deliver_result` claims the occurrence atomically (`delivery_status` NULL → `sending`; explicit `redeliver` may claim any settled state but never an in-flight `sending`), sends the run's last assistant message in full through `get_channel(platform, agent_id).deliver()` — adapters chunk per their own output constraints — and records `delivery_status` (`sent`/`failed`/`uncertain`) + `delivery_error` on the occurrence. Selected-file snapshot failures count toward the outcome: a text-only success with unloadable files records `failed`, keeping Resend visible. A crash or cancellation mid-send leaves `sending`, which startup reconciliation settles to `uncertain` (never auto-resent); `POST /api/schedules/occurrences/{id}/redeliver` retries delivery only. Test runs never deliver.
+
+Channel media (v0.2.8): inbound media is two-phase — `receive()` returns `InboundMessage` with attachment metadata only, `materialize_attachments()` downloads after the chat allow-list check; unsupported media yields a visible `notice` reply, and media captions never trigger `chatid`/decision commands. Outbound files flow through the opt-in `channel_send_file` capability: it snapshots bytes + sha256 into `data/channel-outbound/`, records a `ChannelOutboundFile` row bound to run/session/destination, and `deliver_run_reply` attaches files to the originating chat's `OutboundMessage`. `result_destination.file_policy: "selected"` opts a schedule revision into file delivery; absent keeps text-only. Per-part outcomes persist as JSON on `schedule_occurrences.delivery_receipt`; resends reuse snapshot bytes.
 
 ## 10. Browser subsystem
 

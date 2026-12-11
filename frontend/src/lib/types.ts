@@ -661,6 +661,59 @@ export interface Message {
   citations?: Citation[];
 }
 
+export interface MemoryEntry {
+  id: string;
+  contact_id: string | null;
+  key: string;
+  value: string;
+  tags: string[];
+  source_refs: string[];
+  run_id: string | null;
+  revoked_at: string | null;
+  revision: number;
+  corrected_by: string | null;
+  corrected_at: string | null;
+  created_at: string;
+  /** Sessions whose user messages cite this entry — not exclusive ownership. */
+  cited_session_ids?: string[];
+}
+
+export interface SessionLearningContribution {
+  id: string;
+  key: string;
+  value: string;
+  value_truncated: boolean;
+  tags: string[];
+  revoked_at: string | null;
+  revision: number;
+  corrected_at: string | null;
+  cited_session_ids: string[];
+}
+
+export interface SessionLearningReceipt {
+  id: string;
+  run_id: string | null;
+  purpose: string;
+  operation: string | null;
+  status: string;
+  error: string | null;
+  latency_ms: number;
+  created_at: string;
+}
+
+export interface SessionLearning {
+  session_id: string;
+  agent_id: string;
+  closed: boolean;
+  /** pending_close | still_learning | completed | no_changes | failed | not_recorded */
+  learning_state: string;
+  summary: string | null;
+  receipt: Record<string, unknown> | null;
+  contributions: SessionLearningContribution[];
+  contributions_truncated: boolean;
+  receipts: SessionLearningReceipt[];
+}
+
 export interface SessionInfo {
   id: string;
   title: string;
@@ -678,6 +731,8 @@ export interface SessionInfo {
   /** Canonical root pinned at session creation — where this chat's files live. */
   workspace_path?: string | null;
   learning?: boolean;
+  /** Close-time learning summary — what this session taught the agent. */
+  summary?: string | null;
 }
 
 // Transient session-activity frame (close-time learning indicator)
@@ -837,6 +892,7 @@ export interface Schedule {
   plan_revision_id: string | null;
   model_override: Record<string, string> | null;
   skill: string | null;
+  result_destination: ScheduleResultDestination | null;
   next_fire_at: string | null;
   last_fired_at: string | null;
   last_status: string | null;
@@ -846,6 +902,14 @@ export interface Schedule {
   created_at: string | null;
   preview?: string[];
   occurrences?: ScheduleOccurrence[];
+}
+
+export interface ScheduleResultDestination {
+  channel_config_id: string;
+  chat_id: string;
+  /** "selected" = also deliver files the run queued via channel_send_file;
+      absent = text-only forever (W6). */
+  file_policy?: string | null;
 }
 
 export interface ScheduleOccurrence {
@@ -860,6 +924,8 @@ export interface ScheduleOccurrence {
   started_at: string | null;
   finished_at: string | null;
   error: string | null;
+  delivery_status: string | null;
+  delivery_error: string | null;
 }
 
 export interface SchedulePayload {
@@ -876,6 +942,7 @@ export interface SchedulePayload {
   plan_revision_id?: string | null;
   model_override?: Record<string, string> | null;
   skill?: string | null;
+  result_destination?: ScheduleResultDestination | null;
 }
 
 export interface McpServerInfo {
@@ -936,8 +1003,21 @@ export interface ChannelInfo {
   webhook_url: string;
   has_token: boolean;
   extra_config: Record<string, unknown> | null;
-  /** null = anyone may message the agent; a list (even empty) = only these chat IDs */
+  /** null = anyone may message the agent; a list (even empty) = only these chat IDs.
+      The same policy also gates decision replies (approve/reject/answer). */
   allowed_chat_ids: string[] | null;
+  /** auto_approve | operator | deny — governs approval-required tools on this channel */
+  approval_policy?: string;
+  /** W6 audited adapter capabilities — offer media UI only where supported. */
+  supports_inbound_media?: boolean;
+  supports_outbound_files?: boolean;
+}
+
+export interface ChannelChat {
+  chat_id: string;
+  /** passes the channel's inbound allow-list policy */
+  allowed: boolean;
+  last_active: string | null;
 }
 
 // Observability (Ticket 09)
@@ -1093,6 +1173,8 @@ export interface SpendSummary {
   total_tokens_out: number;
   by_agent: SpendBreakdown[];
   by_trigger: Record<string, number>;
+  lifecycle_cost?: number;
+  unattributed_cost?: number;
 }
 
 export interface PlatformSpendRow {
@@ -1156,6 +1238,12 @@ export interface RunFilters {
   until?: string;
   limit?: number;
   offset?: number;
+}
+
+export interface LifecycleSpend {
+  cost: number;
+  calls: number;
+  by_operation: Record<string, number>;
 }
 
 export interface Notification {

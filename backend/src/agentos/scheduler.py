@@ -29,7 +29,7 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from croniter import croniter
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import db as _db_module
@@ -97,6 +97,7 @@ def build_revision_config(
     plan_revision_id: str | None = None,
     model_override: dict | None = None,
     skill: str | None = None,
+    result_destination: dict | None = None,
 ) -> dict:
     """Normalize a schedule spec into the canonical revision config.
 
@@ -119,7 +120,61 @@ def build_revision_config(
         "plan_revision_id": plan_revision_id,
         "model_override": model_override,
         "skill": skill,
+        "result_destination": result_destination,
     }
+
+
+async def validate_result_destination(
+    db: AsyncSession, agent_id: str, dest: dict | None
+) -> str | None:
+    """Validate a ``result_destination`` for a schedule owned by ``agent_id``.
+
+    Returns an error string, or None when valid. The destination must name an
+    enabled ChannelConfig belonging to the same agent, and the chat must pass
+    the channel's inbound access policy — an open channel accepts any chat ID,
+    a restricted channel only its allow-list. Delivery never widens who the
+    channel talks to.
+    """
+    if dest is None:
+        return None
+    if not isinstance(dest, dict):
+        return "result_destination must be an object"
+    file_policy = dest.get("file_policy")
+    if file_policy is not None and file_policy != "selected":
+        return "result_destination.file_policy must be 'selected' when present"
+    channel_config_id = str(dest.get("channel_config_id") or "")
+    chat_id = str(dest.get("chat_id") or "")
+    if not channel_config_id or not chat_id:
+        return "result_destination needs channel_config_id and chat_id"
+
+    from .models.channel_config import ChannelConfig
+
+    cfg = await db.get(ChannelConfig, channel_config_id)
+    if cfg is None or not cfg.enabled or cfg.agent_id != agent_id:
+        return "result_destination channel not found, disabled, or owned by another agent"
+    try:
+        extra = json.loads(cfg.extra_config or "{}")
+    except (TypeError, ValueError):
+        extra = {}
+    allowed = extra.get("allowed_chat_ids")
+    if allowed is not None:
+        if not isinstance(allowed, list) or chat_id not in {str(c) for c in allowed}:
+            return (
+                "result_destination chat_id is not in the channel's allowed_chat_ids "
+                "(channel settings) — delivery never targets unlisted chats"
+            )
+    if file_policy == "selected":
+        # W6: file delivery requires a channel that actually implements it —
+        # the flag is the audited support matrix, not an assumption.
+        from .channels.registry import _channel_classes
+
+        cls = _channel_classes.get(cfg.platform)
+        if cls is None or not getattr(cls, "supports_outbound_files", False):
+            return (
+                f"{cfg.platform} does not support file delivery — "
+                "file_policy 'selected' requires a channel with outbound file support"
+            )
+    return None
 
 
 def validate_config(cfg: dict) -> list[str]:
@@ -676,8 +731,230 @@ async def _execute(occurrence_id: str, *, is_test: bool = False) -> None:
     except Exception:
         log.exception("Failed to persist occurrence outcome (%s)", occurrence_id)
 
+    # Result delivery (v0.2.8): send the recorded final answer to the
+    # destination pinned on the occurrence's revision — never reruns work.
+    if occ_status == "completed" and run_id and not is_test:
+        await _deliver_result(occurrence_id)
+
     if cancelled:
         raise asyncio.CancelledError()
+
+
+async def _deliver_result(occurrence_id: str, *, resend: bool = False) -> None:
+    """Deliver an occurrence's recorded final answer to its configured
+    channel destination. Updates ``delivery_status``/``delivery_error`` on
+    the occurrence; a transport exception records ``uncertain`` because the
+    provider may have accepted the message.
+
+    ``resend=True`` is the explicit operator redelivery path: it may claim
+    any settled state (``sent``/``failed``/``uncertain``) but never a
+    ``sending`` claim held by another dispatch. The automatic post-run call
+    only claims a NULL status, so a duplicated completion path cannot
+    double-send.
+    """
+    from .channel_outbound import (
+        apply_delivery_result,
+        delivery_receipt,
+        files_for_occurrence,
+        load_payload,
+        mark_failed,
+        mark_uncertain,
+    )
+    from .channels.base import OutboundMessage
+    from .channels.media import MediaError
+    from .channels.registry import get_channel
+    from .models.channel_config import ChannelConfig
+    from .models.run import Message, Run
+    from .models.schedule import ScheduleRevision
+
+    claimed = False
+    try:
+        async with _db_module.async_session_factory() as db:
+            occ = await db.get(ScheduleOccurrence, occurrence_id)
+            if occ is None or occ.run_id is None or occ.status != "completed":
+                return
+            rev = await db.get(ScheduleRevision, occ.revision_id)
+            dest = (_rev_config(rev) if rev else {}).get("result_destination")
+            if not dest:
+                return
+
+            # Atomic dispatch claim: exactly one caller moves the occurrence
+            # into "sending" before any further work. A crash mid-send leaves
+            # "sending" behind; startup reconciliation marks it "uncertain"
+            # rather than guessing sent/failed or blindly resending. Every
+            # status write below is owned by this claim — a competing
+            # invocation that loses the claim returns without touching the
+            # row, and only the claim holder may settle an interruption.
+            claim_cond = (
+                or_(
+                    ScheduleOccurrence.delivery_status.is_(None),
+                    ScheduleOccurrence.delivery_status != "sending",
+                )
+                if resend
+                else ScheduleOccurrence.delivery_status.is_(None)
+            )
+            claim = await db.execute(
+                update(ScheduleOccurrence)
+                .where(ScheduleOccurrence.id == occurrence_id, claim_cond)
+                .values(delivery_status="sending", delivery_error=None)
+            )
+            if claim.rowcount != 1:
+                return
+            claimed = True
+            await db.commit()
+            await db.refresh(occ)
+
+            sched = await db.get(Schedule, occ.schedule_id)
+            channel_cfg = await db.get(ChannelConfig, str(dest.get("channel_config_id") or ""))
+            if (
+                sched is None
+                or channel_cfg is None
+                or not channel_cfg.enabled
+                or channel_cfg.agent_id != sched.agent_id
+            ):
+                occ.delivery_status = "failed"
+                occ.delivery_error = "destination channel is disabled or no longer valid"
+                await db.commit()
+                return
+
+            # Send-time revalidation: creation-time validation is not enough —
+            # the chat may have been removed from the allow-list since. The
+            # channel's current access policy is authoritative at dispatch.
+            from .channels.decisions import chat_may_decide
+
+            if not chat_may_decide(channel_cfg.extra_config, str(dest.get("chat_id") or "")):
+                occ.delivery_status = "failed"
+                occ.delivery_error = "destination chat is no longer on the channel allow-list"
+                await db.commit()
+                return
+
+            # W6: files only flow when the pinned revision explicitly opted
+            # in via result_destination.file_policy == "selected". Selections
+            # are bound to this occurrence at tool time; delivery resends the
+            # retained snapshot bytes — never the live workspace path.
+            files: list = []
+            file_rows: list = []
+            file_errors: dict[str, str] = {}
+            if dest.get("file_policy") == "selected":
+                file_rows = await files_for_occurrence(db, occurrence_id)
+                for row in file_rows:
+                    try:
+                        files.append(load_payload(row))
+                    except MediaError as exc:
+                        file_errors[row.id] = str(exc)
+                        row.status = "failed"
+                        row.last_error = str(exc)[:500]
+
+            answer = await db.scalar(
+                select(Message.content)
+                .join(Run, Message.run_id == Run.id)
+                .where(Run.id == occ.run_id, Message.role == "assistant")
+                .order_by(Message.seq.desc())
+                .limit(1)
+            )
+            channel = get_channel(channel_cfg.platform, sched.agent_id)
+            has_files = bool(files)
+            if not answer and not has_files:
+                occ.delivery_status = "failed"
+                occ.delivery_error = "run produced no result text or deliverable files"
+            elif channel is None:
+                occ.delivery_status = "failed"
+                occ.delivery_error = "destination channel is not connected"
+                if file_rows:
+                    await mark_uncertain(db, file_rows, occ.delivery_error)
+            elif not getattr(channel, "supports_outbound_files", False) and file_rows:
+                occ.delivery_status = "failed"
+                occ.delivery_error = f"{channel_cfg.platform} does not support file delivery"
+                await mark_uncertain(db, file_rows, occ.delivery_error)
+            else:
+                try:
+                    result = await channel.deliver(
+                        OutboundMessage(
+                            session_id=occ.run_id,
+                            # Full answer — adapters chunk per their own
+                            # output constraints; slicing here silently
+                            # dropped report endings.
+                            text=answer or "",
+                            chat_id=str(dest.get("chat_id") or ""),
+                            files=files,
+                        )
+                    )
+                    occ.delivery_receipt = delivery_receipt(result, file_errors)
+                    if file_rows:
+                        await apply_delivery_result(db, file_rows, result)
+                        # Rows the channel never reported on get no receipt —
+                        # pending would falsely imply deliverable.
+                        await mark_failed(
+                            db,
+                            [r for r in file_rows if r.status == "pending"],
+                            "no delivery receipt for this file",
+                        )
+                    # Snapshot failures are part of the delivery outcome: a
+                    # text-only success must not read "sent" while selected
+                    # files never left the building.
+                    file_note = (
+                        f"; {len(file_errors)} selected file(s) failed to load"
+                        if file_errors
+                        else ""
+                    )
+                    if result.get("success", True):
+                        if file_errors:
+                            occ.delivery_status = "failed"
+                            occ.delivery_error = (
+                                "text delivered; selected file(s) unavailable" + file_note
+                            )[:500]
+                        else:
+                            occ.delivery_status = "sent"
+                            occ.delivery_error = None
+                    elif result.get("uncertain"):
+                        occ.delivery_status = "uncertain"
+                        occ.delivery_error = (
+                            str(result.get("error") or "delivery uncertain") + file_note
+                        )[:500]
+                        if file_rows:
+                            await mark_uncertain(db, file_rows, occ.delivery_error)
+                    else:
+                        occ.delivery_status = "failed"
+                        occ.delivery_error = (
+                            str(result.get("error") or "delivery rejected") + file_note
+                        )[:500]
+                except Exception as e:
+                    occ.delivery_status = "uncertain"
+                    occ.delivery_error = f"{type(e).__name__}: {e}"[:500]
+                    if file_rows:
+                        await mark_uncertain(db, file_rows, occ.delivery_error)
+            await db.commit()
+    except asyncio.CancelledError:
+        log.warning("Result delivery cancelled for occurrence %s", occurrence_id)
+        if claimed:
+            await _settle_interrupted_delivery(occurrence_id)
+        raise
+    except Exception:
+        log.exception("Result delivery failed for occurrence %s", occurrence_id)
+        if claimed:
+            await _settle_interrupted_delivery(occurrence_id)
+
+
+async def _settle_interrupted_delivery(occurrence_id: str) -> None:
+    """A claimed "sending" row must not linger — the send may or may not
+    have reached the provider, so settle it as uncertain now rather than
+    waiting for the next restart reconciliation."""
+    try:
+        async with _db_module.async_session_factory() as db:
+            await db.execute(
+                update(ScheduleOccurrence)
+                .where(
+                    ScheduleOccurrence.id == occurrence_id,
+                    ScheduleOccurrence.delivery_status == "sending",
+                )
+                .values(
+                    delivery_status="uncertain",
+                    delivery_error="delivery interrupted before outcome was recorded",
+                )
+            )
+            await db.commit()
+    except Exception:
+        log.exception("Failed to settle interrupted delivery %s", occurrence_id)
 
 
 async def _mark_occurrence_failed(occurrence_id: str, error: str) -> None:
