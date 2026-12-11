@@ -138,6 +138,10 @@ class ScheduleOccurrence(Base, IdMixin):
     # attempt; a delivery retry never reruns the occurrence's agent work.
     delivery_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     delivery_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # W6: compact JSON receipt of the last delivery attempt — per-part
+    # outcomes (text/file message ids, per-file sent/failed/uncertain) so a
+    # partial file delivery is inspectable without re-sending anything.
+    delivery_receipt: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime(), default=lambda: datetime.now(UTC), nullable=False
     )

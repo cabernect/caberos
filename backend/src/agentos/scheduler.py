@@ -139,6 +139,9 @@ async def validate_result_destination(
         return None
     if not isinstance(dest, dict):
         return "result_destination must be an object"
+    file_policy = dest.get("file_policy")
+    if file_policy is not None and file_policy != "selected":
+        return "result_destination.file_policy must be 'selected' when present"
     channel_config_id = str(dest.get("channel_config_id") or "")
     chat_id = str(dest.get("chat_id") or "")
     if not channel_config_id or not chat_id:
@@ -159,6 +162,17 @@ async def validate_result_destination(
             return (
                 "result_destination chat_id is not in the channel's allowed_chat_ids "
                 "(channel settings) — delivery never targets unlisted chats"
+            )
+    if file_policy == "selected":
+        # W6: file delivery requires a channel that actually implements it —
+        # the flag is the audited support matrix, not an assumption.
+        from .channels.registry import _channel_classes
+
+        cls = _channel_classes.get(cfg.platform)
+        if cls is None or not getattr(cls, "supports_outbound_files", False):
+            return (
+                f"{cfg.platform} does not support file delivery — "
+                "file_policy 'selected' requires a channel with outbound file support"
             )
     return None
 
@@ -731,7 +745,16 @@ async def _deliver_result(occurrence_id: str) -> None:
     channel destination. Updates ``delivery_status``/``delivery_error`` on
     the occurrence; a transport exception records ``uncertain`` because the
     provider may have accepted the message."""
+    from .channel_outbound import (
+        apply_delivery_result,
+        delivery_receipt,
+        files_for_occurrence,
+        load_payload,
+        mark_failed,
+        mark_uncertain,
+    )
     from .channels.base import OutboundMessage
+    from .channels.media import MediaError
     from .channels.registry import get_channel
     from .models.channel_config import ChannelConfig
     from .models.run import Message, Run
@@ -759,6 +782,23 @@ async def _deliver_result(occurrence_id: str) -> None:
                 await db.commit()
                 return
 
+            # W6: files only flow when the pinned revision explicitly opted
+            # in via result_destination.file_policy == "selected". Selections
+            # are bound to this occurrence at tool time; delivery resends the
+            # retained snapshot bytes — never the live workspace path.
+            files: list = []
+            file_rows: list = []
+            file_errors: dict[str, str] = {}
+            if dest.get("file_policy") == "selected":
+                file_rows = await files_for_occurrence(db, occurrence_id)
+                for row in file_rows:
+                    try:
+                        files.append(load_payload(row))
+                    except MediaError as exc:
+                        file_errors[row.id] = str(exc)
+                        row.status = "failed"
+                        row.last_error = str(exc)[:500]
+
             answer = await db.scalar(
                 select(Message.content)
                 .join(Run, Message.run_id == Run.id)
@@ -767,30 +807,55 @@ async def _deliver_result(occurrence_id: str) -> None:
                 .limit(1)
             )
             channel = get_channel(channel_cfg.platform, sched.agent_id)
-            if not answer:
+            has_files = bool(files) or bool(file_errors)
+            if not answer and not has_files:
                 occ.delivery_status = "failed"
                 occ.delivery_error = "run produced no result text to deliver"
             elif channel is None:
                 occ.delivery_status = "failed"
                 occ.delivery_error = "destination channel is not connected"
+                if file_rows:
+                    await mark_uncertain(db, file_rows, occ.delivery_error)
+            elif not getattr(channel, "supports_outbound_files", False) and file_rows:
+                occ.delivery_status = "failed"
+                occ.delivery_error = f"{channel_cfg.platform} does not support file delivery"
+                await mark_uncertain(db, file_rows, occ.delivery_error)
             else:
                 try:
                     result = await channel.deliver(
                         OutboundMessage(
                             session_id=occ.run_id,
-                            text=answer[:3900],
+                            text=(answer or "")[:3900],
                             chat_id=str(dest.get("chat_id") or ""),
+                            files=files,
                         )
                     )
+                    occ.delivery_receipt = delivery_receipt(result, file_errors)
+                    if file_rows:
+                        await apply_delivery_result(db, file_rows, result)
+                        # Rows the channel never reported on get no receipt —
+                        # pending would falsely imply deliverable.
+                        await mark_failed(
+                            db,
+                            [r for r in file_rows if r.status == "pending"],
+                            "no delivery receipt for this file",
+                        )
                     if result.get("success", True):
                         occ.delivery_status = "sent"
                         occ.delivery_error = None
+                    elif result.get("uncertain"):
+                        occ.delivery_status = "uncertain"
+                        occ.delivery_error = str(result.get("error") or "delivery uncertain")[:500]
+                        if file_rows:
+                            await mark_uncertain(db, file_rows, occ.delivery_error)
                     else:
                         occ.delivery_status = "failed"
                         occ.delivery_error = str(result.get("error") or "delivery rejected")[:500]
                 except Exception as e:
                     occ.delivery_status = "uncertain"
                     occ.delivery_error = f"{type(e).__name__}: {e}"[:500]
+                    if file_rows:
+                        await mark_uncertain(db, file_rows, occ.delivery_error)
             await db.commit()
     except Exception:
         log.exception("Result delivery failed for occurrence %s", occurrence_id)

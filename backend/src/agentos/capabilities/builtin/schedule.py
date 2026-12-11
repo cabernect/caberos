@@ -149,9 +149,13 @@ def register() -> None:
                         "description": (
                             "Optional channel delivery for each completed "
                             "occurrence's final answer: "
-                            "{channel_config_id, chat_id}. chat_id must be "
-                            "in that channel's allowed_chat_ids; omit for "
-                            "dashboard-only results."
+                            "{channel_config_id, chat_id, file_policy?}. "
+                            "chat_id must be in that channel's "
+                            "allowed_chat_ids; omit for dashboard-only "
+                            "results. file_policy='selected' additionally "
+                            "delivers files the run queued via "
+                            "channel_send_file — requires a channel with "
+                            "outbound file support; absent means text-only."
                         ),
                     },
                 },

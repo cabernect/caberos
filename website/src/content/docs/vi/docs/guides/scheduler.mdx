@@ -117,6 +117,8 @@ Khi được cấu hình, runtime sẽ gửi câu trả lời cuối của occur
 - `failed` — channel từ chối hoặc chưa kết nối;
 - `uncertain` — transport lỗi giữa chừng, provider có thể đã nhận được.
 
+Mặc định delivery chỉ gửi text — schedule hiện có không bao giờ gửi file. Khi channel hỗ trợ file ra ngoài (cả bốn adapter built-in đều hỗ trợ, trong giới hạn riêng của từng platform), form schedule có tùy chọn **Include files the agent selects** (`file_policy: "selected"`). Khi bật, các file mà run đã chọn qua `channel_send_file` — và chỉ những file đó — được gửi kèm câu trả lời text, với receipt theo từng phần. Schedule cũng có thể tạo với `file_policy` qua schedule API/tool.
+
 Delivery thất bại hoặc `uncertain` có thể gửi lại từ occurrence history. Gửi lại chỉ deliver lại kết quả đã ghi — không chạy lại task và không tốn thêm chi phí generation. Nếu lần trước là `uncertain`, gửi lại có thể tạo tin nhắn trùng.
 
 Delivery không bao giờ mở rộng allow-list của channel: chat phải đã được phép nhắn bot, và channel phải thuộc cùng agent sở hữu schedule.

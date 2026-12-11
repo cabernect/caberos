@@ -11,16 +11,16 @@ A channel changes transport, not authority. The same agent capabilities, memory 
 
 ## Supported platforms
 
-| Platform | Inbound mode | Output | Limit | Typing indicator |
-| --- | --- | --- | --- | --- |
-| Telegram | Polling or webhook | Markdown | 4,096 characters per message | Yes |
-| Discord | Webhook | Markdown | 2,000 characters per message | No |
-| Zalo OA | Webhook | Plain text | No hard limit configured for customer-service messages | No |
-| Zalo Bot Platform | Polling or webhook | Markdown | 2,000 characters per message | Yes |
+| Platform | Inbound mode | Media in | Media out | Output | Limit | Typing indicator |
+| --- | --- | --- | --- | --- | --- | --- |
+| Telegram | Polling or webhook | Photos, documents | Photos, documents | Markdown | 4,096 characters per message | Yes |
+| Discord | Webhook | Attachments | Files up to 25 MiB each | Markdown | 2,000 characters per message | No |
+| Zalo OA | Webhook | Images, files | Images ≤1 MB, PDF/DOC/DOCX/CSV ≤5 MB | Plain text | No hard limit configured for customer-service messages | No |
+| Zalo Bot Platform | Polling or webhook | Photos, files | Photos, files | Markdown | 2,000 characters per message | Yes |
 
 Long replies are split near a newline or word boundary before delivery. Plain-text channels remove basic Markdown formatting.
 
-Only supported text-message payloads start agent runs. Other event types and unsupported payloads are ignored.
+Text messages start agent runs. On every adapter, supported media also starts runs — the file is stored in the agent's workspace like a dashboard upload, and the caption (or a placeholder) becomes the prompt. Media kinds a platform can't carry get a visible "not supported" reply instead of being silently dropped. Platform media links are only fetched from that platform's known CDN hosts, after the chat passes the channel's allow-list.
 
 ## Before you connect a channel
 
@@ -82,7 +82,19 @@ Do not expose the rest of the local gateway directly to the internet. Put a narr
 4. For webhook mode, register the displayed URL with Telegram and supply the matching secret.
 5. Send a text message to the bot.
 
-Telegram polling receives regular messages and channel posts. The adapter sends a typing indicator and splits replies longer than 4,096 characters.
+Telegram polling receives regular messages, channel posts, photos and documents. The adapter sends a typing indicator and splits replies longer than 4,096 characters.
+
+### Photos and files on Telegram
+
+**Sending files to the bot.** Telegram photos and documents are downloaded only after the chat passes the channel's allow-list, then stored in the agent workspace under `attachments/` exactly like dashboard uploads — the agent reads them with the normal file tools. A caption becomes the prompt; a file without a caption still runs with a placeholder prompt. Media limits match dashboard uploads: 15 MiB images, 20 MiB other files. Oversized or undownloadable files produce a visible reply, never a silent partial run.
+
+Media captions cannot trigger `chatid` or decision commands — a photo captioned `approve a1b2c3d4` is just text for the agent, not consent.
+
+**Sending files back.** The agent cannot push arbitrary workspace paths to a chat. It must explicitly select a file through the `channel_send_file` capability — an opt-in grant you add per agent (it is never included in the default all-tools set). The tool validates the path stays inside the workspace, snapshots the bytes with a SHA-256 hash, and queues delivery to the originating conversation when the run completes. Limits: 8 files / 40 MiB per run, images up to 15 MiB, other files up to 20 MiB.
+
+Each file is delivered on its own: small images go as photos, everything else as documents. Delivery receipts record per-part outcomes — a failed file does not pretend the text arrived, and an ambiguous transport result is marked *uncertain* rather than blindly resent. Resending uses the retained snapshot bytes, so later workspace edits never change what goes out.
+
+On schedules, files are only delivered when the schedule's result destination sets **Include files the agent selects** (`file_policy: "selected"`). Text-only schedules stay text-only — existing schedules are unaffected.
 
 ## Discord
 
@@ -94,6 +106,8 @@ Telegram polling receives regular messages and channel posts. The adapter sends 
 
 Discord polling through the current dashboard is not supported because it would require a gateway WebSocket connection. Replies are split at 2,000 characters. The adapter handles supported message-create, direct-message, and slash-command payloads.
 
+**Media.** Message attachments (images and files) are downloaded from Discord's CDN only after the chat passes the allow-list, then stored like dashboard uploads. Selected files go back through Discord's multipart message upload — each file becomes its own message, and images render inline. Discord caps uploads at 25 MiB per file on unboosted servers; larger selections fail visibly per file.
+
 ## Zalo OA
 
 1. Create or select a Zalo Official Account and application.
@@ -104,6 +118,8 @@ Discord polling through the current dashboard is not supported because it would 
 
 Zalo OA has no polling API in the current integration. The current public webhook route checks the configured secret supplied through a supported secret header or query parameter. Replies are delivered as plain customer-service text, so Markdown is stripped.
 
+**Media.** `user_send_image`/`user_send_file` events stage attachments from the message payload; downloads are restricted to Zalo CDN hosts and files carrying a checksum are verified against it. Outbound files are much more limited than other platforms: Zalo OA's upload API accepts images (JPG/PNG) up to 1 MB and PDF/DOC/DOCX/CSV files up to 5 MB only — anything else fails visibly per file.
+
 ## Zalo Bot Platform
 
 1. Create a bot through Zalo Bot Manager.
@@ -113,6 +129,8 @@ Zalo OA has no polling API in the current integration. The current public webhoo
 5. Test with the destination chat ID.
 
 The adapter supports typing indicators and 2,000-character Markdown replies. If no explicit webhook secret is supplied, the integration derives the platform secret token from the bot token according to the adapter convention.
+
+**Media.** `message.image.received` and `message.file.received` events stage attachments (`photo_url`/`file_url` are fetched only after the allow-list check; Zalo notes these links can expire). Links shared as `message.link.received` are treated as text. Outbound, small JPEG/PNG/WebP images go via `sendPhoto`, everything else via `sendFile`. Stickers, voice and other media kinds get a visible "not supported" reply.
 
 ## Contact and session mapping
 

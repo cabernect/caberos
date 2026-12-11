@@ -20,19 +20,32 @@ Setup:
 Discord API reference: https://discord.com/developers/docs/intro
 """
 
+import base64
 import logging
 from typing import Any
 
 import httpx
 
-from ..pipeline import InboundMessage
+from ..pipeline import Attachment, InboundMessage
 from ..ssl_utils import SSL_CERT_PATH
-from .base import Channel, OutboundMessage, OutputConstraints
+from .base import Channel, OutboundFile, OutboundMessage, OutputConstraints
+from .media import (
+    MediaError,
+    download_bounded,
+    max_bytes_for,
+    sanitize_filename,
+    validate_media_sizes,
+)
 from .registry import register_channel_class
 
 log = logging.getLogger(__name__)
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
+
+# Discord CDN hosts allowed for inbound attachment downloads (W6). Bots can
+# upload up to 25 MiB per file on unboosted servers — tighten, never loosen.
+DISCORD_MEDIA_HOSTS = ("cdn.discordapp.com", "media.discordapp.net")
+DISCORD_FILE_MAX_BYTES = 25 * 1024 * 1024
 
 
 class DiscordChannel(Channel):
@@ -44,6 +57,8 @@ class DiscordChannel(Channel):
         supported_formatting=["markdown"],
         supports_typing_indicator=False,  # Discord typing requires gateway (WebSocket)
     )
+    supports_inbound_media = True
+    supports_outbound_files = True
 
     def __init__(self, bot_token: str, agent_id: str, webhook_secret: str = ""):
         super().__init__(bot_token, agent_id, webhook_secret)
@@ -95,34 +110,104 @@ class DiscordChannel(Channel):
                 return None
             channel_id = data.get("channel_id", "")
             text = data.get("content", "")
-            if not text or not channel_id:
+            attachments = self._stage_attachments(data.get("attachments") or [])
+            if (not text and not attachments) or not channel_id:
                 return None
             return InboundMessage(
                 channel=self.platform,
                 bot_id=self.agent_id,
                 external_user_id=channel_id,
-                text=text,
+                text=text or "[sent an attachment]",
                 message_id=str(data.get("id", "")),
                 session_id=None,
                 new_session=False,
+                attachments=attachments or None,
             )
 
         # Direct message payload (from webhook forwarding)
         content = raw_payload.get("content", "")
         channel_id = raw_payload.get("channel_id", "")
         author = raw_payload.get("author", {})
-        if content and channel_id and not author.get("bot"):
+        attachments = self._stage_attachments(raw_payload.get("attachments") or [])
+        if (content or attachments) and channel_id and not author.get("bot"):
             return InboundMessage(
                 channel=self.platform,
                 bot_id=self.agent_id,
                 external_user_id=channel_id,
-                text=content,
+                text=content or "[sent an attachment]",
                 message_id=str(raw_payload.get("id", "")),
                 session_id=None,
                 new_session=False,
+                attachments=attachments or None,
             )
 
         return None
+
+    def _stage_attachments(self, raw: list[dict[str, Any]]) -> list[Attachment]:
+        """Stage Discord attachments as deferred remote refs — metadata only.
+
+        Bytes download in materialize_attachments() after the allow-list
+        check; the CDN URL is validated against Discord hosts there.
+        """
+        staged: list[Attachment] = []
+        for item in raw[:8]:
+            url = item.get("url") or ""
+            if not url:
+                continue
+            mime = str(item.get("content_type") or "application/octet-stream")
+            filename = sanitize_filename(item.get("filename"), fallback="attachment")
+            staged.append(
+                Attachment(
+                    type="image" if mime.startswith("image/") else "file",
+                    mime_type=mime,
+                    data="",
+                    filename=filename,
+                    remote={
+                        "url": url,
+                        "declared_size": int(item.get("size") or 0),
+                    },
+                )
+            )
+        return staged
+
+    async def materialize_attachments(self, inbound: InboundMessage) -> None:
+        """Download staged Discord CDN attachments after access is confirmed."""
+        if not inbound.attachments:
+            return
+        staged = [a for a in inbound.attachments if a.remote]
+        try:
+            validate_media_sizes(
+                [(a.mime_type, int(a.remote.get("declared_size") or 0)) for a in staged]
+            )
+        except MediaError as exc:
+            inbound.notice = f"{inbound.notice}\n{exc}" if inbound.notice else str(exc)
+            inbound.attachments = []
+            return
+        kept: list[Attachment] = []
+        failures: list[str] = []
+        for att in inbound.attachments:
+            remote = att.remote
+            if not remote:
+                kept.append(att)
+                continue
+            try:
+                limit = max_bytes_for(att.mime_type)
+                data = await download_bounded(
+                    str(remote.get("url") or ""), limit, DISCORD_MEDIA_HOSTS
+                )
+                att.data = base64.b64encode(data).decode("ascii")
+                att.base64_encoded = True
+                att.remote = None
+                kept.append(att)
+            except MediaError as exc:
+                failures.append(f"{att.filename}: {exc}")
+            except Exception:
+                log.exception("Discord: attachment download failed for %s", att.filename)
+                failures.append(f"{att.filename}: download failed")
+        inbound.attachments = kept
+        if failures:
+            note = "Some attachments couldn't be downloaded — " + "; ".join(failures)
+            inbound.notice = f"{inbound.notice}\n{note}" if inbound.notice else note
 
     async def deliver(self, outbound: OutboundMessage) -> dict[str, Any]:
         """Send a reply via Discord Bot API: POST /channels/{channel_id}/messages.
@@ -130,8 +215,9 @@ class DiscordChannel(Channel):
         Splits long messages into multiple sends (2000 char limit).
         """
         formatted = self.format_text(outbound.text)
-        chunks = self.split_message(formatted)
+        chunks = self.split_message(formatted) if formatted.strip() else []
 
+        parts: list[dict[str, Any]] = []
         last_message_id = None
         for chunk in chunks:
             try:
@@ -140,11 +226,89 @@ class DiscordChannel(Channel):
                     {"content": chunk},
                 )
                 last_message_id = resp.get("id")
+                parts.append({"kind": "text", "status": "sent", "message_id": last_message_id})
             except Exception as e:
                 log.error("Discord deliver failed: %s", e)
-                return {"success": False, "error": str(e)}
+                parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
+                return {
+                    "success": False,
+                    "error": str(e),
+                    "message_id": last_message_id,
+                    "parts": parts,
+                    "uncertain": True,
+                }
 
-        return {"success": True, "error": None, "message_id": last_message_id}
+        for f in outbound.files:
+            parts.append(await self._deliver_file(outbound.chat_id, f))
+
+        ok = all(p.get("status") == "sent" for p in parts) if parts else True
+        return {
+            "success": ok,
+            "error": None if ok else "one or more delivery parts failed",
+            "message_id": last_message_id,
+            "parts": parts,
+        }
+
+    async def _deliver_file(self, channel_id: str, f: OutboundFile) -> dict[str, Any]:
+        """Send one file as its own message — Discord renders image/* inline."""
+        filename = sanitize_filename(f.filename, fallback="file")
+        if len(f.data) > DISCORD_FILE_MAX_BYTES:
+            return {
+                "kind": "file",
+                "file_id": f.id,
+                "filename": filename,
+                "status": "failed",
+                "error": "file exceeds Discord's 25 MiB upload limit",
+            }
+        try:
+            resp = await self._call_api_multipart(
+                f"/channels/{channel_id}/messages",
+                {"attachments": [{"id": 0, "filename": filename}]},
+                "files[0]",
+                filename,
+                f.mime_type or "application/octet-stream",
+                f.data,
+            )
+        except Exception as e:
+            log.error("Discord file send failed (%s): %s", filename, e)
+            return {
+                "kind": "file",
+                "file_id": f.id,
+                "filename": filename,
+                "status": "uncertain",
+                "error": type(e).__name__,
+            }
+        return {
+            "kind": "file",
+            "file_id": f.id,
+            "filename": filename,
+            "status": "sent",
+            "message_id": resp.get("id"),
+        }
+
+    async def _call_api_multipart(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        file_field: str,
+        filename: str,
+        mime_type: str,
+        data: bytes,
+    ) -> dict[str, Any]:
+        """POST multipart/form-data — payload_json plus one file part."""
+        import json as _json
+
+        url = f"{DISCORD_API_BASE}{path}"
+        headers = {"Authorization": self._auth_header}
+        async with httpx.AsyncClient(timeout=120, verify=SSL_CERT_PATH) as client:
+            resp = await client.post(
+                url,
+                data={"payload_json": _json.dumps(payload)},
+                files={file_field: (filename, data, mime_type)},
+                headers=headers,
+            )
+            resp.raise_for_status()
+            return resp.json() if resp.status_code != 204 else {}
 
     async def _call_api(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         """Call a Discord API endpoint."""

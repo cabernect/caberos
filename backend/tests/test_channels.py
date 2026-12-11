@@ -106,7 +106,8 @@ class TestTelegramChannel:
         assert inbound.message_id == "42"
 
     @pytest.mark.asyncio
-    async def test_receive_non_text_message_returns_none(self):
+    async def test_receive_unsupported_media_returns_notice(self):
+        # W6: unsupported media kinds get a visible notice reply, not silence.
         ch = TelegramChannel(bot_token="test", agent_id="agent-1")
         payload = {
             "message": {
@@ -117,7 +118,9 @@ class TestTelegramChannel:
             }
         }
         inbound = await ch.receive(payload)
-        assert inbound is None
+        assert inbound is not None
+        assert inbound.notice is not None
+        assert inbound.attachments in (None, [])
 
     @pytest.mark.asyncio
     async def test_receive_no_message_key_returns_none(self):

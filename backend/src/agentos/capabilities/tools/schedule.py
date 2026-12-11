@@ -276,11 +276,22 @@ async def schedule_propose(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
 
     proposal["readiness"] = await _readiness(db, agent_config)
     proposal["payload_hash"] = _proposal_hash(proposal)
-    if (proposal.get("config") or {}).get("result_destination"):
+    dest_cfg = (proposal.get("config") or {}).get("result_destination") or {}
+    if dest_cfg.get("file_policy") == "selected":
+        proposal["delivery"] = (
+            "Each completed occurrence's final answer is sent to the "
+            "configured channel destination, plus any files the run "
+            "explicitly queued via channel_send_file (snapshot bytes, "
+            "per-file delivery receipts on the occurrence). Failures are "
+            "recorded and never rerun the work."
+        )
+    elif dest_cfg:
         proposal["delivery"] = (
             "Each completed occurrence's final answer is also sent to the "
             "configured channel destination; failures are recorded on the "
-            "occurrence and never rerun the work."
+            "occurrence and never rerun the work. File delivery is off — "
+            "file_policy is not 'selected', so channel_send_file calls in "
+            "these runs will be refused."
         )
     else:
         proposal["delivery"] = (

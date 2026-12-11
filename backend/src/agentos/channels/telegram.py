@@ -1,4 +1,4 @@
-"""Telegram channel implementation (Ticket 08c).
+"""Telegram channel implementation (Ticket 08c, media in v0.2.8/W6).
 
 Uses the Telegram Bot API for both receiving and delivering replies.
 No SDK dependency — just plain HTTP calls via httpx.
@@ -9,6 +9,13 @@ Two modes:
   - **webhook**: Telegram pushes updates to a public HTTPS URL.
     Lower latency, but requires ngrok/cloudflare tunnel or a public server.
 
+Media (W6): photos and documents are accepted inbound — receive() stages a
+deferred ``Attachment.remote`` reference (no bytes cross the access check),
+and materialize_attachments() downloads bounded bytes only after the chat
+allow-list passes. Unsupported media (video, voice, stickers, ...) produces
+a visible notice reply instead of silence. Outbound, selected files go out
+via sendPhoto/sendDocument with per-part delivery receipts.
+
 Setup:
   1. Create a bot via @BotFather → get bot_token
   2. Add channel config in CaberOS (platform=telegram, bot_token, agent_id)
@@ -18,20 +25,45 @@ Setup:
 """
 
 import asyncio
+import base64
 import logging
 from typing import Any
 
 import httpx
 
-from ..pipeline import InboundMessage
+from ..pipeline import Attachment, InboundMessage
 from ..ssl_utils import SSL_CERT_PATH
-from .base import Channel, OutboundMessage, OutputConstraints
+from .base import Channel, OutboundFile, OutboundMessage, OutputConstraints
+from .media import (
+    CAPTION_MAX_CHARS,
+    PHOTO_SEND_MAX_BYTES,
+    MediaError,
+    download_bounded,
+    max_bytes_for,
+    sanitize_filename,
+)
 from .registry import register_channel_class
 
 log = logging.getLogger(__name__)
 
 TELEGRAM_API_BASE = "https://api.telegram.org/bot{token}/{method}"
+TELEGRAM_FILE_BASE = "https://api.telegram.org/file/bot{token}/{path}"
 POLL_TIMEOUT = 30  # long-poll timeout in seconds (Telegram max is 50)
+
+# Message kinds this adapter turns into attachments. Everything else media
+# gets a visible notice — never silent drops.
+_SUPPORTED_MEDIA = {"photo", "document"}
+_UNSUPPORTED_NOTICE = (
+    "I can only handle text, photos and documents here — "
+    "this kind of message isn't supported on Telegram yet."
+)
+
+
+def _largest_photo(msg: dict[str, Any]) -> dict[str, Any] | None:
+    sizes = msg.get("photo") or []
+    if not sizes:
+        return None
+    return max(sizes, key=lambda s: (s.get("width", 0), s.get("file_size") or 0))
 
 
 class TelegramChannel(Channel):
@@ -43,6 +75,8 @@ class TelegramChannel(Channel):
         supported_formatting=["markdown"],
         supports_typing_indicator=True,
     )
+    supports_inbound_media = True
+    supports_outbound_files = True
 
     def __init__(self, bot_token: str, agent_id: str, webhook_secret: str = ""):
         super().__init__(bot_token, agent_id, webhook_secret)
@@ -50,42 +84,182 @@ class TelegramChannel(Channel):
         self._last_update_id: int = 0
 
     async def receive(self, raw_payload: dict[str, Any]) -> InboundMessage | None:
-        """Parse a Telegram update (webhook payload or polling result) into InboundMessage.
+        """Parse a Telegram update into an InboundMessage.
 
-        Returns None if the payload is not a text message.
+        Text messages pass through unchanged. Photos/documents stage a
+        deferred ``Attachment.remote`` — bytes download only after the chat
+        allow-list passes (materialize_attachments). Unsupported media kinds
+        return an InboundMessage carrying only ``notice`` so the channel can
+        reply visibly. Returns None for payloads with no message at all.
         """
         msg = raw_payload.get("message") or raw_payload.get("channel_post")
         if not msg:
             return None
 
         chat = msg.get("chat", {})
-        msg.get("from", {})
-        text = msg.get("text", "")
-        if not text:
-            return None  # Non-text message (sticker, photo, etc.) — skip for now
-
         chat_id = str(chat.get("id", ""))
         message_id = str(msg.get("message_id", ""))
+        caption = (msg.get("caption") or "").strip()
 
+        text = msg.get("text")
+        if text is not None:
+            if not text.strip():
+                return None
+            return InboundMessage(
+                channel=self.platform,
+                bot_id=self.agent_id,
+                external_user_id=chat_id,
+                text=text,
+                message_id=message_id,
+                session_id=None,
+                new_session=False,
+            )
+
+        # --- Media messages ---
+        kind = next((k for k in _SUPPORTED_MEDIA if k in msg), None)
+        if kind is None:
+            has_media = any(
+                k in msg
+                for k in (
+                    "photo",
+                    "document",
+                    "video",
+                    "voice",
+                    "audio",
+                    "sticker",
+                    "animation",
+                    "video_note",
+                    "location",
+                    "contact",
+                )
+            )
+            if not has_media:
+                return None  # service messages, edits, etc. — ignore
+            return InboundMessage(
+                channel=self.platform,
+                bot_id=self.agent_id,
+                external_user_id=chat_id,
+                text="",
+                message_id=message_id,
+                session_id=None,
+                new_session=False,
+                notice=_UNSUPPORTED_NOTICE,
+            )
+
+        attachment = self._stage_media(msg, kind, caption)
         return InboundMessage(
             channel=self.platform,
             bot_id=self.agent_id,
             external_user_id=chat_id,
-            text=text,
+            # Caption doubles as the prompt; a bare attachment still needs
+            # some text for the run to have a user turn.
+            text=caption or "[sent an attachment]",
             message_id=message_id,
             session_id=None,
             new_session=False,
+            attachments=[attachment],
         )
 
-    async def deliver(self, outbound: OutboundMessage) -> dict[str, Any]:
-        """Send a reply via Telegram Bot API sendMessage.
+    def _stage_media(self, msg: dict[str, Any], kind: str, caption: str) -> Attachment:
+        """Build the deferred attachment record — metadata only, no bytes."""
+        if kind == "photo":
+            size = _largest_photo(msg) or {}
+            file_unique = str(size.get("file_unique_id") or msg.get("message_id") or "photo")
+            declared = int(size.get("file_size") or 0)
+            return Attachment(
+                type="image",
+                mime_type="image/jpeg",
+                data="",
+                filename=f"photo_{file_unique}.jpg",
+                remote={
+                    "file_id": size.get("file_id"),
+                    "declared_size": declared,
+                    "caption": caption[:CAPTION_MAX_CHARS],
+                },
+            )
+        doc = msg.get("document") or {}
+        file_unique = str(doc.get("file_unique_id") or msg.get("message_id") or "file")
+        filename = sanitize_filename(doc.get("file_name"), fallback=f"file_{file_unique}")
+        mime_type = str(doc.get("mime_type") or "application/octet-stream")
+        return Attachment(
+            type="file",
+            mime_type=mime_type,
+            data="",
+            filename=filename,
+            remote={
+                "file_id": doc.get("file_id"),
+                "declared_size": int(doc.get("file_size") or 0),
+                "caption": caption[:CAPTION_MAX_CHARS],
+            },
+        )
 
-        Splits long messages into multiple sends (4096 char limit).
+    async def materialize_attachments(self, inbound: InboundMessage) -> None:
+        """Download staged media bytes after the access check passed.
+
+        Each remote ref resolves via getFile → bounded HTTPS download. Size
+        ceilings are enforced on declared size before any bytes move and on
+        actual bytes during the read. Failures drop the attachment and leave
+        a visible note in ``inbound.notice`` — the run still proceeds for
+        whatever did materialize (or with text only).
         """
+        if not inbound.attachments:
+            return
+        kept: list[Attachment] = []
+        failures: list[str] = []
+        for att in inbound.attachments:
+            remote = att.remote
+            if not remote:
+                kept.append(att)
+                continue
+            try:
+                await self._download_into(att, remote)
+                kept.append(att)
+            except MediaError as exc:
+                failures.append(f"{att.filename}: {exc}")
+            except Exception:
+                log.exception("Telegram: media download failed for %s", att.filename)
+                failures.append(f"{att.filename}: download failed")
+        inbound.attachments = kept
+        if failures:
+            note = "Some attachments couldn't be downloaded — " + "; ".join(failures)
+            inbound.notice = f"{inbound.notice}\n{note}" if inbound.notice else note
+
+    async def _download_into(self, att: Attachment, remote: dict[str, Any]) -> None:
+        file_id = remote.get("file_id")
+        if not file_id:
+            raise MediaError("missing file reference")
+        declared = int(remote.get("declared_size") or 0)
+        limit = max_bytes_for(att.mime_type)
+        if declared and declared > limit:
+            kind = "image" if att.mime_type.startswith("image/") else "file"
+            raise MediaError(f"{kind} exceeds the {limit // (1024 * 1024)} MiB channel limit")
+
+        resp = await self._call_api("getFile", {"file_id": file_id})
+        if not resp.get("ok"):
+            raise MediaError("Telegram couldn't resolve the file")
+        file_path = (resp.get("result") or {}).get("file_path")
+        if not file_path or ".." in file_path or file_path.startswith("/"):
+            raise MediaError("Telegram returned an unsafe file path")
+
+        url = TELEGRAM_FILE_BASE.format(token=self.bot_token, path=file_path)
+        data = await download_bounded(url, limit, ("api.telegram.org",))
+        att.data = base64.b64encode(data).decode("ascii")
+        att.base64_encoded = True
+        att.remote = None
+
+    async def deliver(self, outbound: OutboundMessage) -> dict[str, Any]:
+        """Send text chunks then each selected file via the Bot API.
+
+        Returns a receipt with ``parts`` — one entry per text/file part —
+        so partial delivery (some files sent, some failed) is recorded
+        honestly per file id.
+        """
+        parts: list[dict[str, Any]] = []
         formatted = self.format_text(outbound.text)
-        chunks = self.split_message(formatted)
+        chunks = self.split_message(formatted) if formatted.strip() else []
 
         last_message_id = None
+        reply_to = outbound.reply_to_message_id
         for chunk in chunks:
             try:
                 resp = await self._call_api(
@@ -94,32 +268,99 @@ class TelegramChannel(Channel):
                         "chat_id": outbound.chat_id,
                         "text": chunk,
                         "parse_mode": "Markdown",
-                        "reply_to_message_id": outbound.reply_to_message_id
-                        if last_message_id is None
-                        else None,
+                        "reply_to_message_id": reply_to,
                     },
                 )
-                if resp.get("ok"):
-                    last_message_id = resp.get("result", {}).get("message_id")
-                else:
+                if not resp.get("ok"):
                     # Markdown parse failed — retry as plain text
                     resp = await self._call_api(
                         "sendMessage",
                         {
                             "chat_id": outbound.chat_id,
                             "text": chunk,
-                            "reply_to_message_id": outbound.reply_to_message_id
-                            if last_message_id is None
-                            else None,
+                            "reply_to_message_id": reply_to,
                         },
                     )
-                    if resp.get("ok"):
-                        last_message_id = resp.get("result", {}).get("message_id")
+                if resp.get("ok"):
+                    last_message_id = resp.get("result", {}).get("message_id")
+                    parts.append({"kind": "text", "status": "sent", "message_id": last_message_id})
+                else:
+                    parts.append(
+                        {
+                            "kind": "text",
+                            "status": "failed",
+                            "error": str(resp.get("description") or "send rejected")[:300],
+                        }
+                    )
+                    return {
+                        "success": False,
+                        "error": str(resp.get("description") or "send rejected"),
+                        "message_id": last_message_id,
+                        "parts": parts,
+                    }
             except Exception as e:
                 log.error("Telegram deliver failed: %s", e)
-                return {"success": False, "error": str(e)}
+                parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
+                return {
+                    "success": False,
+                    "error": str(e),
+                    "message_id": last_message_id,
+                    "parts": parts,
+                    "uncertain": True,
+                }
+            reply_to = None  # only the first part threads the reply
 
-        return {"success": True, "error": None, "message_id": last_message_id}
+        for f in outbound.files:
+            parts.append(await self._deliver_file(outbound.chat_id, f))
+
+        ok = all(p.get("status") == "sent" for p in parts) if parts else True
+        return {
+            "success": ok,
+            "error": None if ok else "one or more delivery parts failed",
+            "message_id": last_message_id,
+            "parts": parts,
+        }
+
+    async def _deliver_file(self, chat_id: str, f: OutboundFile) -> dict[str, Any]:
+        """Send one file — sendPhoto for small images, sendDocument otherwise."""
+        is_photo = f.mime_type.startswith("image/") and len(f.data) <= PHOTO_SEND_MAX_BYTES
+        method = "sendPhoto" if is_photo else "sendDocument"
+        field = "photo" if is_photo else "document"
+        caption = (f.caption or "")[:CAPTION_MAX_CHARS] or None
+        filename = sanitize_filename(f.filename, fallback="file")
+        try:
+            resp = await self._call_api_multipart(
+                method,
+                {"chat_id": chat_id, **({"caption": caption} if caption else {})},
+                field,
+                filename,
+                f.mime_type,
+                f.data,
+            )
+        except Exception as e:
+            log.error("Telegram file send failed (%s): %s", filename, e)
+            return {
+                "kind": "file",
+                "file_id": f.id,
+                "filename": filename,
+                "status": "uncertain",
+                "error": type(e).__name__,
+            }
+        if resp.get("ok"):
+            return {
+                "kind": "file",
+                "file_id": f.id,
+                "filename": filename,
+                "status": "sent",
+                "message_id": (resp.get("result") or {}).get("message_id"),
+            }
+        return {
+            "kind": "file",
+            "file_id": f.id,
+            "filename": filename,
+            "status": "failed",
+            "error": str(resp.get("description") or "send rejected")[:300],
+        }
 
     async def send_typing(self, chat_id: str) -> None:
         """Send 'typing...' chat action to Telegram."""
@@ -142,6 +383,26 @@ class TelegramChannel(Channel):
                 resp = await client.post(url, json=body)
             else:
                 resp = await client.get(url)
+            return resp.json()
+
+    async def _call_api_multipart(
+        self,
+        method: str,
+        fields: dict[str, Any],
+        file_field: str,
+        filename: str,
+        mime_type: str,
+        data: bytes,
+    ) -> dict[str, Any]:
+        """Call a Bot API method with one binary upload (multipart/form-data)."""
+        url = TELEGRAM_API_BASE.format(token=self.bot_token, method=method)
+        form = {k: str(v) for k, v in fields.items() if v is not None}
+        async with httpx.AsyncClient(timeout=120, verify=SSL_CERT_PATH) as client:
+            resp = await client.post(
+                url,
+                data=form,
+                files={file_field: (filename, data, mime_type)},
+            )
             return resp.json()
 
     # --- Polling mode ---
@@ -208,17 +469,22 @@ class TelegramChannel(Channel):
                 await asyncio.sleep(5)  # Back off on unexpected error
 
     async def _process_update(self, update: dict[str, Any]) -> None:
-        """Process a single Telegram update: parse → run agent → deliver reply."""
+        """Process a single Telegram update: parse → gate → run → deliver."""
         try:
             inbound = await self.receive(update)
             if inbound is None:
                 return
 
+            # Media-only notices (unsupported kinds) reply after the access
+            # check below — never to chats outside the allow-list.
+            has_media = bool(inbound.attachments)
+
             # "chatid" self-discovery replies even to unlisted chats — it only
-            # echoes the sender's own ID (v0.2.8).
+            # echoes the sender's own ID (v0.2.8). Media messages never trigger
+            # it: a caption is content, not a command.
             from .decisions import maybe_reply_chat_id
 
-            if await maybe_reply_chat_id(
+            if not has_media and await maybe_reply_chat_id(
                 platform="telegram", agent_id=self.agent_id, inbound=inbound
             ):
                 return
@@ -230,13 +496,44 @@ class TelegramChannel(Channel):
                 )
                 return
 
-            # Decision commands (approve/reject/answer <ref>) resolve
-            # pending HITL requests before any model dispatch (v0.2.8).
-            from .decisions import maybe_handle_decision
+            # Decision commands never fire on media — a caption can't authorize.
+            if not has_media and inbound.notice is None:
+                from .decisions import maybe_handle_decision
 
-            if await maybe_handle_decision(
-                platform="telegram", agent_id=self.agent_id, inbound=inbound
-            ):
+                if await maybe_handle_decision(
+                    platform="telegram", agent_id=self.agent_id, inbound=inbound
+                ):
+                    return
+
+            # Channel-level notices (unsupported media) get a visible reply
+            # without an agent run.
+            if inbound.notice and not inbound.attachments and not inbound.text.strip():
+                await self.deliver(
+                    OutboundMessage(
+                        session_id="",
+                        text=inbound.notice,
+                        chat_id=inbound.external_user_id,
+                    )
+                )
+                return
+
+            # Download deferred media bytes now that access is confirmed.
+            await self.materialize_attachments(inbound)
+            # Every staged file failed and there was no real caption — the
+            # notice IS the reply; don't run the agent on a bare placeholder.
+            notice_only = (
+                inbound.notice
+                and not inbound.attachments
+                and inbound.text.strip() in ("", "[sent an attachment]")
+            )
+            if notice_only:
+                await self.deliver(
+                    OutboundMessage(
+                        session_id="",
+                        text=inbound.notice or "",
+                        chat_id=inbound.external_user_id,
+                    )
+                )
                 return
 
             # Send typing indicator
@@ -244,6 +541,7 @@ class TelegramChannel(Channel):
 
             # Run the agent via the run manager so events are buffered
             # and the dashboard can stream channel runs via SSE.
+            from ..channel_outbound import deliver_run_reply
             from ..run_manager import get_run, start_run
 
             result = await start_run(
@@ -252,6 +550,7 @@ class TelegramChannel(Channel):
                 user_id=inbound.external_user_id,
                 channel="telegram",
                 trigger="user_message",
+                attachments=inbound.attachments or None,
             )
 
             # Wait for the run to complete so we can deliver the reply
@@ -260,34 +559,24 @@ class TelegramChannel(Channel):
                 ctx = get_run(run_id)
                 if ctx:
                     await ctx.task
+                await deliver_run_reply(
+                    self,
+                    run_id=run_id,
+                    session_id=result["session_id"],
+                    chat_id=inbound.external_user_id,
+                    reply_to_message_id=inbound.message_id,
+                )
 
-            # Fetch and deliver the final answer (also for failed runs —
-            # the error message is stored as an assistant message).
-            if run_id:
-                from sqlalchemy import select
-
-                from ..db import async_session_factory
-                from ..models.run import Message, Run
-
-                async with async_session_factory() as db:
-                    stmt = (
-                        select(Message.content)
-                        .join(Run, Message.run_id == Run.id)
-                        .where(Run.id == run_id, Message.role == "assistant")
-                        .order_by(Message.seq.desc())
-                        .limit(1)
-                    )
-                    msg_result = await db.execute(stmt)
-                    final_answer = msg_result.scalar_one_or_none()
-
-                if final_answer:
-                    outbound = OutboundMessage(
-                        session_id=result["session_id"],
-                        text=final_answer,
+            # A download-failure notice on a captioned message still gets a
+            # visible reply after the agent's answer.
+            if inbound.notice:
+                await self.deliver(
+                    OutboundMessage(
+                        session_id="",
+                        text=inbound.notice,
                         chat_id=inbound.external_user_id,
-                        reply_to_message_id=inbound.message_id,
                     )
-                    await self.deliver(outbound)
+                )
 
         except Exception:
             log.error("Telegram: failed to process update", exc_info=True)

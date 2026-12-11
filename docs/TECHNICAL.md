@@ -68,7 +68,7 @@ All entry points converge on `run_agent()` → `Pipeline.handle_inbound()` → `
 | `artifacts/` | Format handlers — docx/xlsx/pptx spec→bytes, pdf build+inspect |
 | `browser/` | Managed Chrome-for-Testing runtime, CDP session control, profiles, domain leash |
 | `mcp/` | `client.py` (stdio/HTTP), `registry.py`, `credentials.py`, `oauth.py` |
-| `channels/` | `base.py` (Channel ABC), `registry.py`, `decisions.py` (text HITL), telegram/discord/zalo_oa/zalo_bot |
+| `channels/` | `base.py` (Channel ABC), `registry.py`, `decisions.py` (text HITL), `media.py` (size limits), telegram/discord/zalo_oa/zalo_bot; `channel_outbound.py` (durable file snapshots + receipts) |
 | `sandbox/` | `seatbelt.py` (macOS), `bwrap.py` (Linux), `docker.py`, MXC (Windows), `workspace.py` (`resolve_within`) |
 | `terminal/` | Background sessions, ownership and cleanup; `resolution.py` (local backend binding), `transport.py` (`SpawnedProcess`, `TerminalTransport`, `LocalTransport`) |
 | `models/` | SQLAlchemy tables — see §4 |
@@ -232,6 +232,8 @@ Tick: drain due queued occurrences → fire due schedules → commit → spawn r
 Agents manage the same engine conversationally through the `schedule_*` tools (`capabilities/tools/schedule.py`): `schedule_propose` normalizes + validates a create/update into a proposal (config, fire-time preview, readiness, `revision_unverified` when the model omits `expected_revision`) without mutating; `schedule_create`/`schedule_update` are approval-gated and re-check proposal freshness against the current revision at apply time. The `schedule-management` built-in skill documents the propose → confirm flow.
 
 Result delivery (v0.2.8): a revision config may pin `result_destination` `{channel_config_id, chat_id}` — validated at write time to an enabled same-agent ChannelConfig whose `allowed_chat_ids` already contains the chat. After a completed occurrence persists, `_deliver_result` sends the run's last assistant message through `get_channel(platform, agent_id).deliver()` and records `delivery_status` (`sent`/`failed`/`uncertain`) + `delivery_error` on the occurrence; `POST /api/schedules/occurrences/{id}/redeliver` retries delivery only. Test runs never deliver.
+
+Channel media (v0.2.8): inbound media is two-phase — `receive()` returns `InboundMessage` with attachment metadata only, `materialize_attachments()` downloads after the chat allow-list check; unsupported media yields a visible `notice` reply, and media captions never trigger `chatid`/decision commands. Outbound files flow through the opt-in `channel_send_file` capability: it snapshots bytes + sha256 into `data/channel-outbound/`, records a `ChannelOutboundFile` row bound to run/session/destination, and `deliver_run_reply` attaches files to the originating chat's `OutboundMessage`. `result_destination.file_policy: "selected"` opts a schedule revision into file delivery; absent keeps text-only. Per-part outcomes persist as JSON on `schedule_occurrences.delivery_receipt`; resends reuse snapshot bytes.
 
 ## 10. Browser subsystem
 

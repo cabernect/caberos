@@ -907,6 +907,9 @@ export interface Schedule {
 export interface ScheduleResultDestination {
   channel_config_id: string;
   chat_id: string;
+  /** "selected" = also deliver files the run queued via channel_send_file;
+      absent = text-only forever (W6). */
+  file_policy?: string | null;
 }
 
 export interface ScheduleOccurrence {
@@ -1005,6 +1008,9 @@ export interface ChannelInfo {
   allowed_chat_ids: string[] | null;
   /** auto_approve | operator | deny — governs approval-required tools on this channel */
   approval_policy?: string;
+  /** W6 audited adapter capabilities — offer media UI only where supported. */
+  supports_inbound_media?: boolean;
+  supports_outbound_files?: boolean;
 }
 
 export interface ChannelChat {

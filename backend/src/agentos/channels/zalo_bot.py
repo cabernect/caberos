@@ -39,6 +39,7 @@ API reference: https://bot.zaloplatforms.com/docs
 """
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import logging
@@ -46,15 +47,38 @@ from typing import Any
 
 import httpx
 
-from ..pipeline import InboundMessage
+from ..pipeline import Attachment, InboundMessage
 from ..ssl_utils import SSL_CERT_PATH
-from .base import Channel, OutboundMessage, OutputConstraints
+from .base import Channel, OutboundFile, OutboundMessage, OutputConstraints
+from .media import (
+    CAPTION_MAX_CHARS,
+    MediaError,
+    download_bounded,
+    max_bytes_for,
+    sanitize_filename,
+    validate_media_sizes,
+)
 from .registry import register_channel_class
 
 log = logging.getLogger(__name__)
 
 ZALO_BOT_API_BASE = "https://bot-api.zaloplatforms.com/bot{token}/{method}"
 POLL_TIMEOUT = 30  # long-poll timeout in seconds
+
+# Zalo CDN hosts allowed for inbound media downloads (W6) — photo_url and
+# file_url are platform-supplied links, treated as untrusted.
+ZALO_MEDIA_HOSTS = ("zdn.vn", "zalo.me", "zaloplatforms.com", "zaloapp.com")
+
+# sendPhoto accepts JPEG/PNG/WebP up to 10 MB via multipart; anything else
+# (or larger) goes through sendFile, which accepts a broader format set.
+PHOTO_SEND_MAX_BYTES = 10 * 1024 * 1024
+PHOTO_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
+
+_SUPPORTED_MEDIA_EVENTS = {"message.image.received", "message.file.received"}
+_UNSUPPORTED_NOTICE = (
+    "I can only handle text, photos and files here — "
+    "this kind of message isn't supported on Zalo yet."
+)
 
 
 class ZaloBotChannel(Channel):
@@ -66,6 +90,8 @@ class ZaloBotChannel(Channel):
         supported_formatting=["markdown"],  # Zalo Bot supports markdown
         supports_typing_indicator=True,
     )
+    supports_inbound_media = True
+    supports_outbound_files = True
 
     def __init__(self, bot_token: str, agent_id: str, webhook_secret: str = ""):
         super().__init__(bot_token, agent_id, webhook_secret)
@@ -79,39 +105,144 @@ class ZaloBotChannel(Channel):
     async def receive(self, raw_payload: dict[str, Any]) -> InboundMessage | None:
         """Parse a Zalo Bot webhook payload into InboundMessage.
 
-        Processes "message.text.received" events. Other events (image, sticker, etc.)
-        are ignored for now.
+        Text passes through; image/file events stage deferred remote
+        attachments (bytes download only after the allow-list check);
+        other media events return a notice-only InboundMessage so the user
+        gets a visible reply instead of silence. Non-message events
+        (follow, etc.) return None.
         """
         event_name = raw_payload.get("event_name", "")
-        if event_name != "message.text.received":
-            return None
-
         message = raw_payload.get("message", {})
-        text = message.get("text", "")
-        if not text:
+
+        if event_name == "message.text.received":
+            text = message.get("text", "")
+            if not text:
+                return None
+            return self._inbound(message, text=text)
+
+        if event_name in _SUPPORTED_MEDIA_EVENTS:
+            return self._inbound_media(message, event_name)
+
+        if event_name == "message.link.received":
+            # Links arrive as their own event — treat as text so the agent
+            # sees the URL the user shared.
+            text = str(message.get("caption") or message.get("link_url") or "").strip()
+            if text:
+                return self._inbound(message, text=text)
             return None
 
+        if event_name.startswith("message.") and event_name.endswith(".received"):
+            # sticker/voice/unsupported — visible notice, no run.
+            return self._inbound(message, notice=_UNSUPPORTED_NOTICE)
+
+        return None
+
+    def _inbound(
+        self,
+        message: dict[str, Any],
+        text: str = "",
+        attachments: list[Attachment] | None = None,
+        notice: str | None = None,
+    ) -> InboundMessage | None:
         chat = message.get("chat", {})
         chat_id = chat.get("id", "")
-        msg_id = message.get("message_id", "")
         from_user = message.get("from", {})
-
-        # Ignore messages from bots
-        if from_user.get("is_bot"):
+        if from_user.get("is_bot") or not chat_id:
             return None
-
-        if not chat_id:
-            return None
-
         return InboundMessage(
             channel=self.platform,
             bot_id=self.agent_id,
             external_user_id=chat_id,
             text=text,
-            message_id=str(msg_id),
+            message_id=str(message.get("message_id", "")),
             session_id=None,
             new_session=False,
+            attachments=attachments,
+            notice=notice,
         )
+
+    def _inbound_media(self, message: dict[str, Any], event_name: str) -> InboundMessage | None:
+        """Stage an image/file event as a deferred attachment."""
+        caption = str(message.get("caption") or "").strip()[:CAPTION_MAX_CHARS]
+        if event_name == "message.image.received":
+            url = str(message.get("photo_url") or "")
+            if not url:
+                return self._inbound(message, notice=_UNSUPPORTED_NOTICE)
+            att = Attachment(
+                type="image",
+                mime_type="image/jpeg",
+                data="",
+                filename=f"photo_{message.get('message_id', 'image')}.jpg",
+                remote={"url": url, "declared_size": 0},
+            )
+        else:
+            url = str(message.get("file_url") or "")
+            if not url:
+                return self._inbound(message, notice=_UNSUPPORTED_NOTICE)
+            filename = sanitize_filename(message.get("file_name"), fallback="file")
+            att = Attachment(
+                type="file",
+                mime_type="application/octet-stream",
+                data="",
+                filename=filename,
+                remote={
+                    "url": url,
+                    "declared_size": int(message.get("file_size") or 0),
+                },
+            )
+        return self._inbound(
+            message,
+            text=caption or "[sent an attachment]",
+            attachments=[att],
+        )
+
+    async def materialize_attachments(self, inbound: InboundMessage) -> None:
+        """Download staged Zalo media after the access check passed.
+
+        photo_url/file_url are CDN links that may expire — download promptly.
+        Failures leave a visible notice; the run proceeds with whatever
+        materialized.
+        """
+        if not inbound.attachments:
+            return
+        try:
+            validate_media_sizes(
+                [
+                    (a.mime_type, int(a.remote.get("declared_size") or 0))
+                    for a in inbound.attachments
+                    if a.remote
+                ]
+            )
+        except MediaError as exc:
+            inbound.notice = f"{inbound.notice}\n{exc}" if inbound.notice else str(exc)
+            inbound.attachments = []
+            return
+        kept: list[Attachment] = []
+        failures: list[str] = []
+        for att in inbound.attachments:
+            remote = att.remote
+            if not remote:
+                kept.append(att)
+                continue
+            try:
+                declared = int(remote.get("declared_size") or 0)
+                limit = max_bytes_for(att.mime_type)
+                if declared and declared > limit:
+                    raise MediaError(f"file exceeds the {limit // (1024 * 1024)} MiB channel limit")
+                data = await download_bounded(str(remote.get("url") or ""), limit, ZALO_MEDIA_HOSTS)
+                att.data = base64.b64encode(data).decode("ascii")
+                att.base64_encoded = True
+                att.remote = None
+                kept.append(att)
+            except MediaError as exc:
+                failures.append(f"{att.filename}: {exc}")
+            except Exception:
+                log.exception("Zalo Bot: media download failed for %s", att.filename)
+                failures.append(f"{att.filename}: download failed")
+        inbound.attachments = kept
+        if failures:
+            note = "Some attachments couldn't be downloaded — " + "; ".join(failures)
+            inbound.notice = f"{inbound.notice}\n{note}" if inbound.notice else note
 
     async def deliver(self, outbound: OutboundMessage) -> dict[str, Any]:
         """Send a reply via Zalo Bot API: POST /sendMessage.
@@ -119,8 +250,9 @@ class ZaloBotChannel(Channel):
         Splits long messages into multiple sends (2000 char limit).
         """
         formatted = self.format_text(outbound.text)
-        chunks = self.split_message(formatted)
+        chunks = self.split_message(formatted) if formatted.strip() else []
 
+        parts: list[dict[str, Any]] = []
         last_message_id = None
         for chunk in chunks:
             try:
@@ -136,15 +268,102 @@ class ZaloBotChannel(Channel):
                     if not resp.get("ok", True):
                         err = resp.get("description", "unknown error")
                         log.error("Zalo Bot sendMessage failed: %s", err)
-                        return {"success": False, "error": err}
+                        parts.append({"kind": "text", "status": "failed", "error": err[:300]})
+                        return {
+                            "success": False,
+                            "error": err,
+                            "message_id": last_message_id,
+                            "parts": parts,
+                        }
                     last_message_id = resp.get("result", {}).get("message_id") or resp.get(
                         "message_id"
                     )
+                parts.append({"kind": "text", "status": "sent", "message_id": last_message_id})
             except Exception as e:
                 log.error("Zalo Bot deliver failed: %s", e)
-                return {"success": False, "error": str(e)}
+                parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
+                return {
+                    "success": False,
+                    "error": str(e),
+                    "message_id": last_message_id,
+                    "parts": parts,
+                    "uncertain": True,
+                }
 
-        return {"success": True, "error": None, "message_id": last_message_id}
+        for f in outbound.files:
+            parts.append(await self._deliver_file(outbound.chat_id, f))
+
+        ok = all(p.get("status") == "sent" for p in parts) if parts else True
+        return {
+            "success": ok,
+            "error": None if ok else "one or more delivery parts failed",
+            "message_id": last_message_id,
+            "parts": parts,
+        }
+
+    async def _deliver_file(self, chat_id: str, f: OutboundFile) -> dict[str, Any]:
+        """Send one file — sendPhoto for small JPEG/PNG/WebP, else sendFile."""
+        filename = sanitize_filename(f.filename, fallback="file")
+        mime = (f.mime_type or "").lower()
+        is_photo = mime in PHOTO_MIME_TYPES and len(f.data) <= PHOTO_SEND_MAX_BYTES
+        method = "sendPhoto" if is_photo else "sendFile"
+        file_field = "photo" if is_photo else "file"
+        fields: dict[str, Any] = {"chat_id": chat_id}
+        if f.caption:
+            fields["caption"] = f.caption[:CAPTION_MAX_CHARS]
+        if not is_photo:
+            fields["file_name"] = filename
+        try:
+            resp = await self._call_api_multipart(
+                method, fields, file_field, filename, mime or None, f.data
+            )
+        except Exception as e:
+            log.error("Zalo Bot file send failed (%s): %s", filename, e)
+            return {
+                "kind": "file",
+                "file_id": f.id,
+                "filename": filename,
+                "status": "uncertain",
+                "error": type(e).__name__,
+            }
+        if isinstance(resp, dict) and resp.get("ok") is False:
+            err = str(resp.get("description") or "send rejected")[:300]
+            return {
+                "kind": "file",
+                "file_id": f.id,
+                "filename": filename,
+                "status": "failed",
+                "error": err,
+            }
+        message_id = None
+        if isinstance(resp, dict):
+            message_id = (resp.get("result") or {}).get("message_id") or resp.get("message_id")
+        return {
+            "kind": "file",
+            "file_id": f.id,
+            "filename": filename,
+            "status": "sent",
+            "message_id": message_id,
+        }
+
+    async def _call_api_multipart(
+        self,
+        method: str,
+        fields: dict[str, Any],
+        file_field: str,
+        filename: str,
+        mime_type: str | None,
+        data: bytes,
+    ) -> dict[str, Any]:
+        """Call a Zalo Bot method with one binary upload (multipart/form-data)."""
+        url = ZALO_BOT_API_BASE.format(token=self.bot_token, method=method)
+        form = {k: str(v) for k, v in fields.items() if v is not None}
+        file_tuple: tuple[str, bytes] | tuple[str, bytes, str]
+        file_tuple = (filename, data, mime_type) if mime_type else (filename, data)
+        async with httpx.AsyncClient(timeout=120, verify=SSL_CERT_PATH) as client:
+            resp = await client.post(url, data=form, files={file_field: file_tuple})
+            resp.raise_for_status()
+            return resp.json()
 
     async def send_typing(self, chat_id: str) -> None:
         """Send typing indicator via Zalo Bot API: POST /sendChatAction."""
@@ -251,17 +470,20 @@ class ZaloBotChannel(Channel):
                 error_backoff = min(error_backoff * 2, 300)  # cap at 5 min
 
     async def _process_update(self, update: dict[str, Any]) -> None:
-        """Process a single Zalo Bot update: parse → run agent → deliver reply."""
+        """Process a single Zalo Bot update: parse → gate → run → deliver."""
         try:
             inbound = await self.receive(update)
             if inbound is None:
                 return
 
+            has_media = bool(inbound.attachments)
+
             # "chatid" self-discovery replies even to unlisted chats — it only
-            # echoes the sender's own ID (v0.2.8).
+            # echoes the sender's own ID (v0.2.8). Media messages never trigger
+            # it: a caption is content, not a command.
             from .decisions import maybe_reply_chat_id
 
-            if await maybe_reply_chat_id(
+            if not has_media and await maybe_reply_chat_id(
                 platform="zalo_bot", agent_id=self.agent_id, inbound=inbound
             ):
                 return
@@ -273,13 +495,42 @@ class ZaloBotChannel(Channel):
                 )
                 return
 
-            # Decision commands (approve/reject/answer <ref>) resolve
-            # pending HITL requests before any model dispatch (v0.2.8).
-            from .decisions import maybe_handle_decision
+            # Decision commands never fire on media — a caption can't authorize.
+            if not has_media and inbound.notice is None:
+                from .decisions import maybe_handle_decision
 
-            if await maybe_handle_decision(
-                platform="zalo_bot", agent_id=self.agent_id, inbound=inbound
-            ):
+                if await maybe_handle_decision(
+                    platform="zalo_bot", agent_id=self.agent_id, inbound=inbound
+                ):
+                    return
+
+            # Channel-level notices (unsupported media) get a visible reply
+            # without an agent run.
+            if inbound.notice and not inbound.attachments and not inbound.text.strip():
+                await self.deliver(
+                    OutboundMessage(
+                        session_id="",
+                        text=inbound.notice,
+                        chat_id=inbound.external_user_id,
+                    )
+                )
+                return
+
+            # Download deferred media bytes now that access is confirmed.
+            await self.materialize_attachments(inbound)
+            notice_only = (
+                inbound.notice
+                and not inbound.attachments
+                and inbound.text.strip() in ("", "[sent an attachment]")
+            )
+            if notice_only:
+                await self.deliver(
+                    OutboundMessage(
+                        session_id="",
+                        text=inbound.notice or "",
+                        chat_id=inbound.external_user_id,
+                    )
+                )
                 return
 
             log.info(
@@ -289,7 +540,8 @@ class ZaloBotChannel(Channel):
             )
             await self.send_typing(inbound.external_user_id)
 
-            from ..run_manager import start_run
+            from ..channel_outbound import deliver_run_reply
+            from ..run_manager import get_run, start_run
 
             result = await start_run(
                 agent_id=self.agent_id,
@@ -297,11 +549,10 @@ class ZaloBotChannel(Channel):
                 user_id=inbound.external_user_id,
                 channel="zalo_bot",
                 trigger="user_message",
+                attachments=inbound.attachments or None,
             )
 
             # Wait for the run to complete so we can deliver the reply
-            from ..run_manager import get_run
-
             run_id = result.get("run_id")
             if run_id:
                 ctx = get_run(run_id)
@@ -310,45 +561,24 @@ class ZaloBotChannel(Channel):
                     log.info("Zalo Bot: agent run status=%s", ctx.status)
                 else:
                     log.warning("Zalo Bot: run context not found for %s", run_id)
+                await deliver_run_reply(
+                    self,
+                    run_id=run_id,
+                    session_id=result["session_id"],
+                    chat_id=inbound.external_user_id,
+                    reply_to_message_id=inbound.message_id,
+                )
 
-            # Deliver the reply for both completed and failed runs.
-            # Failed runs still store an assistant message (e.g. rate-limit
-            # error) that the user should see.
-            if run_id:
-                from sqlalchemy import select
-
-                from ..db import async_session_factory
-                from ..models.run import Message, Run
-
-                async with async_session_factory() as db:
-                    stmt = (
-                        select(Message.content)
-                        .join(Run, Message.run_id == Run.id)
-                        .where(Run.id == run_id, Message.role == "assistant")
-                        .order_by(Message.seq.desc())
-                        .limit(1)
-                    )
-                    msg_result = await db.execute(stmt)
-                    final_answer = msg_result.scalar_one_or_none()
-
-                if final_answer:
-                    log.info(
-                        "Zalo Bot: delivering reply (%d chars) to %s",
-                        len(final_answer),
-                        inbound.external_user_id,
-                    )
-                    outbound = OutboundMessage(
-                        session_id=result["session_id"],
-                        text=final_answer,
+            # A download-failure notice on a captioned message still gets a
+            # visible reply after the agent's answer.
+            if inbound.notice:
+                await self.deliver(
+                    OutboundMessage(
+                        session_id="",
+                        text=inbound.notice,
                         chat_id=inbound.external_user_id,
-                        reply_to_message_id=inbound.message_id,
                     )
-                    deliver_result = await self.deliver(outbound)
-                    log.info("Zalo Bot: deliver result: %s", deliver_result)
-                else:
-                    log.warning(
-                        "Zalo Bot: no assistant message found for run %s", result.get("run_id")
-                    )
+                )
 
         except Exception:
             log.error("Zalo Bot: failed to process update", exc_info=True)

@@ -77,6 +77,10 @@ class ChannelOut(BaseModel):
     extra_config: dict[str, Any] | None = None
     approval_policy: str = "deny"
     allowed_chat_ids: list[str] | None = None
+    # W6 audited media support for this platform's adapter — the UI uses
+    # these to offer file delivery only where it can actually work.
+    supports_inbound_media: bool = False
+    supports_outbound_files: bool = False
 
 
 class ChannelChatOut(BaseModel):
@@ -363,20 +367,52 @@ async def webhook_receiver(
     if inbound is None:
         return {"status": "ignored", "reason": "non-text message or unsupported payload"}
 
+    has_media = bool(inbound.attachments)
+
     # "chatid" self-discovery replies even to unlisted chats — it only echoes
-    # the sender's own ID (v0.2.8).
+    # the sender's own ID (v0.2.8). Media messages never trigger it.
     from ..channels.decisions import maybe_handle_decision, maybe_reply_chat_id
 
-    if await maybe_reply_chat_id(platform=platform, agent_id=agent_id, inbound=inbound):
+    if not has_media and await maybe_reply_chat_id(
+        platform=platform, agent_id=agent_id, inbound=inbound
+    ):
         return {"status": "chat_id"}
 
     if not channel.chat_allowed(inbound.external_user_id):
         return {"status": "ignored", "reason": "chat not in allow list"}
 
-    # Decision commands (approve/reject/answer <ref>) resolve pending HITL
-    # requests before any model dispatch (v0.2.8).
-    if await maybe_handle_decision(platform=platform, agent_id=agent_id, inbound=inbound):
-        return {"status": "decision"}
+    # Decision commands never fire on media — a caption can't authorize.
+    if not has_media and inbound.notice is None:
+        if await maybe_handle_decision(platform=platform, agent_id=agent_id, inbound=inbound):
+            return {"status": "decision"}
+
+    # Channel-level notices (unsupported media) reply without an agent run.
+    if inbound.notice and not inbound.attachments and not inbound.text.strip():
+        await channel.deliver(
+            OutboundMessage(
+                session_id="",
+                text=inbound.notice,
+                chat_id=inbound.external_user_id,
+            )
+        )
+        return {"status": "notice"}
+
+    # Download deferred media bytes now that access is confirmed (W6).
+    await channel.materialize_attachments(inbound)
+    notice_only = (
+        inbound.notice
+        and not inbound.attachments
+        and inbound.text.strip() in ("", "[sent an attachment]")
+    )
+    if notice_only:
+        await channel.deliver(
+            OutboundMessage(
+                session_id="",
+                text=inbound.notice or "",
+                chat_id=inbound.external_user_id,
+            )
+        )
+        return {"status": "notice"}
 
     # Send typing indicator (if supported)
     await channel.send_typing(inbound.external_user_id)
@@ -384,39 +420,37 @@ async def webhook_receiver(
     # Run the agent (fire-and-forget — webhook must return quickly)
     async def _run_and_deliver():
         try:
+            from ..channel_outbound import deliver_run_reply
+
             result = await run_agent(
                 agent_id=agent_id,
                 text=inbound.text,
                 user_id=inbound.external_user_id,
                 channel=platform,
                 trigger="user_message",
+                attachments=inbound.attachments or None,
             )
-            # Fetch the final answer from the DB (stored as the last assistant message)
-            if result.get("status") == "completed":
-                from sqlalchemy import select
-
-                from ..db import async_session_factory
-                from ..models.run import Message, Run
-
-                async with async_session_factory() as db:
-                    stmt = (
-                        select(Message.content)
-                        .join(Run, Message.run_id == Run.id)
-                        .where(Run.id == result["run_id"], Message.role == "assistant")
-                        .order_by(Message.seq.desc())
-                        .limit(1)
-                    )
-                    msg_result = await db.execute(stmt)
-                    final_answer = msg_result.scalar_one_or_none()
-
-                if final_answer:
-                    outbound = OutboundMessage(
-                        session_id=result["session_id"],
-                        text=final_answer,
+            # deliver_run_reply sends the recorded final answer plus any
+            # selected file snapshots — for failed runs the stored error
+            # message is the answer, same as the polling path.
+            if result.get("run_id"):
+                await deliver_run_reply(
+                    channel,
+                    run_id=result["run_id"],
+                    session_id=result["session_id"],
+                    chat_id=inbound.external_user_id,
+                    reply_to_message_id=inbound.message_id,
+                )
+            # A download-failure notice on a captioned message still gets a
+            # visible reply after the agent's answer.
+            if inbound.notice:
+                await channel.deliver(
+                    OutboundMessage(
+                        session_id="",
+                        text=inbound.notice,
                         chat_id=inbound.external_user_id,
-                        reply_to_message_id=inbound.message_id,
                     )
-                    await channel.deliver(outbound)
+                )
         except Exception:
             log.error("Channel run failed", exc_info=True)
 
@@ -427,7 +461,10 @@ async def webhook_receiver(
 
 def _config_to_out(config: ChannelConfig) -> ChannelOut:
     """Convert a ChannelConfig to a ChannelOut response."""
+    from ..channels.registry import _channel_classes
+
     extra = json.loads(config.extra_config) if config.extra_config else None
+    cls = _channel_classes.get(config.platform)
     # Build the webhook URL
     webhook_url = f"/api/channels/{config.platform}/webhook?agent_id={config.agent_id}"
     return ChannelOut(
@@ -442,4 +479,6 @@ def _config_to_out(config: ChannelConfig) -> ChannelOut:
         extra_config=extra,
         approval_policy=config.approval_policy or "deny",
         allowed_chat_ids=extra.get("allowed_chat_ids") if extra else None,
+        supports_inbound_media=bool(getattr(cls, "supports_inbound_media", False)),
+        supports_outbound_files=bool(getattr(cls, "supports_outbound_files", False)),
     )

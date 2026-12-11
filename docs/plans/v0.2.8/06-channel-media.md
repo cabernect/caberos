@@ -1,8 +1,10 @@
 # W6 - Channel Images And Files
 
-Status: planned, required v0.2.8 scope. No implementation or verification
-claimed. Depends on W0 transport audit and W1/D04 delivery semantics. Owns
-A16-A19; W5 integrated verification must include this workstream.
+Status: implemented on `feat/v0.2.8`. Automated verification recorded in
+[test_result/2026-12-08-channel-media.md](test_result/2026-12-08-channel-media.md);
+live Telegram round-trip remains operator-run per W6.8. Depends on W0
+transport audit and W1/D04 delivery semantics. Owns A16-A19; W5 integrated
+verification must include this workstream.
 
 ## Operator Outcomes
 
@@ -62,27 +64,27 @@ Any adapter/direction deferred after audit must be explicit in release docs.
 
 ## Tasks
 
-- [ ] W6.1 Audit polling/webhook ingress, access checks, attachment limits,
+- [x] W6.1 Audit polling/webhook ingress, access checks, attachment limits,
   run completion, scheduler delivery and provider media APIs. Record a
   photo/document x inbound/outbound x adapter/mode support matrix.
-- [ ] W6.2 Finalize D06: safe download boundary, exact size ceilings,
+- [x] W6.2 Finalize D06: safe download boundary, exact size ceilings,
   structured output selection, snapshot storage/retention, migration and
   multipart receipt/retry contract. Resolve the selection interface above.
-- [ ] W6.3 Telegram inbound: resolve platform file IDs, bounded download,
+- [x] W6.3 Telegram inbound: resolve platform file IDs, bounded download,
   caption/no-caption handling, staging and history metadata. Handle duplicate
   events and document/photo payloads; define album behavior explicitly.
-- [ ] W6.4 Telegram outbound: selected images via photo delivery, documents
+- [x] W6.4 Telegram outbound: selected images via photo delivery, documents
   via file delivery, captions/limits, authenticated upload and useful errors.
   Preserve original-file delivery when photo encoding is unsuitable.
-- [ ] W6.5 Integrate interactive replies and scheduled results with immutable
+- [x] W6.5 Integrate interactive replies and scheduled results with immutable
   file selections, current destination checks and durable per-part outcomes.
   Delivery-only retry must not invoke models/tools or reread changed bytes.
-- [ ] W6.6 Implement audited support on remaining adapters where feasible;
+- [x] W6.6 Implement audited support on remaining adapters where feasible;
   document explicit unsupported combinations and user-facing fallback errors.
-- [ ] W6.7 Add fake-provider tests for ingress/egress, containment, SSRF,
+- [x] W6.7 Add fake-provider tests for ingress/egress, containment, SSRF,
   token redaction, policy boundaries, duplicates, missing bytes, limits,
   multipart failures, ambiguous sends and restart/resend.
-- [ ] W6.8 Update EN/VI channels/scheduler/attachment docs and technical
+- [x] W6.8 Update EN/VI channels/scheduler/attachment docs and technical
   reference. Verify local UI/history using isolated fixtures; real Telegram
   receive/send checks remain operator-run unless separately authorized.
 

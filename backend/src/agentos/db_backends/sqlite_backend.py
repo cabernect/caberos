@@ -291,6 +291,7 @@ class SQLiteBackend(DatabaseBackend):
             # v0.2.8 scheduled result delivery — NULL = local-only.
             ("schedule_occurrences", "delivery_status", "VARCHAR(20)"),
             ("schedule_occurrences", "delivery_error", "TEXT"),
+            ("schedule_occurrences", "delivery_receipt", "TEXT"),
             # v0.2.8/W3 memory views — correction contract + learning receipt.
             ("memory_entries", "revision", "INTEGER NOT NULL DEFAULT 1"),
             ("memory_entries", "corrected_by", "VARCHAR(36)"),

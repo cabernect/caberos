@@ -1277,6 +1277,9 @@ function FullScheduleForm({
     init?.result_destination?.channel_config_id ?? "",
   );
   const [destChatId, setDestChatId] = useState(init?.result_destination?.chat_id ?? "");
+  const [destFilePolicy, setDestFilePolicy] = useState(
+    init?.result_destination?.file_policy === "selected",
+  );
   const [agentChannels, setAgentChannels] = useState<ChannelInfo[]>([]);
   const [agentCaps, setAgentCaps] = useState<Agent | null>(null);
   const [preview, setPreview] = useState<string[] | null>(null);
@@ -1363,7 +1366,11 @@ function FullScheduleForm({
       skill: schedule?.skill ?? null,
       result_destination:
         destChannelId && destChatId.trim()
-          ? { channel_config_id: destChannelId, chat_id: destChatId.trim() }
+          ? {
+              channel_config_id: destChannelId,
+              chat_id: destChatId.trim(),
+              ...(destFilePolicy ? { file_policy: "selected" } : {}),
+            }
           : null,
     };
     try {
@@ -1685,6 +1692,22 @@ function FullScheduleForm({
                 without rerunning the task.
               </p>
             )}
+            {destChannelId &&
+              agentChannels.find((c) => c.id === destChannelId)?.supports_outbound_files && (
+                <label className="mt-2 flex cursor-pointer items-center gap-2 text-[13px] text-ink-2">
+                  <input
+                    type="checkbox"
+                    checked={destFilePolicy}
+                    onChange={(e) => setDestFilePolicy(e.target.checked)}
+                    className="cursor-pointer accent-[var(--accent)]"
+                  />
+                  Include files the agent selects
+                  <span className="text-[11px] text-ink-3">
+                    — only files the run explicitly queues are sent, as saved
+                    snapshots
+                  </span>
+                </label>
+              )}
           </div>
         )}
 

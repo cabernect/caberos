@@ -139,6 +139,7 @@ def _occurrence_out(occ: ScheduleOccurrence) -> dict:
         "error": occ.error,
         "delivery_status": occ.delivery_status,
         "delivery_error": occ.delivery_error,
+        "delivery_receipt": occ.delivery_receipt,
     }
 
 

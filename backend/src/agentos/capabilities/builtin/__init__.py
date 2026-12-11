@@ -11,6 +11,7 @@ ordering exactly, since catalog order is observable.
 from . import (
     artifacts,
     browser,
+    channel,
     files,
     knowledge,
     media,
@@ -36,3 +37,4 @@ def register_builtin_capabilities() -> None:
     artifacts.register()
     media.register()
     schedule.register()
+    channel.register()

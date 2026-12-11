@@ -546,6 +546,20 @@ class SyscallHandler:
                 extra_kwargs["session_id"] = getattr(session, "id", None)
                 extra_kwargs["sub_agent_id"] = sub_agent_id
 
+        # Channel file-send (W6): DB + run/session scope + destination
+        # context. The tool re-validates everything — these kwargs only
+        # locate the authoritative records, never grant authority.
+        if call.name == "channel_send_file":
+            extra_kwargs["db"] = self.db
+            extra_kwargs["agent_id"] = agent_config.id
+            extra_kwargs["agent_config"] = agent_config
+            extra_kwargs["run_id"] = run_id
+            extra_kwargs["session_id"] = getattr(session, "id", None)
+            extra_kwargs["session_channel"] = getattr(session, "channel", None)
+            extra_kwargs["db_lock"] = getattr(self, "_db_lock", None)
+            extra_kwargs["trigger"] = trigger
+            extra_kwargs["schedule_context"] = getattr(self, "_schedule_context", None)
+
         if call.name in ("capabilities_search", "capabilities_load"):
             extra_kwargs["capability_catalog"] = capability_catalog
 
