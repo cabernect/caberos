@@ -913,7 +913,7 @@ async def test_discord_receive_stages_attachments():
     assert inbound is not None
     assert inbound.text == "[sent an attachment]"
     att = inbound.attachments[0]
-    assert att.remote["url"].startswith("https://cdn.discordapp.com")
+    assert att.remote["url"] == "https://cdn.discordapp.com/attachments/1/2/file.pdf"
     assert att.mime_type == "application/pdf"
 
 
