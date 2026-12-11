@@ -9,7 +9,7 @@ Each GitHub release attaches the same desktop artifacts: a macOS Apple Silicon
 and `latest.json` — the manifest the in-app updater polls to discover new
 versions.
 
-## [0.2.8] — Unreleased "Reliable Everyday Automation"
+## [0.2.8] — 2026-12-11 "Reliable Everyday Automation"
 
 ### Added
 
@@ -559,7 +559,11 @@ versions.
   mediation, approvals, audit trail, chat UI, channels, and Tauri desktop app
   for macOS.
 
-[Unreleased]: https://github.com/cabernect/caberos/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/cabernect/caberos/compare/v0.2.8...HEAD
+[0.2.8]: https://github.com/cabernect/caberos/compare/v0.2.7...v0.2.8
+[0.2.7]: https://github.com/cabernect/caberos/compare/v0.2.6...v0.2.7
+[0.2.6]: https://github.com/cabernect/caberos/compare/v0.2.5...v0.2.6
+[0.2.5]: https://github.com/cabernect/caberos/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/cabernect/caberos/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/cabernect/caberos/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/cabernect/caberos/compare/v0.2.1...v0.2.2

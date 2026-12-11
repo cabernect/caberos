@@ -33,8 +33,7 @@ Adding a new integration (Notion, GitHub, Slack) is a new capability, not a new 
 
 ## v0.2.8 — Reliable Everyday Automation
 
-*Release candidate — W5 integrated verification passed on `feat/v0.2.8`
-(`650d180`+); tag pending. See the
+*Released 2026-12-11 — W5 integrated verification passed. See the
 [changelog](CHANGELOG.md) and the
 [v0.2.8 plan](docs/plans/v0.2.8-release-plan.md) for scope and evidence.*
 
@@ -129,7 +128,7 @@ and [v0.2.1 release plan](docs/plans/v0.2.1-release-plan.md).*
 
 ### Roadmap
 
-- **Current release: v0.2.8 (release candidate)** — Reliable Everyday
+- **Current release: v0.2.8** — Reliable Everyday
   Automation: scheduled-result delivery, channel media and decisions,
   memory visibility and ledger-reconciled spend. Built on the released
   v0.2.7 Agent Interaction & Continuity baseline.
@@ -644,7 +643,7 @@ Use the Playwright MCP server for real-browser testing. See `AGENTS.md` for deta
 
 - **v0.2.7 (released)** — rooms from v0.2.6 plus decision lifecycle,
   conversational scheduling, per-agent autonomy and memory-layer improvements.
-- **v0.2.8 (release candidate; W5 verified)** — explicit scheduled-result
+- **v0.2.8 (released)** — explicit scheduled-result
   delivery, channel media and text-based decisions, focused memory controls
   and ledger-reconciled spend/trace accounting. See the
   [plan](docs/plans/v0.2.8-release-plan.md) and

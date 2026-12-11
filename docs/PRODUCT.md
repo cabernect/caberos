@@ -94,7 +94,7 @@ Personal agents are a new attack surface — they hold credentials, act autonomo
 | v0.2.5 | Released at `bd92744` | Cleanup, stability and compatible dependency security fixes; unresolved upstream findings remain documented. |
 | v0.2.6 | Released; historical scope | Agent Rooms & Collaboration: existing-agent rooms, operator-controlled mentions/manual handoffs, independent execution and explicit sharing. See the [release plan](plans/v0.2.6-release-plan.md). |
 | v0.2.7 | Released; current baseline | Agent Interaction & Continuity: decision lifecycle, conversational scheduling, per-agent Standard/YOLO, notebook/identity separation and bounded memory recall. See the [changelog](../CHANGELOG.md). |
-| v0.2.8 | Release candidate; W5 verified, tag pending | Reliable Everyday Automation: scheduled-result delivery, channel media and text decisions, memory visibility controls, ledger-reconciled spend and upgrade hardening. See the [release plan](plans/v0.2.8-release-plan.md) and [evidence](plans/v0.2.8/test_result/). |
+| v0.2.8 | Released 2026-12-11 | Reliable Everyday Automation: scheduled-result delivery, channel media and text decisions, memory visibility controls, ledger-reconciled spend and upgrade hardening. See the [release plan](plans/v0.2.8-release-plan.md) and [evidence](plans/v0.2.8/test_result/). |
 
 Rooms are the discussion surface; the operator chooses who acts next.
 The existing scheduler determines when a single-agent task starts. It does not
