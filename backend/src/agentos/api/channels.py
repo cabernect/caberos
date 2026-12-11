@@ -12,6 +12,7 @@ import hmac
 import json
 import logging
 import uuid
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -86,7 +87,7 @@ class ChannelOut(BaseModel):
 class ChannelChatOut(BaseModel):
     chat_id: str
     allowed: bool  # passes the channel's inbound allow-list policy
-    last_active: str | None = None
+    last_active: datetime | None = None
 
 
 class ChannelTest(BaseModel):

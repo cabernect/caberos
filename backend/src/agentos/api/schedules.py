@@ -491,6 +491,6 @@ async def redeliver_occurrence(
             detail="Only completed occurrences with a recorded result can be redelivered",
         )
     await db.commit()  # release the read txn before network I/O
-    await svc._deliver_result(occurrence_id)
+    await svc._deliver_result(occurrence_id, resend=True)
     await db.refresh(occ)
     return _occurrence_out(occ)

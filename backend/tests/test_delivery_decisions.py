@@ -6,12 +6,14 @@ and text commands resolve pending approvals/elicitations for any chat the
 channel's access policy lets through.
 """
 
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import select
 
 from agentos import scheduler as svc
 from agentos.channels.base import Channel, OutboundMessage
@@ -294,6 +296,91 @@ async def test_deliver_result_skips_without_destination(db, env):
     await db.refresh(occ)
     assert occ.delivery_status is None
     assert env.delivered == []
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_rejects_chat_removed_from_allowlist(db, env):
+    """Creation-time validation is not enough — the chat may be delisted
+    afterwards. Dispatch must re-check the channel's current policy."""
+    occ = await _seed_occurrence(db)
+    cfg = await db.get(ChannelConfig, "chan-1")
+    cfg.extra_config = json.dumps({"allowed_chat_ids": [OTHER_CHAT]})
+    await db.commit()
+
+    await svc._deliver_result("occ-1")
+    await db.refresh(occ)
+    assert occ.delivery_status == "failed"
+    assert "allow-list" in occ.delivery_error
+    assert env.delivered == []
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_claim_sends_once_and_resend_reclaims(db, env):
+    occ = await _seed_occurrence(db)
+    # Two concurrent dispatches — exactly one may claim and send.
+    await asyncio.gather(svc._deliver_result("occ-1"), svc._deliver_result("occ-1"))
+    await db.refresh(occ)
+    assert occ.delivery_status == "sent"
+    assert len(env.delivered) == 1
+
+    # The automatic path never re-claims a settled delivery.
+    await svc._deliver_result("occ-1")
+    assert len(env.delivered) == 1
+
+    # Explicit resend may.
+    await svc._deliver_result("occ-1", resend=True)
+    assert len(env.delivered) == 2
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_does_not_steal_inflight_claim(db, env):
+    occ = await _seed_occurrence(db)
+    occ.delivery_status = "sending"
+    await db.commit()
+
+    await svc._deliver_result("occ-1")
+    await svc._deliver_result("occ-1", resend=True)
+    assert env.delivered == []
+    await db.refresh(occ)
+    assert occ.delivery_status == "sending"
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_sends_complete_answer(db, env):
+    """Long reports must reach the adapter whole — chunking is the
+    adapter's job, not a silent 3900-char slice."""
+    await _seed_occurrence(db)
+    msg = await db.scalar(select(Message).where(Message.run_id == "r1"))
+    answer = "y" * 5000 + "TAIL"
+    msg.content = answer
+    await db.commit()
+
+    await svc._deliver_result("occ-1")
+    assert env.delivered[0].text == answer
+
+
+@pytest.mark.asyncio
+async def test_channel_chats_survives_session_history(db, env):
+    """ChannelChatOut.last_active is a datetime — the picker endpoint must
+    not raise a Pydantic ValidationError once a chat has session history."""
+    from agentos.api.channels import list_channel_chats
+
+    db.add(Contact(id="c-tg", channel=PLATFORM, bot_id=AGENT_ID, external_user_id=CHAT))
+    db.add(
+        Session(
+            id="s-tg",
+            agent_id=AGENT_ID,
+            contact_id="c-tg",
+            channel=PLATFORM,
+            external_user_id=CHAT,
+        )
+    )
+    await db.commit()
+
+    out = await list_channel_chats("chan-1", db, None)
+    chats = {c.chat_id: c for c in out["chats"]}
+    assert chats[CHAT].last_active is not None
+    assert chats[CHAT].model_dump()["last_active"] is not None
 
 
 # --- channel decision commands ---------------------------------------------------

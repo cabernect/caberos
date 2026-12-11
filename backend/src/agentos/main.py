@@ -443,6 +443,25 @@ async def lifespan(app: FastAPI):
                 logging.getLogger("agentos.main").info(
                     "[startup] Reconciled %d room invocation(s)", reconciled
                 )
+
+            # Result deliveries claimed ("sending") but never settled died
+            # with the process — the provider may or may not have accepted
+            # the message, so they reconcile to "uncertain", never resent.
+            from .models.schedule import ScheduleOccurrence
+
+            stale = await db.execute(
+                update(ScheduleOccurrence)
+                .where(ScheduleOccurrence.delivery_status == "sending")
+                .values(
+                    delivery_status="uncertain",
+                    delivery_error="delivery interrupted by gateway restart — outcome unknown",
+                )
+            )
+            if stale.rowcount:
+                logging.getLogger("agentos.main").info(
+                    "[startup] Reconciled %d interrupted result deliver(ies)",
+                    stale.rowcount,
+                )
             await db.commit()
 
         await retry_locked_transaction(_reconcile_runs, db, "startup_reconcile_runs")

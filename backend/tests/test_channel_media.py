@@ -824,6 +824,58 @@ async def test_deliver_result_without_file_policy_ignores_files(db, env, tmp_pat
     assert occ.delivery_status == "sent"
 
 
+@pytest.mark.asyncio
+async def test_deliver_result_missing_snapshot_fails_occurrence(db, env, tmp_path, outbound_root):
+    """A selected file whose snapshot bytes are gone must fail the
+    occurrence — a successful text send is not a 'sent' delivery."""
+    await _seed_schedule(db, file_policy="selected")
+    db.add(Message(run_id="r1", role="assistant", content="report ready", seq=1))
+    row = await outbound_svc.register_snapshot(
+        db,
+        data=b"file-bytes",
+        agent_id=AGENT_ID,
+        run_id="r1",
+        session_id="",
+        channel="telegram",
+        chat_id=CHAT,
+        channel_config_id="chan-1",
+        schedule_occurrence_id="occ-1",
+        source_path="brief.pdf",
+        filename="brief.pdf",
+        mime_type="application/pdf",
+        caption=None,
+    )
+    await db.commit()
+    (outbound_root / row.id).unlink()  # snapshot bytes unavailable
+
+    delivered = []
+
+    class _Spy(TelegramChannel):
+        supports_outbound_files = True
+
+        async def deliver(self, outbound):
+            delivered.append(outbound)
+            return {
+                "success": True,
+                "error": None,
+                "parts": [{"kind": "text", "status": "sent", "message_id": 1}],
+            }
+
+    _active_channels[("telegram", AGENT_ID)] = _Spy("tok", AGENT_ID)
+    try:
+        await svc._deliver_result("occ-1")
+    finally:
+        _active_channels[("telegram", AGENT_ID)] = TelegramChannel("tok", AGENT_ID)
+
+    occ = await db.get(ScheduleOccurrence, "occ-1")
+    assert occ.delivery_status == "failed"
+    assert "file" in (occ.delivery_error or "")
+    assert len(delivered) == 1
+    assert delivered[0].files == []
+    await db.refresh(row)
+    assert row.status == "failed"
+
+
 # --- Discord media -------------------------------------------------------------
 
 

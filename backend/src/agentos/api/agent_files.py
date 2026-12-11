@@ -10,7 +10,7 @@ from typing import Any, NamedTuple
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import require_operator
@@ -486,11 +486,36 @@ async def correct_memory_entry(
     value = req.value.strip()
     if not value:
         raise HTTPException(status_code=422, detail="value must not be empty")
-    entry.value = value
-    entry.source_refs = "[]"
-    entry.revision = entry.revision + 1
-    entry.corrected_by = operator.id
-    entry.corrected_at = datetime.now(UTC)
+    # Conditional update — the revision/revoked predicates make the check
+    # atomic, so two concurrent corrections cannot both pass on the same
+    # expected_revision and silently overwrite each other.
+    result = await db.execute(
+        update(MemoryEntry)
+        .where(
+            MemoryEntry.id == entry_id,
+            MemoryEntry.agent_id == agent_id,
+            MemoryEntry.revision == req.expected_revision,
+            MemoryEntry.revoked_at.is_(None),
+        )
+        .values(
+            value=value,
+            source_refs="[]",
+            revision=MemoryEntry.revision + 1,
+            corrected_by=operator.id,
+            corrected_at=datetime.now(UTC),
+        )
+    )
+    if result.rowcount != 1:
+        fresh = await db.get(MemoryEntry, entry_id)
+        if fresh is not None and fresh.revoked_at is not None:
+            raise HTTPException(status_code=409, detail="Revoked entries cannot be corrected")
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "revision_conflict",
+                "current_revision": fresh.revision if fresh is not None else None,
+            },
+        )
     await db.commit()
     await db.refresh(entry)
     return _entry_response(entry)

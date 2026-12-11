@@ -2,6 +2,7 @@
 projection, and the persisted close-time learning receipt (contract D05).
 """
 
+import asyncio
 import json
 import uuid
 from datetime import UTC, datetime
@@ -163,6 +164,41 @@ async def test_correct_memory_entry_contract(env):
             db,
         )
     assert getattr(exc2.value, "status_code", None) == 409
+
+
+@pytest.mark.asyncio
+async def test_correct_memory_entry_concurrent_revision_conflict(env):
+    """Two corrections racing on the same expected_revision: exactly one
+    wins — the conditional update makes the check atomic, so the loser gets
+    409 instead of silently overwriting."""
+    db = env
+    entry = _entry(key="k-race")
+    db.add(entry)
+    await db.commit()
+
+    from agentos import db as db_module
+
+    async def _correct(value: str):
+        async with db_module.async_session_factory() as session:
+            return await correct_memory_entry(
+                AGENT_ID,
+                entry.id,
+                MemoryEntryCorrection(value=value, expected_revision=1),
+                _Operator(),
+                session,
+            )
+
+    results = await asyncio.gather(
+        _correct("first correction"),
+        _correct("second correction"),
+        return_exceptions=True,
+    )
+    succeeded = [r for r in results if not isinstance(r, Exception)]
+    conflicts = [r for r in results if getattr(r, "status_code", None) == 409]
+    assert len(succeeded) == 1
+    assert len(conflicts) == 1
+    await db.refresh(entry)
+    assert entry.revision == 2
 
 
 @pytest.mark.asyncio
