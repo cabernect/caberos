@@ -777,9 +777,32 @@ export function Conversation() {
 
         const status = await api.getRunStatus(agentId, latestRun);
         if (!status || cancelled) return;
+        lastRunId = latestRun;
 
-        if (status.status === "running" || status.status === "awaiting_approval") {
-          lastRunId = latestRun;
+        const runActive =
+          status.status === "running" || status.status === "awaiting_approval";
+
+        // Merge newly persisted rows (e.g. the inbound user message that
+        // started this run) — the poll previously discarded `polled` except
+        // for run_id, so channel user turns never rendered. While the run is
+        // live, only user rows merge: streamed roles are owned by the
+        // streaming block. Once settled, merge everything persisted.
+        if (activeSessionRef.current === activeSessionId) {
+          setMessages((prev) => {
+            const known = new Set(prev.map((m) => m.id));
+            const fresh = polled
+              .map(mapApiMessage)
+              .filter(
+                (m) =>
+                  !known.has(m.id) &&
+                  !m.subagent_id &&
+                  (!runActive || m.role === "user"),
+              );
+            return fresh.length ? [...prev, ...fresh] : prev;
+          });
+        }
+
+        if (runActive) {
           const runSessionId = activeSessionId;
           const newStreaming = createStreamingResponse();
           runEntriesRef.current.set(runSessionId, {

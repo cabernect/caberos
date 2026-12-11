@@ -104,7 +104,7 @@ On schedules, files are only delivered when the schedule's result destination se
 4. Add a Discord channel in CaberOS and use webhook mode.
 5. Configure the displayed callback in the platform settings.
 
-Discord polling through the current dashboard is not supported because it would require a gateway WebSocket connection. Replies are split at 2,000 characters. The adapter handles supported message-create, direct-message, and slash-command payloads.
+Discord polling through the current dashboard is not supported because it would require a gateway WebSocket connection. Replies are split at 2,000 characters. The adapter handles supported message-create, direct-message, and slash-command payloads — but regular chat messages only reach CaberOS if a gateway adapter forwards them, which is not implemented yet; today Discord works through slash commands or externally forwarded payloads.
 
 **Media.** Message attachments (images and files) are downloaded from Discord's CDN only after the chat passes the allow-list, then stored like dashboard uploads. Selected files go back through Discord's multipart message upload — each file becomes its own message, and images render inline. Discord caps uploads at 25 MiB per file on unboosted servers; larger selections fail visibly per file.
 

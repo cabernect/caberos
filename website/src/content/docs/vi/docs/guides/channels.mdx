@@ -76,7 +76,7 @@ Với schedule, file chỉ được gửi khi result destination bật **Include
 
 ## Discord
 
-Tạo application/bot trong Discord developer portal, bật message-content intent, thêm bot vào server hoặc DM, rồi thêm Discord channel ở webhook mode. Discord polling hiện không được hỗ trợ bởi dashboard; reply chia ở 2.000 ký tự.
+Tạo application/bot trong Discord developer portal, bật message-content intent, thêm bot vào server hoặc DM, rồi thêm Discord channel ở webhook mode. Discord polling hiện không được hỗ trợ bởi dashboard; reply chia ở 2.000 ký tự. Lưu ý: message chat thường chỉ tới được CaberOS nếu có gateway adapter forward — hiện chưa implement; thực tế Discord hiện hoạt động qua slash command hoặc payload do hệ thống ngoài forward.
 
 **Media.** Attachment của message (ảnh và file) được tải từ Discord CDN chỉ sau khi chat vượt qua allow-list, rồi lưu như upload từ dashboard. File được chọn gửi ngược lại qua multipart upload của Discord — mỗi file thành một message riêng, ảnh hiển thị inline. Discord giới hạn 25 MiB/file trên server chưa boost; file lớn hơn fail rõ ràng theo từng phần.
 
