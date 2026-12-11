@@ -31,6 +31,29 @@ An operating system's job is identity, permissions, resource accounting, mediate
 
 Adding a new integration (Notion, GitHub, Slack) is a new capability, not a new subsystem. The design doesn't change.
 
+## v0.2.8 — Reliable Everyday Automation
+
+*Release candidate — W5 integrated verification passed on `feat/v0.2.8`
+(`650d180`+); tag pending. See the
+[changelog](CHANGELOG.md) and the
+[v0.2.8 plan](docs/plans/v0.2.8-release-plan.md) for scope and evidence.*
+
+- **Scheduled result delivery** — a schedule can pin a channel destination;
+  each completed occurrence's final answer is delivered with honest
+  `sent`/`failed`/`uncertain` receipts, and resend never reruns the work.
+- **Channel media both ways** — Telegram, Discord, Zalo Bot and Zalo OA
+  receive supported media into the workspace; outbound files go through the
+  opt-in `channel_send_file` capability with per-part delivery receipts.
+  Schedules opt in via `file_policy: "selected"`.
+- **Text-based HITL on channels** — pending approvals and questions are
+  posted to the chat and resolved with `approve|reject|answer <ref>`;
+  decision authority follows each channel's allowed-senders policy.
+- **Memory visibility** — learned durable entries are listed with
+  revision-checked correct and soft-revoke forget actions.
+- **Honest spend accounting** — Overview, Spend, per-run costs and the
+  session-learning bucket all reconcile to the model-call ledger,
+  including media, compaction and session-close calls.
+
 ## v0.2.7 — Agent Interaction & Continuity
 
 *Released 2026-12-07. See the
@@ -106,17 +129,16 @@ and [v0.2.1 release plan](docs/plans/v0.2.1-release-plan.md).*
 
 ### Roadmap
 
-- **Current release: v0.2.7** — Agent Interaction & Continuity, built on
-  the released v0.2.6 Agent Rooms & Collaboration baseline.
-- **Next direction: v0.2.8** — Reliable Everyday Automation: scheduled-result
-  delivery, channel decisions, focused memory controls and release hardening.
-  [Detailed plan and examples](docs/plans/v0.2.8-release-plan.md);
-  proposed behavior, not shipped features.
-- **Later candidate** — workflows/sequence execution remain uncommitted; no
-  workflow engine, automatic sequence runner or delivery date.
+- **Current release: v0.2.8 (release candidate)** — Reliable Everyday
+  Automation: scheduled-result delivery, channel media and decisions,
+  memory visibility and ledger-reconciled spend. Built on the released
+  v0.2.7 Agent Interaction & Continuity baseline.
+- **Next direction** — workflows/sequence execution remain an uncommitted
+  candidate; no workflow engine, automatic sequence runner or delivery
+  date.
 - **Release history and boundaries** — see the [changelog](CHANGELOG.md) and
-  [product roadmap](docs/PRODUCT.md#roadmap). Remote terminals, realtime voice,
-  video generation and agent-authored apps are not part of v0.2.7.
+  [product roadmap](docs/PRODUCT.md#roadmap). Remote terminals, realtime voice
+  and agent-authored apps are not part of v0.2.8.
 
 ## Features
 
@@ -622,11 +644,12 @@ Use the Playwright MCP server for real-browser testing. See `AGENTS.md` for deta
 
 - **v0.2.7 (released)** — rooms from v0.2.6 plus decision lifecycle,
   conversational scheduling, per-agent autonomy and memory-layer improvements.
-- **v0.2.8 (direction approved; details proposed)** — explicit result delivery,
-  channel-based approvals/questions, focused memory controls and release/upgrade
-  hardening. See the [plan](docs/plans/v0.2.8-release-plan.md) for concrete
-  journeys, failure cases and acceptance checks. No implementation or date is
-  implied.
+- **v0.2.8 (release candidate; W5 verified)** — explicit scheduled-result
+  delivery, channel media and text-based decisions, focused memory controls
+  and ledger-reconciled spend/trace accounting. See the
+  [plan](docs/plans/v0.2.8-release-plan.md) and
+  [evidence](docs/plans/v0.2.8/test_result/) for journeys, failure cases and
+  acceptance checks.
 
 ### Earlier Release Highlights
 
@@ -689,8 +712,8 @@ planned rather than delivered by v0.2.1.
 - [ ] Task → Plan → Run → Artifact relationships
 - [ ] Webhook, inbox, calendar, file-change, and connector event triggers
 - [ ] Reusable approved automation templates
-- [ ] Inline approval and elicitation through supported external channels
-  (first-adapter slice proposed for v0.2.8; broad adapter parity is not promised)
+- [x] Inline approval and elicitation through supported external channels
+  (shipped in v0.2.8 for text decisions on all adapters)
 
 ### Later
 

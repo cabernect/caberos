@@ -9,11 +9,8 @@ CaberOS is an open-source, local-first AI Agent Operating System. It hosts perso
 **Repo structure:** Monorepo — `/backend`, `/frontend`, `/website`, `/docs`, `/skills`, `/sandbox`, `/scripts`, `/design-system`
 **Desktop shell:** Tauri 2 (Rust) — `frontend/src-tauri/`
 **Container:** Docker + docker-compose — `backend/Dockerfile`, `frontend/Dockerfile`, `docker-compose.yml`
-**Current line:** v0.2.7 "Agent Interaction & Continuity" is released (2026-12-07): honest decision lifecycle (terminal states, bounded reminders, expired-decision halts, `needs_you`), conversational scheduling through `schedule_*` tools with approval-gated activation, per-agent `yolo_mode` autonomy (the global YOLO flag was removed), and W7 fixes (context-budget reserve, agent-passable image composition args). Legacy `autonomy_mode` config fields are ignored without changing grants. See `docs/plans/v0.2.7/` for specs and evidence. Workflows/sequence execution remain excluded.
-**Next direction:** v0.2.8 "Reliable Everyday Automation": scheduled-result
-delivery and channel decisions are core; focused memory controls are secondary,
-with release/upgrade hardening included. Details are proposed, not implemented;
-see `docs/plans/v0.2.8-release-plan.md`. Do not infer external-channel authority
+**Current line:** v0.2.8 "Reliable Everyday Automation" is a W5-verified release candidate on `feat/v0.2.8` (`650d180`+), tag pending: scheduled-result delivery to channel destinations with honest send receipts, channel media both ways (Telegram/Discord/Zalo Bot/Zalo OA) via opt-in `channel_send_file` and `file_policy: "selected"`, text-based HITL decisions on any text channel (authority = channel allowed-senders), memory visibility (correct/forget), and ledger-reconciled spend/trace accounting. See `docs/plans/v0.2.8/` for specs and `test_result/` for evidence. Workflows/sequence execution remain excluded.
+**Previous release:** v0.2.7 "Agent Interaction & Continuity" (2026-12-07): honest decision lifecycle (terminal states, bounded reminders, expired-decision halts, `needs_you`), conversational scheduling through `schedule_*` tools with approval-gated activation, per-agent `yolo_mode` autonomy (the global YOLO flag was removed), and W7 fixes (context-budget reserve, agent-passable image composition args). Legacy `autonomy_mode` config fields are ignored without changing grants. See `docs/plans/v0.2.7/` for specs and evidence. Do not infer external-channel authority
 from inbound chat access or treat current dev data as a prior-release fixture.
 See `docs/plans/v0.2.2-release-plan.md` and `docs/plans/v0.2.2/README.md`.
 PPTX/DOCX/XLSX creation/editing, HTML presentations, revision-bound rendering,
@@ -37,8 +34,8 @@ proposal-review/approval pipeline are removed/deferred, not current W2 gates.
 - `docs/plans/` — v0.1 plans (00–15); `docs/plans/v0.2/` — v0.2 workstream specs (00–15) with `test_plan/` and `test_result/` records.
 - `docs/plans/v0.2-release-plan.md` — release boundary, invariants, and deferred items.
 - `docs/plans/v0.2.1-release-plan.md` — v0.2.1 scope; workstreams and evidence live under `docs/plans/v0.2.1/`.
-- `docs/plans/v0.2.8-release-plan.md` — next release direction, detailed examples, proposed delivery/decision/memory contracts, acceptance checks and open W0 decisions; not shipped behavior.
-- `docs/plans/v0.2.8/README.md` — executable work breakdown W0-W6, shared contracts and evidence matrix; unchecked tasks are not implementation evidence. W6 channel media (Telegram photo/document receive/send and explicit scheduled files) is required planned scope, not shipped support.
+- `docs/plans/v0.2.8-release-plan.md` — release direction, detailed examples, delivery/decision/memory contracts and acceptance checks.
+- `docs/plans/v0.2.8/README.md` — work breakdown W0-W6, shared contracts and evidence matrix; `test_result/` holds the W5 verification records.
 - `docs/plans/v0.2.7-release-plan.md` — historical interaction direction and acceptance gates; consult code and evidence for implemented behavior.
 - `docs/plans/v0.2.7/README.md` — detailed W0-W6 specs, shared decision/policy/scheduling contracts and acceptance matrix. Agent creation and workflows are deferred; reuse existing mediation rather than a new proposal engine.
 - `docs/plans/v0.2.6-release-plan.md` — historical room scope; use code and acceptance records for shipped behavior.
