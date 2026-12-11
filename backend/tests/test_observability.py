@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from agentos.models.agent import Agent
 from agentos.models.audit import AuditRecord
 from agentos.models.contact import Contact
+from agentos.models.model_call import ModelCall
 from agentos.models.operator import Operator, OperatorAuditLog
 from agentos.models.run import Message, Run
 from agentos.models.session import Session
@@ -95,6 +96,22 @@ def _make_run(
                     role="assistant",
                     content="Hi there!",
                     seq=1,
+                )
+            )
+            # Spend now reads the model_calls ledger — mirror the run's
+            # recorded cost/tokens into one chat call so spend assertions
+            # keep their meaning.
+            db.add(
+                ModelCall(
+                    id=str(uuid.uuid4()),
+                    run_id=run.id,
+                    session_id=sess.id,
+                    agent_id=agent_id,
+                    kind="chat",
+                    purpose="reasoning",
+                    cost=cost,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
                 )
             )
             # Audit record

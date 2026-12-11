@@ -67,6 +67,7 @@ import type {
   WorkspaceEntry,
   InstallJob,
   InstallPlan,
+  LifecycleSpend,
 } from "./types";
 
 // Preview source selector shared by the workspace/preview|raw|pdf-page
@@ -1797,6 +1798,15 @@ export const api = {
     );
   },
   getRunDetail: (runId: string) => request<RunDetail>(`/api/runs/${runId}`),
+  getLifecycleSpend: (params?: { agent_id?: string; since?: string; until?: string }) => {
+    const qs = new URLSearchParams();
+    for (const key of ["agent_id", "since", "until"] as const) {
+      const v = params?.[key];
+      if (v) qs.set(key, v);
+    }
+    const q = qs.toString();
+    return request<LifecycleSpend>(`/api/runs/lifecycle-spend${q ? `?${q}` : ""}`);
+  },
   listAudit: (params?: {
     agent_id?: string;
     capability_name?: string;

@@ -1173,6 +1173,8 @@ export interface SpendSummary {
   total_tokens_out: number;
   by_agent: SpendBreakdown[];
   by_trigger: Record<string, number>;
+  lifecycle_cost?: number;
+  unattributed_cost?: number;
 }
 
 export interface PlatformSpendRow {
@@ -1236,6 +1238,12 @@ export interface RunFilters {
   until?: string;
   limit?: number;
   offset?: number;
+}
+
+export interface LifecycleSpend {
+  cost: number;
+  calls: number;
+  by_operation: Record<string, number>;
 }
 
 export interface Notification {

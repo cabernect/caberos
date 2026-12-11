@@ -11,7 +11,7 @@ import { WarningBanner } from "@/components/ui/warning-banner";
 import { StatusWord, type StatusKind } from "@/components/ui/status-word";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
-import type { Agent, RunSummary, RunDetail, RunFilters, DashboardStats } from "@/lib/types";
+import type { Agent, RunSummary, RunDetail, RunFilters, DashboardStats, LifecycleSpend } from "@/lib/types";
 import { RunTimeline } from "@/components/RunTimeline";
 import { RunMessages } from "@/components/RunMessages";
 import { RunSyscalls } from "@/components/RunSyscalls";
@@ -43,6 +43,7 @@ export function Traces() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(false);
   const [runsError, setRunsError] = useState<string | null>(null);
+  const [lifecycleSpend, setLifecycleSpend] = useState<LifecycleSpend | null>(null);
   // Cluster detection reads a dedicated failed-only window — the paged list
   // would miss bursts older than the first page.
   const [clusterSource, setClusterSource] = useState<RunSummary[]>([]);
@@ -112,6 +113,16 @@ export function Traces() {
         setLoadingMore(false);
       }
     }
+    // Session-lifecycle spend rides the same window so the run rows plus
+    // this bucket reconcile to ledger totals instead of silently under-summing.
+    api
+      .getLifecycleSpend({
+        agent_id: agentId,
+        since: appliedFilters.since,
+        until: appliedFilters.until,
+      })
+      .then(setLifecycleSpend)
+      .catch(() => setLifecycleSpend(null));
   }, [agentId, appliedFilters]);
 
   const fetchRunDetail = useCallback(async () => {
@@ -803,6 +814,16 @@ export function Traces() {
                   </table>
                 )}
               </div>
+
+              {lifecycleSpend && lifecycleSpend.calls > 0 && (
+                <p className="mt-3 text-[12px] text-ink-muted">
+                  Session learning spend in this window:{" "}
+                  <span className="font-mono tabular-nums text-ink">{fmtCost(lifecycleSpend.cost)}</span>{" "}
+                  across {lifecycleSpend.calls} call{lifecycleSpend.calls === 1 ? "" : "s"} — session
+                  summaries, memory extraction, and titles aren&apos;t tied to individual runs, so
+                  they&apos;re not in the cost column above.
+                </p>
+              )}
 
               {hasMore && (
                 <div className="mt-3 flex justify-center">

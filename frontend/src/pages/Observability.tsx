@@ -833,7 +833,25 @@ export function SpendSection({ days, agents }: { days: number; agents: Agent[] }
                       <td className="py-1.5 text-right tabular-nums">{fmtCost(cost)}</td>
                     </tr>
                   ))}
-                  {Object.keys(visible.data.by_trigger).length === 0 && (
+                  {(visible.data.lifecycle_cost ?? 0) > 0 && (
+                    <tr className="border-t border-line">
+                      <td className="py-1.5 text-[var(--ink-3)]">session learning</td>
+                      <td className="py-1.5 text-right tabular-nums text-[var(--ink-3)]">
+                        {fmtCost(visible.data.lifecycle_cost ?? 0)}
+                      </td>
+                    </tr>
+                  )}
+                  {(visible.data.unattributed_cost ?? 0) > 0 && (
+                    <tr className="border-t border-line">
+                      <td className="py-1.5 text-[var(--ink-3)]">other (no run)</td>
+                      <td className="py-1.5 text-right tabular-nums text-[var(--ink-3)]">
+                        {fmtCost(visible.data.unattributed_cost ?? 0)}
+                      </td>
+                    </tr>
+                  )}
+                  {Object.keys(visible.data.by_trigger).length === 0 &&
+                    (visible.data.lifecycle_cost ?? 0) === 0 &&
+                    (visible.data.unattributed_cost ?? 0) === 0 && (
                     <tr><td className="py-1.5 text-[var(--ink-3)]" colSpan={2}>none</td></tr>
                   )}
                 </tbody>
@@ -841,8 +859,10 @@ export function SpendSection({ days, agents }: { days: number; agents: Agent[] }
             </div>
           </div>
           <p className="mt-3 border-t border-line pt-2 text-[11px] text-[var(--ink-3)]">
-            Run totals — the historic accounting shape; not reconcilable to
-            ledger platform totals.
+            Totals come from the model-call ledger — identical to Platform
+            scope. By trigger covers all run-scoped calls (chat, media,
+            reflection); session learning anchors to a session&apos;s latest
+            run rather than any single run, and runless calls have no trigger.
           </p>
         </div>
       )}

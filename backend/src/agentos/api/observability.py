@@ -18,7 +18,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import require_operator
@@ -41,7 +41,12 @@ from ..redaction import (
 from ..sandbox import probe as sandbox_probe
 from ..services.accounting_projection import project_call_detail
 from ..services.observability_filters import filter_runs
-from ..services.observability_spend import platform_spend
+from ..services.observability_spend import (
+    SESSION_LIFECYCLE_OPS,
+    lifecycle_spend,
+    platform_spend,
+    runs_ledger_cost,
+)
 from ..services.observability_timeline import build_run_timeline
 from ._time import as_utc, local_date, operator_tz
 
@@ -207,6 +212,12 @@ class SpendSummary(BaseModel):
     total_tokens_out: int
     by_agent: list[SpendBreakdown]
     by_trigger: dict[str, float]
+    # Ledger spend that can't be attributed to a run trigger: session-close
+    # learning calls anchor to a session's latest run, and runless calls
+    # (probes, embeddings) have no run at all. Surfaced so by_trigger +
+    # these buckets reconcile to total_cost instead of silently under-summing.
+    lifecycle_cost: float = 0.0
+    unattributed_cost: float = 0.0
 
 
 class OperatorAuditOut(BaseModel):
@@ -483,6 +494,7 @@ async def list_runs(
     result = await db.execute(stmt)
     runs = result.scalars().all()
     room_links = await _room_run_links(db, [run.id for run in runs])
+    ledger_costs = await runs_ledger_cost(db, [r.id for r in runs])
 
     # Batch-fetch agent names
     agent_ids = {r.agent_id for r in runs}
@@ -490,6 +502,10 @@ async def list_runs(
     if agent_ids:
         ag_result = await db.execute(select(Agent.id, Agent.name).where(Agent.id.in_(agent_ids)))
         agent_names = {aid: name for aid, name in ag_result.all()}
+
+    def _run_cost(r: Run) -> float:
+        entry = ledger_costs.get(r.id)
+        return entry[0] if entry is not None else (r.cost or 0.0)
 
     return [
         RunSummary(
@@ -502,7 +518,7 @@ async def list_runs(
             trigger=r.trigger,
             tokens_in=r.tokens_in,
             tokens_out=r.tokens_out,
-            cost=r.cost,
+            cost=_run_cost(r),
             latency_ms=r.latency_ms,
             is_test=r.is_test,
             started_at=r.started_at,
@@ -604,6 +620,25 @@ async def export_runs_xlsx(
             ]
         )
     return _xlsx_response("caberos-traces.xlsx", [("Runs", rows)])
+
+
+@router.get("/runs/lifecycle-spend")
+async def get_lifecycle_spend(
+    agent_id: str | None = Query(None),
+    since: datetime | None = Query(None),
+    until: datetime | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+    _op=Depends(require_operator),
+):
+    """Session-lifecycle spend (close summary, memory extraction, titles)
+    in a window — the ledger cost that per-run totals deliberately exclude
+    because it anchors to a session's latest run, not the work that caused it.
+    """
+    since = _utc(since) or datetime(1970, 1, 1, tzinfo=UTC)
+    until = _utc(until)
+    if until is not None and until <= since:
+        raise HTTPException(422, "until must be later than since")
+    return await lifecycle_spend(db, since=since, until=until, agent_id=agent_id)
 
 
 @router.get("/runs/{run_id}")
@@ -747,6 +782,9 @@ async def get_run_detail(
     )
 
     room_links = await _room_run_links(db, [run.id])
+    ledger_costs = await runs_ledger_cost(db, [run.id])
+    ledger_entry = ledger_costs.get(run.id)
+    run_cost = ledger_entry[0] if ledger_entry is not None else (run.cost or 0.0)
     return RunDetail(
         id=run.id,
         agent_id=run.agent_id,
@@ -757,7 +795,7 @@ async def get_run_detail(
         trigger=run.trigger,
         tokens_in=run.tokens_in,
         tokens_out=run.tokens_out,
-        cost=run.cost,
+        cost=run_cost,
         latency_ms=run.latency_ms,
         is_test=run.is_test,
         started_at=run.started_at,
@@ -837,8 +875,9 @@ async def get_spend(
     db: AsyncSession = Depends(get_db),
     _op=Depends(require_operator),
 ):
-    """Spend summary — `scope=agent` keeps the historic Run-totals shape;
-    `scope=platform` reads the model_calls ledger directly."""
+    """Spend summary — both scopes read the model_calls ledger so totals
+    always agree; `scope=agent` groups per agent, `scope=platform` adds
+    provider/model/purpose/kind breakdowns."""
     from datetime import timedelta
 
     if scope == "agent" and any(v is not None for v in (provider_id, model, purpose, kind, until)):
@@ -861,39 +900,14 @@ async def get_spend(
             kind=kind,
         )
 
-    base = select(Run).where(Run.is_test == False, Run.started_at >= since)  # noqa: E712
-    if agent_id:
-        base = base.where(Run.agent_id == agent_id)
+    # scope=agent reads the same model_calls ledger as scope=platform so the
+    # two tabs always agree; only the grouping differs (per-agent vs full
+    # breakdowns). Run-cost totals are no longer served — they silently drop
+    # media, session-close and extraction spend.
+    platform = await platform_spend(db, since=since, agent_id=agent_id)
 
-    # Total — apply agent_id filter if provided
-    total_stmt = select(
-        func.coalesce(func.sum(Run.cost), 0.0),
-        func.count(Run.id),
-        func.coalesce(func.sum(Run.tokens_in), 0),
-        func.coalesce(func.sum(Run.tokens_out), 0),
-    ).where(Run.is_test == False, Run.started_at >= since)  # noqa: E712
-    if agent_id:
-        total_stmt = total_stmt.where(Run.agent_id == agent_id)
-    total_result = await db.execute(total_stmt)
-    total_cost, total_runs, total_tokens_in, total_tokens_out = total_result.one()
-
-    # By agent
-    agent_stmt = (
-        select(
-            Run.agent_id,
-            func.coalesce(func.sum(Run.cost), 0.0),
-            func.count(Run.id),
-            func.coalesce(func.sum(Run.tokens_in), 0),
-            func.coalesce(func.sum(Run.tokens_out), 0),
-        )
-        .where(Run.is_test == False, Run.started_at >= since)  # noqa: E712
-        .group_by(Run.agent_id)
-    )
-    if agent_id:
-        agent_stmt = agent_stmt.where(Run.agent_id == agent_id)
-    agent_result = await db.execute(agent_stmt)
-    agent_rows = agent_result.all()
-    agent_ids = {row[0] for row in agent_rows}
+    agent_rows = platform["by_agent"]
+    agent_ids = {row["agent_id"] for row in agent_rows if row["agent_id"] is not None}
     agent_names: dict[str, str] = {}
     if agent_ids:
         ag_result = await db.execute(select(Agent.id, Agent.name).where(Agent.id.in_(agent_ids)))
@@ -901,34 +915,53 @@ async def get_spend(
 
     by_agent = [
         SpendBreakdown(
-            agent_id=aid,
-            agent_name=agent_names.get(aid),
-            total_cost=cost,
-            run_count=count,
-            tokens_in=tin,
-            tokens_out=tout,
+            agent_id=row["agent_id"],
+            agent_name=agent_names.get(row["agent_id"]),
+            total_cost=row["total_cost"],
+            run_count=row["run_count"],
+            tokens_in=row["tokens_in"],
+            tokens_out=row["tokens_out"],
         )
-        for aid, cost, count, tin, tout in agent_rows
+        for row in agent_rows
+        if row["agent_id"] is not None
     ]
+    by_agent.sort(key=lambda r: r.total_cost, reverse=True)
 
-    # By trigger
+    # Trigger attribution groups every run-scoped ledger call (reasoning,
+    # media, reflection, compaction — all purposes) by the owning run's
+    # trigger, excluding session-lifecycle operations whose run_id is only
+    # a session anchor. Remainder spend is reported separately below.
+    operation = ModelCall.detail["operation"].as_string()
     trigger_stmt = (
-        select(Run.trigger, func.coalesce(func.sum(Run.cost), 0.0))
-        .where(Run.is_test == False, Run.started_at >= since)  # noqa: E712
+        select(Run.trigger, func.coalesce(func.sum(ModelCall.cost), 0.0))
+        .join(ModelCall, ModelCall.run_id == Run.id)
+        .where(
+            ModelCall.created_at >= since,
+            Run.is_test.is_(False),
+            or_(operation.is_(None), operation.not_in(SESSION_LIFECYCLE_OPS)),
+        )
         .group_by(Run.trigger)
     )
     if agent_id:
-        trigger_stmt = trigger_stmt.where(Run.agent_id == agent_id)
+        trigger_stmt = trigger_stmt.where(ModelCall.agent_id == agent_id)
     trigger_result = await db.execute(trigger_stmt)
     by_trigger = {trigger: cost for trigger, cost in trigger_result.all()}
 
+    lifecycle = await lifecycle_spend(db, since=since, agent_id=agent_id)
+    unattributed = platform["total_cost"] - sum(by_trigger.values()) - lifecycle["cost"]
+    unattributed = round(unattributed, 6)
+    if abs(unattributed) < 1e-9:
+        unattributed = 0.0
+
     return SpendSummary(
-        total_cost=total_cost or 0.0,
-        total_runs=total_runs or 0,
-        total_tokens_in=total_tokens_in or 0,
-        total_tokens_out=total_tokens_out or 0,
+        total_cost=platform["total_cost"],
+        total_runs=platform["total_runs"],
+        total_tokens_in=platform["total_tokens_in"],
+        total_tokens_out=platform["total_tokens_out"],
         by_agent=by_agent,
         by_trigger=by_trigger,
+        lifecycle_cost=lifecycle["cost"],
+        unattributed_cost=max(unattributed, 0.0),
     )
 
 
@@ -1046,38 +1079,74 @@ async def get_dashboard_stats(
     )
 
     # --- KPIs ---
+    # Run counts/errors/latency come from the runs table; cost and tokens
+    # come from the model_calls ledger — Run.cost only covers a run's own
+    # reasoning loop and silently drops media, session-close and extraction
+    # spend, so ledger totals are the only honest "total".
     kpi_result = await db.execute(
         select(
             func.count(Run.id),
-            func.coalesce(func.sum(Run.cost), 0.0),
-            func.coalesce(func.sum(Run.tokens_in + Run.tokens_out), 0),
             func.count(Run.id).filter(Run.status == "failed"),
             func.coalesce(func.avg(Run.latency_ms), 0.0),
         ).where(Run.is_test == False, Run.started_at >= since)  # noqa: E712
     )
-    total_runs, total_cost, total_tokens, error_count, avg_latency = kpi_result.one()
+    total_runs, error_count, avg_latency = kpi_result.one()
     error_rate = (error_count / total_runs * 100) if total_runs > 0 else 0.0
+
+    ledger_base = (
+        select(
+            func.coalesce(func.sum(ModelCall.cost), 0.0),
+            func.coalesce(func.sum(ModelCall.tokens_in + ModelCall.tokens_out), 0),
+        )
+        .outerjoin(Run, ModelCall.run_id == Run.id)
+        .where(
+            ModelCall.created_at >= since,
+            or_(Run.id.is_(None), Run.is_test.is_(False)),
+        )
+    )
+    total_cost, total_tokens = (await db.execute(ledger_base)).one()
 
     # --- Time series (daily aggregation) ---
     # func.date would bucket on the stored UTC day — bucket in Python with the
     # operator zone instead (IANA zones handle DST; a fixed offset would not).
     ts_rows = await db.execute(
-        select(Run.started_at, Run.cost, Run.tokens_in, Run.tokens_out, Run.status).where(
+        select(Run.started_at, Run.status).where(
             Run.is_test.is_(False),
             Run.started_at >= since,
         )
     )
     ts_map: dict[str, TimeSeriesPoint] = {}
-    for started_at, cost, tokens_in, tokens_out, status in ts_rows.all():
+    for started_at, status in ts_rows.all():
         d = local_date(started_at, zone).isoformat()
         p = ts_map.get(d)
         if p is None:
             p = ts_map[d] = TimeSeriesPoint(date=d, runs=0, cost=0.0, tokens=0, errors=0)
         p.runs += 1
-        p.cost += cost or 0.0
-        p.tokens += (tokens_in or 0) + (tokens_out or 0)
         if status == "failed":
             p.errors += 1
+
+    # Cost/tokens bucket on the call's own day — a run started before
+    # midnight can legitimately spend after it.
+    ledger_ts = await db.execute(
+        select(
+            ModelCall.created_at,
+            ModelCall.cost,
+            ModelCall.tokens_in,
+            ModelCall.tokens_out,
+        )
+        .outerjoin(Run, ModelCall.run_id == Run.id)
+        .where(
+            ModelCall.created_at >= since,
+            or_(Run.id.is_(None), Run.is_test.is_(False)),
+        )
+    )
+    for created_at, cost, tokens_in, tokens_out in ledger_ts.all():
+        d = local_date(created_at, zone).isoformat()
+        p = ts_map.get(d)
+        if p is None:
+            p = ts_map[d] = TimeSeriesPoint(date=d, runs=0, cost=0.0, tokens=0, errors=0)
+        p.cost += cost or 0.0
+        p.tokens += (tokens_in or 0) + (tokens_out or 0)
 
     # Fill missing days with zeros
     time_series: list[TimeSeriesPoint] = []
@@ -1089,38 +1158,66 @@ async def get_dashboard_stats(
             time_series.append(TimeSeriesPoint(date=day, runs=0, cost=0.0, tokens=0, errors=0))
 
     # --- Per-agent stats ---
+    # Run counts/errors stay run-based; cost/tokens come from the ledger so
+    # per-agent spend reconciles with the KPI card and platform totals.
     agent_result = await db.execute(
         select(
             Run.agent_id,
             func.count(Run.id),
-            func.coalesce(func.sum(Run.cost), 0.0),
-            func.coalesce(func.sum(Run.tokens_in + Run.tokens_out), 0),
             func.count(Run.id).filter(Run.status == "failed"),
             func.max(Run.started_at),
         )
         .where(Run.is_test == False, Run.started_at >= since)  # noqa: E712
         .group_by(Run.agent_id)
-        .order_by(func.sum(Run.cost).desc())
     )
     agent_rows = agent_result.all()
-    agent_ids = {row[0] for row in agent_rows}
+
+    ledger_agent = await db.execute(
+        select(
+            ModelCall.agent_id,
+            func.coalesce(func.sum(ModelCall.cost), 0.0),
+            func.coalesce(func.sum(ModelCall.tokens_in + ModelCall.tokens_out), 0),
+        )
+        .outerjoin(Run, ModelCall.run_id == Run.id)
+        .where(
+            ModelCall.created_at >= since,
+            or_(Run.id.is_(None), Run.is_test.is_(False)),
+        )
+        .group_by(ModelCall.agent_id)
+    )
+    ledger_by_agent = {
+        aid: (cost or 0.0, tokens or 0)
+        for aid, cost, tokens in ledger_agent.all()
+        if aid is not None
+    }
+
+    agent_ids = {row[0] for row in agent_rows if row[0] is not None} | set(ledger_by_agent)
     agent_names: dict[str, str] = {}
     if agent_ids:
         ag_result = await db.execute(select(Agent.id, Agent.name).where(Agent.id.in_(agent_ids)))
         agent_names = {aid: name for aid, name in ag_result.all()}
 
-    by_agent = [
-        AgentStat(
-            agent_id=aid,
-            agent_name=agent_names.get(aid),
-            run_count=count,
-            total_cost=cost,
-            total_tokens=tokens,
-            error_count=errors,
-            last_active=as_utc(last_active) if last_active else None,
+    run_by_agent = {row[0]: row for row in agent_rows}
+    by_agent_list = []
+    for aid in agent_ids:
+        count, errors, last_active = (0, 0, None)
+        row = run_by_agent.get(aid)
+        if row is not None:
+            _, count, errors, last_active = row
+        cost, tokens = ledger_by_agent.get(aid, (0.0, 0))
+        by_agent_list.append(
+            AgentStat(
+                agent_id=aid,
+                agent_name=agent_names.get(aid),
+                run_count=count,
+                total_cost=cost,
+                total_tokens=tokens,
+                error_count=errors,
+                last_active=as_utc(last_active) if last_active else None,
+            )
         )
-        for aid, count, cost, tokens, errors, last_active in agent_rows
-    ]
+    by_agent_list.sort(key=lambda a: a.total_cost, reverse=True)
+    by_agent = by_agent_list
 
     # --- Recent runs (last 10) ---
     recent_result = await db.execute(
@@ -1129,6 +1226,8 @@ async def get_dashboard_stats(
         .order_by(Run.started_at.desc())
         .limit(10)
     )
+    recent_rows = recent_result.scalars().all()
+    recent_ledger = await runs_ledger_cost(db, [r.id for r in recent_rows])
     recent_runs = [
         RunSummary(
             id=r.id,
@@ -1139,14 +1238,14 @@ async def get_dashboard_stats(
             trigger=r.trigger,
             tokens_in=r.tokens_in,
             tokens_out=r.tokens_out,
-            cost=r.cost,
+            cost=(recent_ledger[r.id][0] if r.id in recent_ledger else (r.cost or 0.0)),
             latency_ms=r.latency_ms,
             is_test=r.is_test,
             started_at=r.started_at,
             completed_at=r.completed_at,
             error=r.error,
         )
-        for r in recent_result.scalars().all()
+        for r in recent_rows
     ]
 
     return DashboardStats(
