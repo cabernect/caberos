@@ -767,6 +767,7 @@ async def _deliver_result(occurrence_id: str, *, resend: bool = False) -> None:
     from .models.run import Message, Run
     from .models.schedule import ScheduleRevision
 
+    claimed = False
     try:
         async with _db_module.async_session_factory() as db:
             occ = await db.get(ScheduleOccurrence, occurrence_id)
@@ -776,6 +777,33 @@ async def _deliver_result(occurrence_id: str, *, resend: bool = False) -> None:
             dest = (_rev_config(rev) if rev else {}).get("result_destination")
             if not dest:
                 return
+
+            # Atomic dispatch claim: exactly one caller moves the occurrence
+            # into "sending" before any further work. A crash mid-send leaves
+            # "sending" behind; startup reconciliation marks it "uncertain"
+            # rather than guessing sent/failed or blindly resending. Every
+            # status write below is owned by this claim — a competing
+            # invocation that loses the claim returns without touching the
+            # row, and only the claim holder may settle an interruption.
+            claim_cond = (
+                or_(
+                    ScheduleOccurrence.delivery_status.is_(None),
+                    ScheduleOccurrence.delivery_status != "sending",
+                )
+                if resend
+                else ScheduleOccurrence.delivery_status.is_(None)
+            )
+            claim = await db.execute(
+                update(ScheduleOccurrence)
+                .where(ScheduleOccurrence.id == occurrence_id, claim_cond)
+                .values(delivery_status="sending", delivery_error=None)
+            )
+            if claim.rowcount != 1:
+                return
+            claimed = True
+            await db.commit()
+            await db.refresh(occ)
+
             sched = await db.get(Schedule, occ.schedule_id)
             channel_cfg = await db.get(ChannelConfig, str(dest.get("channel_config_id") or ""))
             if (
@@ -799,28 +827,6 @@ async def _deliver_result(occurrence_id: str, *, resend: bool = False) -> None:
                 occ.delivery_error = "destination chat is no longer on the channel allow-list"
                 await db.commit()
                 return
-
-            # Atomic dispatch claim: exactly one caller moves the occurrence
-            # into "sending" before any network I/O. A crash mid-send leaves
-            # "sending" behind; startup reconciliation marks it "uncertain"
-            # rather than guessing sent/failed or blindly resending.
-            claim_cond = (
-                or_(
-                    ScheduleOccurrence.delivery_status.is_(None),
-                    ScheduleOccurrence.delivery_status != "sending",
-                )
-                if resend
-                else ScheduleOccurrence.delivery_status.is_(None)
-            )
-            claimed = await db.execute(
-                update(ScheduleOccurrence)
-                .where(ScheduleOccurrence.id == occurrence_id, claim_cond)
-                .values(delivery_status="sending", delivery_error=None)
-            )
-            if claimed.rowcount != 1:
-                return
-            await db.commit()
-            await db.refresh(occ)
 
             # W6: files only flow when the pinned revision explicitly opted
             # in via result_destination.file_policy == "selected". Selections
@@ -920,11 +926,13 @@ async def _deliver_result(occurrence_id: str, *, resend: bool = False) -> None:
             await db.commit()
     except asyncio.CancelledError:
         log.warning("Result delivery cancelled for occurrence %s", occurrence_id)
-        await _settle_interrupted_delivery(occurrence_id)
+        if claimed:
+            await _settle_interrupted_delivery(occurrence_id)
         raise
     except Exception:
         log.exception("Result delivery failed for occurrence %s", occurrence_id)
-        await _settle_interrupted_delivery(occurrence_id)
+        if claimed:
+            await _settle_interrupted_delivery(occurrence_id)
 
 
 async def _settle_interrupted_delivery(occurrence_id: str) -> None:

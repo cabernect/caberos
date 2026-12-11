@@ -360,6 +360,44 @@ async def test_deliver_result_sends_complete_answer(db, env):
 
 
 @pytest.mark.asyncio
+async def test_deliver_result_pre_claim_error_cannot_settle(db, env, monkeypatch):
+    """An invocation that fails before acquiring the claim must not touch
+    another sender's active 'sending' claim."""
+    occ = await _seed_occurrence(db)
+    occ.delivery_status = "sending"
+    await db.commit()
+
+    def _boom(rev):
+        raise RuntimeError("revision config exploded")
+
+    monkeypatch.setattr(svc, "_rev_config", _boom)
+    await svc._deliver_result("occ-1")
+    await svc._deliver_result("occ-1", resend=True)
+
+    await db.refresh(occ)
+    assert occ.delivery_status == "sending"
+    assert env.delivered == []
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_cancelled_claim_settles_uncertain(db, env, monkeypatch):
+    """The claim holder's own cancellation settles its claim to uncertain —
+    the send may have reached the provider."""
+    occ = await _seed_occurrence(db)
+
+    async def _cancel(outbound):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(env, "deliver", _cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await svc._deliver_result("occ-1")
+
+    await db.refresh(occ)
+    assert occ.delivery_status == "uncertain"
+    assert env.delivered == []
+
+
+@pytest.mark.asyncio
 async def test_channel_chats_survives_session_history(db, env):
     """ChannelChatOut.last_active is a datetime — the picker endpoint must
     not raise a Pydantic ValidationError once a chat has session history."""
