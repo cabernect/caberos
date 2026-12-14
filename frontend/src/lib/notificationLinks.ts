@@ -13,7 +13,7 @@ const ENTITY_FALLBACK: Record<string, string> = {
   index_generation: "/vault",
   provider: "/settings",
   mcp_server: "/mcps",
-  app: "/settings",
+  app: "/settings?tab=about",
 };
 
 export function notificationTarget(n: Notification): string {

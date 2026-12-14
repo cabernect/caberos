@@ -47,6 +47,7 @@ export function UpdateChecker() {
         message: `v${updater.info.latestVersion} is ready to install.`,
         entity_type: "app",
         entity_id: "caberos",
+        action_path: "/settings?tab=about",
         event_id: `update_available:${updater.info.latestVersion}`,
       })
       .catch(() => {});
