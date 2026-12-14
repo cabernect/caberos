@@ -53,7 +53,15 @@ export function UpdateChecker() {
       .catch(() => {});
   }, [updater.info?.available, updater.info?.latestVersion]);
 
-  if (!updater.info?.available || dismissedVersion === updater.info.latestVersion) return null;
+  // Dismissal only suppresses the "available" prompt — once a download is
+  // in flight or installed, the popup must surface again (the ready state
+  // carries the Restart action and has no dismiss button).
+  if (
+    !updater.info?.available ||
+    (updater.status === "available" &&
+      dismissedVersion === updater.info.latestVersion)
+  )
+    return null;
 
   const handleUpdate = async () => {
     try {
