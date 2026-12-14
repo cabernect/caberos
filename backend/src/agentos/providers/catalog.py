@@ -448,7 +448,10 @@ async def catalog_refresh_loop() -> None:
                 overdue_done = True
                 last_attempt = now
                 try:
-                    await snapshot.refresh()
+                    snapshot.schedule_refresh()
+                    task = snapshot._refresh_task
+                    if task is not None:
+                        await asyncio.shield(task)
                 except Exception:
                     logger.exception("catalog auto-refresh failed")
         if now - last_provider_tick >= PROVIDER_DISCOVERY_SECONDS:

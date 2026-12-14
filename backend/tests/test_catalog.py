@@ -90,6 +90,49 @@ class TestSnapshot:
         assert r1["ok"] and r2["ok"] and calls == 1
 
 
+class TestRefreshWorker:
+    async def test_loop_cancel_during_refresh_exits(self, tmp_path, monkeypatch):
+        """Regression: refresh() shields the shared job and converts waiter
+        cancellation into a result — a loop awaiting it must still die on
+        shutdown or stop_catalog_worker waits forever."""
+        bundled = tmp_path / "bundled.json"
+        bundled.write_bytes(_tiny_catalog())
+        snap = CatalogSnapshot(store_dir=tmp_path / "store", bundled_path=bundled)
+        monkeypatch.setattr(catalog_mod, "get_catalog_snapshot", lambda: snap)
+
+        release = asyncio.Event()
+
+        async def slow_fetch():
+            await release.wait()
+            return _tiny_catalog()
+
+        monkeypatch.setattr(catalog_mod, "_default_fetcher", slow_fetch)
+
+        from agentos.config import settings
+
+        monkeypatch.setattr(settings, "model_catalog_auto_refresh", True)
+
+        loop_task = asyncio.create_task(catalog_mod.catalog_refresh_loop())
+        try:
+            for _ in range(200):
+                if snap._refresh_task is not None:
+                    break
+                await asyncio.sleep(0.01)
+            assert snap._refresh_task is not None
+
+            loop_task.cancel()
+            done, _ = await asyncio.wait({loop_task}, timeout=2)
+            assert loop_task in done and loop_task.cancelled()
+        finally:
+            release.set()
+            loop_task.cancel()
+            try:
+                await loop_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            await snap.stop()
+
+
 def _session(factory):
     return factory()
 
