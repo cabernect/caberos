@@ -9,6 +9,23 @@ Each GitHub release attaches the same desktop artifacts: a macOS Apple Silicon
 and `latest.json` — the manifest the in-app updater polls to discover new
 versions.
 
+## [0.2.9] — 2026-12-14 "Hotfix"
+
+### Added
+
+- Configurable managed-browser idle timeout: Settings → Browser can set how
+  long headless browsers stay alive. The default is now 8 hours
+  (`AGENTOS_BROWSER_IDLE_TIMEOUT_SECONDS`, valid range 60–604800 seconds).
+
+### Fixed
+
+- Manual `/compact` now forwards the adapter's Responses-API routing, so
+  OpenAI Responses models no longer produce empty compaction summaries.
+- Update notifications deep-link to Settings → About instead of falling back
+  to the General settings tab.
+- Dismissing “Update available” no longer suppresses later
+  downloading/installing/restart-ready update prompts.
+
 ## [0.2.8] — 2026-12-11 "Reliable Everyday Automation"
 
 ### Added
@@ -559,7 +576,8 @@ versions.
   mediation, approvals, audit trail, chat UI, channels, and Tauri desktop app
   for macOS.
 
-[Unreleased]: https://github.com/cabernect/caberos/compare/v0.2.8...HEAD
+[Unreleased]: https://github.com/cabernect/caberos/compare/v0.2.9...HEAD
+[0.2.9]: https://github.com/cabernect/caberos/compare/v0.2.8...v0.2.9
 [0.2.8]: https://github.com/cabernect/caberos/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/cabernect/caberos/compare/v0.2.6...v0.2.7
 [0.2.6]: https://github.com/cabernect/caberos/compare/v0.2.5...v0.2.6

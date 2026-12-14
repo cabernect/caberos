@@ -31,6 +31,17 @@ An operating system's job is identity, permissions, resource accounting, mediate
 
 Adding a new integration (Notion, GitHub, Slack) is a new capability, not a new subsystem. The design doesn't change.
 
+## v0.2.9 — Hotfix
+
+*Released 2026-12-14. See the [changelog](CHANGELOG.md).*
+
+- **Update notifications** deep-link to Settings → About, and dismissing
+  “Update available” no longer hides download/install/restart prompts.
+- **Manual `/compact`** uses the same Responses-API routing as run
+  compaction, fixing empty summaries on OpenAI Responses models.
+- **Browser idle timeout** is configurable in Settings → Browser and now
+  defaults to 8 hours for headless managed browsers.
+
 ## v0.2.8 — Reliable Everyday Automation
 
 *Released 2026-12-11 — W5 integrated verification passed. See the
@@ -128,16 +139,16 @@ and [v0.2.1 release plan](docs/plans/v0.2.1-release-plan.md).*
 
 ### Roadmap
 
-- **Current release: v0.2.8** — Reliable Everyday
-  Automation: scheduled-result delivery, channel media and decisions,
-  memory visibility and ledger-reconciled spend. Built on the released
-  v0.2.7 Agent Interaction & Continuity baseline.
+- **Current release: v0.2.9** — Hotfix: update notification deep-links,
+  updater popup dismissal, manual `/compact` Responses routing, and a
+  configurable 8-hour browser idle timeout. Built on the released v0.2.8
+  Reliable Everyday Automation baseline.
 - **Next direction** — workflows/sequence execution remain an uncommitted
   candidate; no workflow engine, automatic sequence runner or delivery
   date.
 - **Release history and boundaries** — see the [changelog](CHANGELOG.md) and
   [product roadmap](docs/PRODUCT.md#roadmap). Remote terminals, realtime voice
-  and agent-authored apps are not part of v0.2.8.
+  and agent-authored apps are not part of v0.2.9.
 
 ## Features
 
@@ -650,11 +661,13 @@ Use the Playwright MCP server for real-browser testing. See `AGENTS.md` for deta
   [plan](docs/plans/v0.2.8-release-plan.md) and
   [evidence](docs/plans/v0.2.8/test_result/) for journeys, failure cases and
   acceptance checks.
+- **v0.2.9 (released)** — hotfix for update notifications/updater prompts,
+  manual `/compact` Responses routing, and configurable browser idle timeout.
 
 ### Earlier Release Highlights
 
 The following records summarize earlier releases; deferred items are not
-promises for v0.2.8.
+promises for v0.2.9.
 
 ### v0.1 (released)
 
