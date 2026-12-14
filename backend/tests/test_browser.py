@@ -901,12 +901,13 @@ async def test_large_extract_stages_to_workspace(tmp_path):
 
 @needs_browser
 async def test_visible_session_survives_idle_reaper(tmp_path, monkeypatch):
-    """A windowed session exists for human takeover — the 120s reaper must
+    """A windowed session exists for human takeover — the idle reaper must
     not kill it mid-MFA. Headless sessions still reap."""
+    import agentos.config as config
     from agentos.browser import registry as reg_mod
     from agentos.browser.registry import BrowserRegistry
 
-    monkeypatch.setattr(reg_mod, "IDLE_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(config.settings, "browser_idle_timeout_seconds", 0)
     monkeypatch.setattr(reg_mod, "REAP_INTERVAL_S", 0.05)
     httpd, url = _serve(tmp_path / "srv")
     reg = BrowserRegistry()

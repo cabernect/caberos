@@ -47,12 +47,21 @@ export function UpdateChecker() {
         message: `v${updater.info.latestVersion} is ready to install.`,
         entity_type: "app",
         entity_id: "caberos",
+        action_path: "/settings?tab=about",
         event_id: `update_available:${updater.info.latestVersion}`,
       })
       .catch(() => {});
   }, [updater.info?.available, updater.info?.latestVersion]);
 
-  if (!updater.info?.available || dismissedVersion === updater.info.latestVersion) return null;
+  // Dismissal only suppresses the "available" prompt — once a download is
+  // in flight or installed, the popup must surface again (the ready state
+  // carries the Restart action and has no dismiss button).
+  if (
+    !updater.info?.available ||
+    (updater.status === "available" &&
+      dismissedVersion === updater.info.latestVersion)
+  )
+    return null;
 
   const handleUpdate = async () => {
     try {

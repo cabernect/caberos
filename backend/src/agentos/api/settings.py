@@ -65,6 +65,57 @@ async def set_hitl_timeout(
     return HitlTimeoutOut(hitl_timeout=settings.hitl_timeout, pinned=False)
 
 
+# --- Browser idle timeout ---------------------------------------------------
+
+
+class BrowserIdleTimeoutOut(BaseModel):
+    browser_idle_timeout_seconds: int
+    pinned: bool
+
+
+class BrowserIdleTimeoutUpdate(BaseModel):
+    browser_idle_timeout_seconds: StrictInt
+
+
+@router.get("/browser-idle-timeout")
+async def get_browser_idle_timeout(
+    operator: Operator = Depends(require_operator),
+) -> BrowserIdleTimeoutOut:
+    from ..config import env_pinned
+
+    return BrowserIdleTimeoutOut(
+        browser_idle_timeout_seconds=settings.browser_idle_timeout_seconds,
+        pinned=env_pinned("browser_idle_timeout_seconds"),
+    )
+
+
+@router.put("/browser-idle-timeout")
+async def set_browser_idle_timeout(
+    req: BrowserIdleTimeoutUpdate,
+    operator: Operator = Depends(require_operator),
+) -> BrowserIdleTimeoutOut:
+    from ..config import env_pinned, persist_setting
+
+    if env_pinned("browser_idle_timeout_seconds"):
+        raise HTTPException(
+            status_code=409,
+            detail="browser_idle_timeout_seconds is pinned by "
+            "AGENTOS_BROWSER_IDLE_TIMEOUT_SECONDS — remove it from the "
+            "environment or .env to manage it here",
+        )
+    if not 60 <= req.browser_idle_timeout_seconds <= 604800:
+        raise HTTPException(
+            status_code=422,
+            detail="browser_idle_timeout_seconds must be a whole number of seconds "
+            "between 60 (1 minute) and 604800 (7 days)",
+        )
+    persist_setting("browser_idle_timeout_seconds", req.browser_idle_timeout_seconds)
+    return BrowserIdleTimeoutOut(
+        browser_idle_timeout_seconds=settings.browser_idle_timeout_seconds,
+        pinned=False,
+    )
+
+
 # --- Network policy --------------------------------------------------------
 
 

@@ -65,16 +65,22 @@ export function BrowserTab() {
   const [privateAllowlist, setPrivateAllowlist] = useState("");
   const [allowlistPinned, setAllowlistPinned] = useState(false);
   const [savingAllowlist, setSavingAllowlist] = useState(false);
+  const [idleTimeoutPinned, setIdleTimeoutPinned] = useState(false);
+  const [idleTimeoutValue, setIdleTimeoutValue] = useState("");
+  const [savingIdleTimeout, setSavingIdleTimeout] = useState(false);
 
   const loadAll = useCallback(async () => {
     try {
-      const [settings, profileList, network] = await Promise.all([
+      const [settings, profileList, network, idle] = await Promise.all([
         api.getBrowserSettings(),
         api.listBrowserProfiles(),
         api.getNetworkSettings(),
+        api.getBrowserIdleTimeout(),
       ]);
       setPrivateAllowlist(network.web_private_allowlist.join("\n"));
       setAllowlistPinned(network.pinned);
+      setIdleTimeoutPinned(idle.pinned);
+      setIdleTimeoutValue(String(idle.browser_idle_timeout_seconds));
       setBinaryOverride(settings.binary_override);
       setOverrideSource(settings.override_source);
       setResolvedBinary(settings.resolved_binary);
@@ -112,6 +118,32 @@ export function BrowserTab() {
       setNotice(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const saveIdleTimeout = async () => {
+    setSavingIdleTimeout(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const seconds = Number(idleTimeoutValue);
+      if (
+        !Number.isSafeInteger(seconds) ||
+        seconds < 60 ||
+        seconds > 604800
+      ) {
+        throw new Error(
+          "Enter a whole number of seconds between 60 (1 minute) and 604800 (7 days)",
+        );
+      }
+      const result = await api.updateBrowserIdleTimeout(seconds);
+      setIdleTimeoutPinned(result.pinned);
+      setIdleTimeoutValue(String(result.browser_idle_timeout_seconds));
+      setNotice("Browser idle timeout saved.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSavingIdleTimeout(false);
     }
   };
 
@@ -572,6 +604,85 @@ export function BrowserTab() {
             browser, passwords, and logins are never touched. Works even if you
             only have Safari.
           </p>
+        </div>
+      </section>
+
+      {/* Browser idle timeout */}
+      <section id="browser-idle-timeout">
+        <h2 className="text-[14px] font-semibold text-[var(--ink)]">
+          Browser idle timeout
+        </h2>
+        <p className="mb-3 mt-0.5 text-[12px] text-[var(--ink-3)]">
+          How long an unused headless browser stays open before CaberOS closes
+          it. Visible takeover browsers are not timed out.
+        </p>
+        <div
+          className="rounded-xl p-5 space-y-3"
+          style={{
+            border: "1px solid var(--border-soft)",
+            background: "var(--surface)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <p className="flex items-center gap-2 text-[13px] font-medium text-[var(--ink)]">
+                Headless idle timeout
+                {idleTimeoutPinned && (
+                  <span
+                    className="rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                    style={{
+                      background: "var(--warning-tint)",
+                      color: "var(--warning)",
+                    }}
+                  >
+                    Pinned by environment
+                  </span>
+                )}
+              </p>
+              <p className="mt-0.5 text-[12px] text-[var(--ink-3)]">
+                Applies to every agent browser on this installation.
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <input
+                type="number"
+                min={60}
+                max={604800}
+                step={1}
+                aria-label="Browser idle timeout (seconds)"
+                value={idleTimeoutValue}
+                disabled={idleTimeoutPinned || savingIdleTimeout}
+                onChange={(e) => setIdleTimeoutValue(e.target.value)}
+                className="w-[110px] rounded-md border px-2 py-1.5 text-center text-[13px] disabled:opacity-50"
+                style={{
+                  borderColor: "var(--border)",
+                  background: "var(--white)",
+                  color: "var(--ink)",
+                }}
+              />
+              <span className="w-14 text-[12px] text-[var(--ink-3)]">
+                seconds
+              </span>
+            </div>
+          </div>
+          {idleTimeoutPinned && (
+            <p className="text-[11px] text-[var(--ink-3)]">
+              Set by <code>AGENTOS_BROWSER_IDLE_TIMEOUT_SECONDS</code> in your
+              environment or <code>.env</code> file — remove it there to change
+              it here.
+            </p>
+          )}
+          <div className="flex items-center justify-end gap-3">
+            <button
+              type="button"
+              onClick={saveIdleTimeout}
+              disabled={idleTimeoutPinned || savingIdleTimeout}
+              className="cursor-pointer rounded-lg px-4 py-1.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
+              style={{ background: "var(--accent)" }}
+            >
+              {savingIdleTimeout ? "Saving…" : "Save"}
+            </button>
+          </div>
         </div>
       </section>
 

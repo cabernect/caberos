@@ -208,6 +208,7 @@ async def compact_session(
         extra_params: dict = {}
         resolved_model: dict = {}
         accounting = None
+        use_responses = False
         if config.model.is_configured:
             try:
                 adapter = await ProviderRegistry(db).for_model(config.model.provider_id)
@@ -218,6 +219,7 @@ async def compact_session(
                 extra_params = info.get("extra_params") or {}
                 resolved_model = info.get("resolved_model") or {}
                 accounting = info.get("accounting")
+                use_responses = bool(info.get("use_responses"))
             except Exception:
                 pass
 
@@ -292,6 +294,7 @@ async def compact_session(
                 base_url=base_url,
                 extra_params=extra_params,
                 force=True,
+                use_responses=use_responses,
                 input_budget=input_budget,
                 resolved_model=resolved_model,
                 accounting=accounting,

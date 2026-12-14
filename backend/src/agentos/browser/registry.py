@@ -19,10 +19,10 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..config import settings
 from .cdp import BrowserSession
 from .runtime import find_browser_binary
 
-IDLE_TIMEOUT_S = 600.0  # session browsers outlive runs — reap after 10 min silent
 REAP_INTERVAL_S = 15.0
 
 
@@ -271,13 +271,14 @@ class BrowserRegistry:
     async def _reap_idle(self) -> None:
         while self._sessions:
             await asyncio.sleep(REAP_INTERVAL_S)
+            timeout_s = float(settings.browser_idle_timeout_seconds)
             async with self._lock:
                 now = time.monotonic()
                 for key, m in list(self._sessions.items()):
                     if m.lock.locked():
                         continue
                     if not m.session.alive() or (
-                        not m.visible and now - m.session.last_activity > IDLE_TIMEOUT_S
+                        not m.visible and now - m.session.last_activity > timeout_s
                     ):
                         await self._close_key(key)
 

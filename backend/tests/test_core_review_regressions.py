@@ -4,6 +4,7 @@ review, exercised against production code paths only (no helper shortcuts).
 
 import json
 import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -586,6 +587,63 @@ async def test_compact_uses_original_pin_reservation(db, tmp_path, monkeypatch):
         assert resp.status_code in (200, 409, 422)
     finally:
         app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_compact_forwards_responses_api_flag(db, tmp_path, monkeypatch):
+    """Manual /compact must use the same Responses-API routing as run
+    compaction — api.openai.com reasoning models return empty chat
+    completions content when the flag is dropped."""
+    _patch_env(monkeypatch, tmp_path)
+    await _agent(db, capabilities=[])
+    session = Session(id=str(uuid.uuid4()), agent_id="reg-test", contact_id="c1")
+    db.add(session)
+    await db.commit()
+
+    class _Adapter:
+        async def get_model_info(self, _model):
+            return {
+                "model_str": "openai/gpt-6-luna",
+                "api_key": "k",
+                "base_url": None,
+                "extra_params": {},
+                "resolved_model": {"context_window_tokens": 32768},
+                "accounting": None,
+                "use_responses": True,
+            }
+
+    monkeypatch.setattr(
+        "agentos.providers.ProviderRegistry.for_model",
+        AsyncMock(return_value=_Adapter()),
+    )
+
+    captured = {}
+
+    async def fake_compact_context(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(
+            compacted=False,
+            original_tokens=1,
+            compacted_tokens=1,
+            head_count=0,
+            middle_count=0,
+            tail_count=0,
+            summary=None,
+            error=None,
+        )
+
+    monkeypatch.setattr("agentos.harness.compaction.compact_context", fake_compact_context)
+
+    from agentos.api.chat import CompactRequest, compact_session
+
+    result = await compact_session(
+        "reg-test",
+        CompactRequest(session_id=session.id),
+        operator=SimpleNamespace(id="op"),
+    )
+
+    assert result["compacted"] is False
+    assert captured["use_responses"] is True
 
 
 @pytest.mark.asyncio

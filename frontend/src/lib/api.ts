@@ -1928,6 +1928,18 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ binary_override: binaryOverride }),
     }),
+  getBrowserIdleTimeout: () =>
+    request<{ browser_idle_timeout_seconds: number; pinned: boolean }>(
+      "/api/settings/browser-idle-timeout",
+    ),
+  updateBrowserIdleTimeout: (seconds: number) =>
+    request<{ browser_idle_timeout_seconds: number; pinned: boolean }>(
+      "/api/settings/browser-idle-timeout",
+      {
+        method: "PUT",
+        body: JSON.stringify({ browser_idle_timeout_seconds: seconds }),
+      },
+    ),
   getNetworkSettings: () =>
     request<{ web_private_allowlist: string[]; pinned: boolean }>(
       "/api/settings/network",

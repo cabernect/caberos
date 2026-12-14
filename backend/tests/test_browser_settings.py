@@ -46,6 +46,7 @@ def settings_overlay(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENTOS_BROWSER_BINARY", raising=False)
     monkeypatch.setattr(config.settings, "db_path", tmp_path / "agentos.db")
     monkeypatch.setattr(config.settings, "browser_binary", "")
+    monkeypatch.setattr(config.settings, "browser_idle_timeout_seconds", 28800)
     monkeypatch.setattr(config, "env_pinned", lambda key: False)
     return tmp_path
 
@@ -223,3 +224,71 @@ async def test_hitl_timeout_get_reports_pinned(client, settings_overlay, monkeyp
     resp = await client.get("/api/settings/hitl-timeout")
     assert resp.status_code == 200
     assert resp.json() == {"hitl_timeout": 42, "pinned": True}
+
+
+# --- Browser idle timeout ---------------------------------------------------
+# Same seam: PUT /api/settings/browser-idle-timeout persists via
+# app-settings.json, env pins still win, and out-of-range values are refused.
+
+
+async def test_browser_idle_timeout_persists_across_overlay(client, settings_overlay, monkeypatch):
+    import agentos.config as config
+
+    monkeypatch.setattr(config.settings, "browser_idle_timeout_seconds", 600)
+
+    resp = await client.put(
+        "/api/settings/browser-idle-timeout",
+        json={"browser_idle_timeout_seconds": 28800},
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"browser_idle_timeout_seconds": 28800, "pinned": False}
+    assert config.settings.browser_idle_timeout_seconds == 28800
+
+    saved = json.loads((settings_overlay / "app-settings.json").read_text())
+    assert saved["browser_idle_timeout_seconds"] == 28800
+
+    # Restart: overlay re-applies over the field default.
+    config.settings.browser_idle_timeout_seconds = 600
+    config._apply_persisted_overrides()
+    assert config.settings.browser_idle_timeout_seconds == 28800
+
+    resp = await client.get("/api/settings/browser-idle-timeout")
+    assert resp.status_code == 200
+    assert resp.json()["browser_idle_timeout_seconds"] == 28800
+
+
+async def test_browser_idle_timeout_rejects_out_of_range(client, settings_overlay, monkeypatch):
+    import agentos.config as config
+
+    monkeypatch.setattr(config.settings, "browser_idle_timeout_seconds", 600)
+    for bad in (-1, 59, 604801, 1.5, "soon", True):
+        resp = await client.put(
+            "/api/settings/browser-idle-timeout",
+            json={"browser_idle_timeout_seconds": bad},
+        )
+        assert resp.status_code == 422, f"{bad!r} -> {resp.status_code}"
+    assert config.settings.browser_idle_timeout_seconds == 600
+
+
+async def test_browser_idle_timeout_put_refused_when_env_pinned(
+    client, settings_overlay, monkeypatch
+):
+    import agentos.config as config
+
+    monkeypatch.setattr(config, "env_pinned", lambda key: True)
+    resp = await client.put(
+        "/api/settings/browser-idle-timeout",
+        json={"browser_idle_timeout_seconds": 28800},
+    )
+    assert resp.status_code == 409
+    assert "AGENTOS_BROWSER_IDLE_TIMEOUT_SECONDS" in resp.json()["detail"]
+
+
+async def test_browser_idle_timeout_get_reports_pinned(client, settings_overlay, monkeypatch):
+    import agentos.config as config
+
+    monkeypatch.setattr(config.settings, "browser_idle_timeout_seconds", 3600)
+    monkeypatch.setattr(config, "env_pinned", lambda key: key == "browser_idle_timeout_seconds")
+    resp = await client.get("/api/settings/browser-idle-timeout")
+    assert resp.status_code == 200
+    assert resp.json() == {"browser_idle_timeout_seconds": 3600, "pinned": True}

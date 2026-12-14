@@ -95,8 +95,9 @@ Các run trong cùng cuộc hội thoại dùng chung một managed browser. Đ�
 trang hiện tại, dùng `browser_observe` rồi `browser_act`; `browser_open` điều
 hướng tab và có thể làm mất trạng thái trang. Stop dừng agent nhưng giữ browser.
 `browser_close`, đóng cuộc hội thoại thành công hoặc tắt app sẽ đóng browser.
-Browser headless hết hạn sau mười phút không hoạt động; browser hiển thị vẫn mở
-để người dùng tiếp quản. Run không có cuộc hội thoại vẫn dùng browser riêng.
+Browser headless hết hạn sau thời gian chờ cấu hình (mặc định 8 giờ);
+browser hiển thị vẫn mở để người dùng tiếp quản. Run không có cuộc hội thoại
+vẫn dùng browser riêng.
 
 Named profile lưu cookie trên đĩa, không giữ tab hay trạng thái trang qua lần
 khởi động lại app. Mỗi named profile chỉ được một cuộc hội thoại sử dụng tại

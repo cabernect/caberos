@@ -102,9 +102,9 @@ Browser tools share one managed browser across runs in the same conversation.
 For a follow-up on the current page, use `browser_observe` then `browser_act`;
 `browser_open` navigates the tab and can reset page state. Stop halts agent work
 but preserves the conversation browser. `browser_close`, successful conversation
-closure, or app shutdown closes it. Headless browsers expire after ten idle
-minutes; visible browsers remain open for human takeover. Runs without a
-conversation keep run-scoped isolation.
+closure, or app shutdown closes it. Headless browsers expire after the
+configured idle timeout (8 hours by default); visible browsers remain open for
+human takeover. Runs without a conversation keep run-scoped isolation.
 
 Named profiles retain cookies on disk, not live tabs or page state across app
 restarts. Only one conversation can use a named profile at a time.
