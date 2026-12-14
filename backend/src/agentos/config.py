@@ -94,6 +94,10 @@ class Settings(BaseSettings):
     # Set via AGENTOS_BROWSER_BINARY in .env or the env, or persisted via
     # PUT /api/settings/browser (env wins over the persisted value).
     browser_binary: str = ""
+    # Idle headless browser reaper — seconds before an unused managed browser
+    # is closed. Visible takeover sessions are exempt. Set via
+    # AGENTOS_BROWSER_IDLE_TIMEOUT_SECONDS or PUT /api/settings/browser-idle-timeout.
+    browser_idle_timeout_seconds: int = Field(default=28800, ge=60, le=604800)  # 8 hours
     # Explicit runtime binary overrides — env-only for now
     # (AGENTOS_RUNTIME_BINARY_OVERRIDES as a JSON dict of command→path).
     runtime_binary_overrides: dict[str, str] = {}
@@ -174,6 +178,7 @@ def _apply_persisted_overrides() -> None:
     }
     for key in (
         "browser_binary",
+        "browser_idle_timeout_seconds",
         "model_catalog_auto_refresh",
         "web_private_allowlist",
         "hitl_timeout",
@@ -199,6 +204,12 @@ def _apply_persisted_overrides() -> None:
             # Same contract as PUT /api/settings/hitl-timeout: seconds,
             # 0 = wait forever, capped at 24h. Malformed values are
             # ignored rather than applied.
+            continue
+        if key == "browser_idle_timeout_seconds" and not (
+            isinstance(value, int) and not isinstance(value, bool) and 60 <= value <= 604800
+        ):
+            # Same contract as PUT /api/settings/browser-idle-timeout:
+            # seconds, 1 minute to 7 days. Malformed values are ignored.
             continue
         setattr(settings, key, value)
 
