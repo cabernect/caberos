@@ -9,6 +9,7 @@ ordering exactly, since catalog order is observable.
 """
 
 from . import (
+    agentbuilder,
     artifacts,
     browser,
     channel,
@@ -38,3 +39,4 @@ def register_builtin_capabilities() -> None:
     media.register()
     schedule.register()
     channel.register()
+    agentbuilder.register()

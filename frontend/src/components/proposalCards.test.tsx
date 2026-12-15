@@ -46,6 +46,43 @@ describe("ApprovalProposalBody", () => {
     expect(screen.getByText("rev 2")).toBeInTheDocument();
   });
 
+  it("renders the normalized agent config for creation review", () => {
+    render(
+      <ApprovalProposalBody
+        capability="agent_create"
+        args={{
+          proposal: {
+            config: {
+              id: "researcher",
+              name: "Researcher",
+              model: { provider_id: "prov-1", name: "gpt-test" },
+              task: "Research things thoroughly",
+              workspace: "",
+              sandbox_mode: "strict",
+              capabilities: [
+                { name: "read_file", require_approval: false },
+                { name: "terminal", require_approval: true },
+              ],
+              limits: { max_turns_per_run: 200, max_cost_per_run: 1.0 },
+            },
+            skills: ["agent-creation"],
+            warnings: ["Standard mode, strict sandbox and explicit grants are fixed."],
+          },
+          idempotency_key: "k1",
+        }}
+      />,
+    );
+    expect(screen.getByText("Researcher")).toBeInTheDocument();
+    expect(screen.getByText("researcher")).toBeInTheDocument();
+    expect(screen.getByText("gpt-test")).toBeInTheDocument();
+    expect(screen.getByText("read_file")).toBeInTheDocument();
+    expect(screen.getByText("terminal")).toBeInTheDocument();
+    expect(screen.getByText(/1 need approval per call/)).toBeInTheDocument();
+    expect(screen.getByText("agent-creation")).toBeInTheDocument();
+    expect(screen.getByText(/strict sandbox and explicit grants/)).toBeInTheDocument();
+    expect(screen.getByText("managed workspace")).toBeInTheDocument();
+  });
+
   it("falls back to the raw detail for capabilities without a proposal body", () => {
     render(
       <ApprovalProposalBody capability="terminal" args={{ command: "ls" }} detail="ls -la" />,

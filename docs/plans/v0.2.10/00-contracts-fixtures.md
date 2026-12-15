@@ -4,17 +4,41 @@ Status: planned. Owns implementation readiness, not product acceptance.
 
 ## Tasks
 
-- [ ] W0.1 Fetch latest main; record SHA/tag and dirty changes. PR #130's
+- [x] W0.1 Fetch latest main; record SHA/tag and dirty changes. PR #130's
   updater fixes and PR #131's shutdown fix are already in released v0.2.9.
   Reconcile subsequent changes rather than duplicating released work.
   Record a source map with actual symbols, transaction owners and test seams.
-- [ ] W0.2 Trace builder defaults, seed-once behavior, manual/YAML creation,
+
+  Done on `feat/agent-builder-w0-w1` branched from origin/main `7540027`
+  (v0.2.9). No unreleased upstream work duplicated.
+- [x] W0.2 Trace builder defaults, seed-once behavior, manual/YAML creation,
   agent versioning, skill assignments, mediation and schedule proposal receipts.
   Set concrete discovery/proposal/create interfaces, proposal expiry, mutation
   identity and required approval behavior in Standard/YOLO (D01-D02).
   Compare AgentBuilder's template and creation guidance with canonical current
   config/creation defaults. Record outdated fields/examples, intentional
   builder-specific overrides and the governed skill assignment/upgrade path.
+
+  Audit findings, now implemented in W1:
+  - `agent_service.create_agent` committed internally with no skill
+    assignments or receipt — split into `add_new_agent_rows` (flush-only)
+    + committing callers so creation is one transaction.
+  - Schedule proposal discipline (`schedule_propose`/payload hash/
+    `ScheduleMutation` dedup) is the exact template; agent creation reuses
+    it with `agent_discover`/`agent_propose`/`agent_create`, a 30-minute
+    expiry pinned inside the hash, and an `AgentCreation` receipt table
+    unique on (creator, idempotency_key).
+  - Mediation: `capabilities=None` never grants the trio (added to
+    `_OPT_IN_CAPABILITY_NAMES`); `agent_create` is mediator-forced to
+    operator review — yolo, channel auto-approve, session allowlists and
+    grant flags cannot weaken it — and is denied for channel sessions,
+    sub-agents and scheduled/heartbeat/reflection triggers.
+  - The old default builder taught YAML-copy creation with
+    `max_cost_per_run: 200` and omitted-as-all grants; the refreshed
+    template uses explicit grants, current defaults and the
+    discover/propose/create flow. Existing builders upgrade through the
+    reviewed template-update path (`builder_template.py` + API + settings
+    banner), never a silent seed overwrite.
 - [ ] W0.3 Trace channel registry startup/reload/shutdown, API secret handling,
   platform-specific modes, run admission, contact/session resolution, decisions,
   selected-file and scheduled delivery. Document current assumptions shared by

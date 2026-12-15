@@ -56,6 +56,12 @@ from .protocol import ExecutionRestrictions, SyscallResult, ToolCall
 _SCHEDULE_MUTATION_CAPS = frozenset({"schedule_create", "schedule_update"})
 _SCHEDULE_DENIED_TRIGGERS = frozenset({"schedule", "heartbeat", "reflection"})
 
+# v0.2.10 W1/D01: agent creation is dashboard-operator only, and the
+# exact-proposal confirmation can never be bypassed — not by yolo mode,
+# not by a channel auto-approve policy, not by a session allowlist.
+# Channel/scheduled/delegated runs are denied outright below.
+_AGENT_CREATION_CAPS = frozenset({"agent_create"})
+
 
 class _SessionWriteLock:
     """asyncio.Lock wrapper that also bounds the session's write transaction.
@@ -231,6 +237,27 @@ class SyscallHandler:
                 gate_reason="schedule_scope_guard",
             )
 
+        # D01: creation is dashboard-operator only. A channel participant,
+        # scheduled run or delegated sub-agent must never provision agents —
+        # the group-chat authority problem applies doubly to control-plane
+        # mutations.
+        if call.name in _AGENT_CREATION_CAPS and (
+            is_sub_agent
+            or trigger in _SCHEDULE_DENIED_TRIGGERS
+            or getattr(session, "channel", None)
+        ):
+            await _arrive(False)
+            return await self._deny(
+                run_id,
+                call,
+                agent_config,
+                "agent creation requires an operator dashboard conversation, "
+                "not a channel, scheduled or delegated run",
+                start,
+                sub_agent_id,
+                gate_reason="creation_scope_guard",
+            )
+
         # 2b. Tool binding (W5) — resolved once at admission, before any
         # approval wait, so the approved destination is the one executed.
         # An unconfigured model-backed tool fails here rather than
@@ -288,6 +315,11 @@ class SyscallHandler:
         # None (all tools), which carries require_approval itself.
         grant = _grant_for(agent_config, call.name, server_id)
         needs_approval = grant.require_approval if grant else cap.require_approval
+        # D01: exact-proposal creation confirmation is unconditional — a
+        # grant flag cannot weaken it, and the bypasses below never apply.
+        force_operator_review = call.name in _AGENT_CREATION_CAPS
+        if force_operator_review:
+            needs_approval = True
         # W3.8: policy provenance recorded on the audit row — which gate
         # path authorized or denied this call. None = no gate applied.
         gate_reason: str | None = None
@@ -304,10 +336,42 @@ class SyscallHandler:
         # Approval bypass — this agent's own yolo_mode. agent_config is
         # always the parent AgentConfig, so the flag also covers the
         # agent's sub-agent calls.
-        if needs_approval and not getattr(agent_config, "yolo_mode", False):
+        if needs_approval and (
+            force_operator_review or not getattr(agent_config, "yolo_mode", False)
+        ):
+            if force_operator_review:
+                # Creation always lands here: no channel policy (channels are
+                # denied upstream), no session allowlist, no yolo. The
+                # operator confirms the exact proposal every time. Scripted
+                # test runs stay headless like every other capability.
+                if getattr(self, "_is_test_run", False):
+                    gate_reason = "test_run"
+                else:
+                    gate_reason = "operator_review"
+                    approval_result = await self._await_approval(
+                        call=call,
+                        run_id=run_id,
+                        agent_config=agent_config,
+                        session_id=session.id,
+                        event_emitter=event_emitter,
+                        approval_batch=approval_batch,
+                        sub_agent_id=sub_agent_id,
+                        gate_reason=gate_reason,
+                    )
+                    if approval_result != "approved":
+                        await _arrive(False)
+                        return await self._deny_decision(
+                            run_id,
+                            call,
+                            agent_config,
+                            approval_result,
+                            start,
+                            sub_agent_id,
+                            gate_reason=gate_reason,
+                        )
             # External channel sessions use a configurable approval policy
             # (v0.1.3: replaces the hardcoded channel bypass).
-            if getattr(session, "channel", None):
+            elif getattr(session, "channel", None):
                 policy = getattr(self, "_channel_approval_policy", None)
                 if policy is None:
                     # Look up the policy from the channel config in the DB
@@ -535,6 +599,14 @@ class SyscallHandler:
             extra_kwargs["db_lock"] = getattr(self, "_db_lock", None)
             extra_kwargs["session_channel"] = getattr(session, "channel", None)
             extra_kwargs["trigger"] = trigger
+
+        # Builder tools (v0.2.10 W1): DB + creator scope + run provenance.
+        if call.name in ("agent_discover", "agent_propose", "agent_create"):
+            extra_kwargs["db"] = self.db
+            extra_kwargs["agent_id"] = agent_config.id
+            extra_kwargs["agent_config"] = agent_config
+            extra_kwargs["run_id"] = run_id
+            extra_kwargs["db_lock"] = getattr(self, "_db_lock", None)
 
         # Artifact tools: DB + provenance (run/message linkage on revisions).
         if call.name.startswith(("artifact_", "media_", "image_")):

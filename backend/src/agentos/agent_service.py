@@ -20,25 +20,36 @@ def _json_to_config(json_str: str) -> AgentConfig:
     return AgentConfig.from_dict(json.loads(json_str))
 
 
+async def add_new_agent_rows(db: AsyncSession, config: AgentConfig) -> Agent:
+    """Flush agent + first-version rows WITHOUT committing.
+
+    Shared by create_agent (which commits) and the reviewed builder-creation
+    tool, which adds skill assignments and a receipt in the same transaction
+    before committing once.
+    """
+    agent = Agent(id=config.id, name=config.name, enabled=True)
+    db.add(agent)
+    await db.flush()
+
+    version = AgentVersion(
+        agent_id=config.id,
+        version_number=1,
+        config=_config_to_json(config),
+        is_active=True,
+    )
+    db.add(version)
+    await db.flush()
+
+    agent.active_version_id = version.id
+    await db.flush()
+    return agent
+
+
 async def create_agent(db: AsyncSession, config: AgentConfig) -> Agent:
     """Create a new agent with its first version."""
 
     async def _create_once() -> Agent:
-        agent = Agent(id=config.id, name=config.name, enabled=True)
-        db.add(agent)
-        await db.flush()
-
-        version = AgentVersion(
-            agent_id=config.id,
-            version_number=1,
-            config=_config_to_json(config),
-            is_active=True,
-        )
-        db.add(version)
-        await db.flush()
-
-        agent.active_version_id = version.id
-        await db.flush()
+        agent = await add_new_agent_rows(db, config)
         await db.commit()
         return agent
 

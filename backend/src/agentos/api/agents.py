@@ -316,6 +316,59 @@ async def create_agent_route(
     return {"id": agent.id, "name": agent.name, "enabled": agent.enabled}
 
 
+# --- Default-builder template upgrade (v0.2.10 W1.7) ---
+
+
+@router.get("/{agent_id}/template-update")
+async def get_template_update(
+    agent_id: str,
+    operator: Operator = Depends(require_operator),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """What the shipped agent-builder template would change. 404 for other
+    agents — only the default builder has a governed template."""
+    if agent_id != "agent-builder":
+        raise HTTPException(status_code=404, detail="No governed template for this agent")
+    config = await get_active_config(db, agent_id)
+    if config is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    from ..builder_template import template_update_status
+
+    return template_update_status(config)
+
+
+class TemplateUpdateRequest(BaseModel):
+    refresh_instructions: bool = False
+
+
+@router.post("/{agent_id}/template-update")
+async def apply_template_update_route(
+    agent_id: str,
+    req: TemplateUpdateRequest,
+    operator: Operator = Depends(require_operator),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Apply the shipped template's missing grants as a new version.
+
+    Customized identity, model, workspace and existing grants are preserved;
+    refresh_instructions=true additionally replaces soul/persona/task with
+    the shipped text. A no-op apply still succeeds without writing a version.
+    """
+    if agent_id != "agent-builder":
+        raise HTTPException(status_code=404, detail="No governed template for this agent")
+    config = await get_active_config(db, agent_id)
+    if config is None:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    from ..builder_template import apply_template_update, template_update_status
+
+    status = template_update_status(config)
+    if not status["available"]:
+        return {"id": agent_id, "changed": False}
+    updated = apply_template_update(config, refresh_instructions=req.refresh_instructions)
+    version = await save_agent(db, updated)
+    return {"id": agent_id, "changed": True, "version": version.version_number}
+
+
 @router.put("/{agent_id}")
 async def update_agent_route(
     agent_id: str,

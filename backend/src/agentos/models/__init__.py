@@ -1,6 +1,7 @@
 """SQLAlchemy models package — import all models to register them with Base.metadata."""
 
 from .agent import Agent, AgentVersion
+from .agent_creation import AgentCreation
 from .approval import ApprovalRequest
 from .artifact import Artifact, ArtifactRevision
 from .audit import AuditRecord
@@ -52,6 +53,7 @@ __all__ = [
     "BrowserProfile",
     "Agent",
     "AgentVersion",
+    "AgentCreation",
     "Artifact",
     "ArtifactRevision",
     "Capability",

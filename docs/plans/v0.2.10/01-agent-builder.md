@@ -1,6 +1,18 @@
 # W1 - Agent Builder: Reviewed Creation
 
-Status: planned. Depends on W0; contracts D01-D02. Owns A01-A05.
+Status: implementation in progress on `feat/agent-builder-w0-w1`. W1.1-W1.7
+and W1.9 are implemented and unit-tested (2264 backend tests green); W1.8's
+browser-verified journey and live example remain open, so A01-A05 stay
+Planned in the matrix. Depends on W0; contracts D01-D02. Owns A01-A05.
+
+Implemented shape: `capabilities/tools/agent_builder.py` (discover/propose/
+create), `builtin/agentbuilder.py` registration, opt-in enforcement in
+`catalog.py`, forced operator review in `syscall/mediator.py`,
+`AgentCreation` receipt table, `agent_service.add_new_agent_rows` shared
+transaction core, `builder_template.py` upgrade path with API +
+SettingsOverlay banner, `agent_create` approval card in
+`proposalCards.tsx`, the `agent-creation` governed skill and the refreshed
+`defaults/agent-builder.yaml`.
 
 ## Outcome
 
@@ -12,29 +24,29 @@ for installed builders rather than a fresh-install-only template change.
 
 ## Tasks
 
-- [ ] W1.1 Add narrowly scoped mediated metadata discovery for configured
+- [x] W1.1 Add narrowly scoped mediated metadata discovery for configured
   provider/model offerings, allowed capability metadata and assignable skills.
   Reuse catalog/skills resolution; return no secrets or unneeded private data.
   Distinguish builder execution grants from target-agent proposal choices.
-- [ ] W1.2 Implement proposal normalization and validation against AgentConfig.
+- [x] W1.2 Implement proposal normalization and validation against AgentConfig.
   Include explicit tool grants and approval flags, model reference, identity,
   limits, strict sandbox/Standard mode, selected skills and validated workspace.
   Reject unknown capabilities, recursive creation grants and unavailable
   resources. Return structured warnings, expiry and payload identity.
-- [ ] W1.3 Present a structured dashboard review using the existing decision
+- [x] W1.3 Present a structured dashboard review using the existing decision
   lifecycle. Render the actual normalized config, permission effects and
   resolved defaults, not an LLM summary. Require affirmative confirmation
   under YOLO too; rejection/expiry/Stop/restart creates nothing.
-- [ ] W1.4 Implement the explicitly granted creation capability. Revalidate
+- [x] W1.4 Implement the explicitly granted creation capability. Revalidate
   the exact approved proposal and current resource availability at execution.
   Make agent/version/skill assignments/receipt one transaction by minimally
   adjusting agent-service transaction ownership; preserve existing API callers.
   Ensure duplicate and concurrent execution returns one committed result.
-- [ ] W1.5 Return a source-backed receipt and agent/settings/chat links.
+- [x] W1.5 Return a source-backed receipt and agent/settings/chat links.
   Distinguish created from successfully tested. Handle duplicate target IDs,
   expired proposals, unavailable models and post-approval skill changes with
   actionable errors, never a silent alternate configuration.
-- [ ] W1.6 Add an agent-creation skill to the governed built-in library and
+- [x] W1.6 Add an agent-creation skill to the governed built-in library and
   improve AgentBuilder's instructions to discover rather than guess; explicitly
   explain omitted grants versus `[]`. Use existing skill menus/loading.
   Keep the skill distinct from the existing skill-creation procedure.
@@ -43,7 +55,7 @@ for installed builders rather than a fresh-install-only template change.
   model/catalog resolution, limits, memory, compaction and sandbox behavior.
   Assign/load the skill for AgentBuilder through existing governed mechanisms;
   a skill file shipped on disk alone does not complete the integration.
-- [ ] W1.7 Provide operator-visible upgrade/setup for existing AgentBuilder
+- [x] W1.7 Provide operator-visible upgrade/setup for existing AgentBuilder
   instances. Seed changes alone do not update existing agents. Preserve
   customized identity, provider and grants; show a diff/consent path before
   adding creation authority. Do not grant new control-plane tools through
@@ -56,7 +68,7 @@ for installed builders rather than a fresh-install-only template change.
 - [ ] W1.8 Verify the full dashboard journey with a fake model, then an
   operator-approved live example if available; cover manual form/YAML regression.
   Update EN/VI agent-creation documentation and migration guidance.
-- [ ] W1.9 Refresh `defaults/agent-builder.yaml` and its prompt/examples
+- [x] W1.9 Refresh `defaults/agent-builder.yaml` and its prompt/examples
   against the current `AgentConfig` schema and canonical creation defaults
   at implementation time; record the reviewed baseline. Cover model/reasoning
   and context settings, limits, memory, compaction, heartbeat, sandbox/autonomy

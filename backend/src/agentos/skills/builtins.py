@@ -19,6 +19,7 @@ from pathlib import Path
 # deleted once the pin clears.
 BUILTIN_SKILLS: frozenset[str] = frozenset(
     {
+        "agent-creation",
         "browser-workflows",
         "doc-coauthoring",
         "frontend-design",

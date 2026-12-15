@@ -356,10 +356,15 @@ async def lifespan(app: FastAPI):
     register_builtin_capabilities()
     await init_db()
     # Seed default operator if none exists
-    from .seed import seed_default_agents, seed_operator_if_needed
+    from .seed import (
+        notify_builder_template_update,
+        seed_default_agents,
+        seed_operator_if_needed,
+    )
 
     await seed_operator_if_needed()
     await seed_default_agents()
+    await notify_builder_template_update()
 
     # Clean up runs stuck in "running" from a previous server crash.
     # Without this, the contact lock would block future runs for that contact.
