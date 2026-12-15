@@ -10,6 +10,7 @@ CaberOS is an open-source, local-first AI Agent Operating System. It hosts perso
 **Desktop shell:** Tauri 2 (Rust) — `frontend/src-tauri/`
 **Container:** Docker + docker-compose — `backend/Dockerfile`, `frontend/Dockerfile`, `docker-compose.yml`
 **Current line:** v0.2.9 "Hotfix" is released (tag `v0.2.9`, 2026-12-14): update notifications deep-link to Settings > About, updater popup dismissal no longer hides download/install/restart states, manual `/compact` forwards Responses-API routing, and headless browser idle timeout is configurable via Settings/env (default 8h). See `CHANGELOG.md`.
+**Next planned:** v0.2.10 "Agent Builder, Connected Conversations & Computer Use" (working title): reviewed mediated agent creation, Discord Gateway, Slack Socket Mode, updater UX, bounded session-close retries, image/media-inclusive run budgets, workspace drag-to-chat and accessibility-first computer-use tools plus a governed skill. All W0-W8 tasks and acceptance checks are planned, not implemented or verified; see `docs/plans/v0.2.10-release-plan.md` and `docs/plans/v0.2.10/`. Desktop platform support requires an explicit W0 decision. No new autonomy modes; video/meeting analysis, workflows and remote execution remain deferred.
 **Previous release:** v0.2.8 "Reliable Everyday Automation" (2026-12-11): scheduled-result delivery, channel media both ways (Telegram/Discord/Zalo Bot/Zalo OA), text-based HITL decisions on text channels, memory visibility, and ledger-reconciled spend/trace accounting. Discord inbound is webhook/interaction-only — regular chat needs a gateway WebSocket that is not implemented. See `docs/plans/v0.2.8/` for specs and `test_result/` for evidence.
 See `docs/plans/v0.2.2-release-plan.md` and `docs/plans/v0.2.2/README.md`.
 PPTX/DOCX/XLSX creation/editing, HTML presentations, revision-bound rendering,
@@ -33,6 +34,7 @@ proposal-review/approval pipeline are removed/deferred, not current W2 gates.
 - `docs/plans/` — v0.1 plans (00–15); `docs/plans/v0.2/` — v0.2 workstream specs (00–15) with `test_plan/` and `test_result/` records.
 - `docs/plans/v0.2-release-plan.md` — release boundary, invariants, and deferred items.
 - `docs/plans/v0.2.1-release-plan.md` — v0.2.1 scope; workstreams and evidence live under `docs/plans/v0.2.1/`.
+- `docs/plans/v0.2.10-release-plan.md` — next planned release; `docs/plans/v0.2.10/` holds W0-W8 details, shared contracts and the all-planned acceptance matrix. These are not shipped capabilities.
 - `docs/plans/v0.2.8-release-plan.md` — release direction, detailed examples, delivery/decision/memory contracts and acceptance checks.
 - `docs/plans/v0.2.8/README.md` — work breakdown W0-W6, shared contracts and evidence matrix; `test_result/` holds the W5 verification records.
 - `docs/plans/v0.2.7-release-plan.md` — historical interaction direction and acceptance gates; consult code and evidence for implemented behavior.
@@ -279,3 +281,16 @@ Latest local v0.2.1 backend gate: 1,771 passed, 4 skipped. The four skipped case
 - **Gateway supervisor (desktop):** PyInstaller gateway on `127.0.0.1:51718`, own process group, logs at `~/Library/Application Support/com.caberos.desktop/logs/gateway.log`. Desktop auth = bearer token (not cookies).
 - **Auth:** `auth.py` accepts session cookie OR `Authorization: Bearer` (desktop).
 - **Env vars:** `AGENTOS_` prefix — see `config.py`; key ones: `AGENTOS_DATABASE_URL` (Postgres opt-in), `AGENTOS_DB_PATH`, `AGENTOS_HITL_TIMEOUT`, `AGENTOS_BROWSER_IDLE_TIMEOUT_SECONDS`, `AGENTOS_SANDBOX_TIMEOUT`, `AGENTOS_MODEL_REQUEST_TIMEOUT`, `AGENTOS_MODEL_STREAM_IDLE_TIMEOUT`.
+
+<!-- CODEGRAPH_START -->
+## CodeGraph
+
+In repositories indexed by CodeGraph (a `.codegraph/` directory exists at the repo root), reach for it BEFORE grep/find or reading files when you need to understand or locate code:
+
+- **MCP tool** (when available): `codegraph_codegraph_explore` answers most code questions in one call — the relevant symbols' verbatim source plus the call paths between them, including dynamic-dispatch hops grep can't follow. Name a file or symbol in the query to read its current line-numbered source. If it's listed but deferred, load it by name via tool search.
+- **Shell** (always works): `codegraph explore "<symbol names or question>"` prints the same output.
+
+If there is no `.codegraph/` directory, skip CodeGraph entirely — indexing is the user's decision.
+
+OpenCode puts the MCP server's key in front of each tool's name, so it lists this tool as `codegraph_codegraph_explore` where other agents list `codegraph_explore`; if the server is registered under another key, that key replaces the first `codegraph_`.
+<!-- CODEGRAPH_END -->

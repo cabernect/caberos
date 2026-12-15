@@ -4,25 +4,27 @@ This folder contains the original CaberOS v0.1 implementation plans, derived fro
 
 ## Active release plan
 
-The next planned release is **v0.2.7 - Agent Interaction & Continuity**.
-The [release plan](v0.2.7-release-plan.md) records the approved direction,
-proposed user journeys and acceptance scenarios. Detailed
-[W0-W6 workstream specs](v0.2.7/README.md),
-[shared contracts](v0.2.7/contracts.md) and the
-[acceptance matrix](v0.2.7/acceptance-matrix.md) define implementation and
-evidence. The
-[interaction audit](v0.2.7-interaction-audit.md) distinguishes source-observed
-behavior from the existing uncommitted memory refactor and proposed changes.
-Workflows were an earlier planning candidate, not a delivery commitment;
-the current direction prioritizes interaction and continuity, conversational
-scheduling over the existing scheduler, and review of the memory refactor.
-Persistent agent creation and workflow execution remain outside v0.2.7.
+The next planned release is **v0.2.10 - Agent Builder, Connected Conversations
+& Computer Use** (working title). The [release plan](v0.2.10-release-plan.md),
+[W0-W8 workstreams](v0.2.10/README.md), [shared contracts](v0.2.10/contracts.md)
+and [acceptance matrix](v0.2.10/acceptance-matrix.md) cover reviewed agent
+creation, Discord Gateway, Slack Socket Mode, bounded reliability fixes,
+workspace drag-to-chat and accessibility-first computer-use tools plus a
+governed skill. Desktop platform support must be agreed before implementation.
+All work is planned; writing these documents changes no product versions
+and is not implementation or verification evidence.
 
-The latest published release is **v0.2.6 - Agent Rooms & Collaboration** at
-`ee1fc2d`. Its [scope](v0.2.6-release-plan.md),
-[workstreams](v0.2.6/README.md) and
-[acceptance matrix](v0.2.6/acceptance-matrix.md) remain historical references.
-Planning v0.2.7 does not change product versions or publish a release.
+The current released baseline is **v0.2.9 - Hotfix** at `7540027`
+(2026-12-14). The previous feature release **v0.2.8 - Reliable Everyday
+Automation** at `d675c01` keeps its [scope](v0.2.8-release-plan.md),
+[workstreams](v0.2.8/README.md) and [evidence](v0.2.8/test_result/) as
+historical references; use the evidence records and code rather than stale
+planning checkboxes to establish shipped behavior.
+
+v0.2.7 [interaction plans](v0.2.7/README.md) and the
+[interaction audit](v0.2.7-interaction-audit.md), and v0.2.6
+[room plans](v0.2.6/README.md) remain available for design history.
+Workflows, video/media analysis and remote execution remain deferred.
 
 ## Earlier release plans
 
