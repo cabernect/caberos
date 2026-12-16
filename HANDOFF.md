@@ -1,12 +1,13 @@
 # HANDOFF - v0.2.10 W2 channel foundation
 
-Branch: `feat/channels-w2`; commit `7d1980d` contains the W2.1/W2.3/W2.4/W2.5
-implementation slices. The current uncommitted tree adds the W2.6
-thread-aware decision/access-selection slice.
+Branch: `feat/channels-w2`. W2.1/W2.3-W2.7 are implemented; W2.7 is the
+HEAD slice once this tree is committed (use `git log --oneline -3` for exact
+hashes). W2.8 is next.
 Plan spec: `docs/plans/v0.2.10/02-channel-foundation.md`.
 Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`,
-`docs/plans/v0.2.10/test_result/2026-12-16-w2.5-progress.md` and
-`docs/plans/v0.2.10/test_result/2026-12-16-w2.6-progress.md`.
+`docs/plans/v0.2.10/test_result/2026-12-16-w2.5-progress.md`,
+`docs/plans/v0.2.10/test_result/2026-12-16-w2.6-progress.md` and
+`docs/plans/v0.2.10/test_result/2026-12-16-w2.7-progress.md`.
 Start a session with: "Continue v0.2.10 W2 on branch feat/channels-w2 -
 read HANDOFF.md first, use ponytail."
 Repo rule: **ask before committing or pushing**. Do not commit merely because
@@ -122,7 +123,7 @@ the tree is green.
   remove controls, platform-specific mode radios and honest W3/W4 transport
   guidance.
 
-## Done in the current uncommitted tree — W2.6
+## Done in commit `a291a77` — W2.6
 
 ### Thread-scoped deterministic decisions
 
@@ -164,7 +165,35 @@ the tree is green.
   or same-thread decision scope, group participant authority and actor audit
   limits. `docs/TECHNICAL.md` records the resolver contract.
 
+## Done in the W2.7 HEAD slice
+
+- Scheduler `result_destination` accepts bounded optional `reply_address`
+  metadata (`chat_id`, `thread_id`, `reply_to_message_id`). The native
+  destination `chat_id` remains authoritative; composite conversation keys are
+  rejected instead of being treated as adapter chat IDs.
+- Scheduled text delivery passes the pinned reply address to adapters.
+  Existing destinations without reply metadata remain channel-level; nothing
+  infers or migrates them into threads.
+- Slack scheduled delivery requires an explicitly allow-listed target at write
+  time and dispatch time even when inbound Slack access is open.
+- Interactive `channel_send_file` rows prefer the owning run's reply address
+  over newer session provenance. Schedule file rows use the pinned explicit
+  reply address.
+- `GET /api/channels/{id}/chats` returns recent native chat/thread candidates
+  with separate `reply_address` metadata. It no longer collapses all thread
+  provenance into only chat IDs.
+- The Scheduler form fetches recent chat/thread candidates, keeps chat ID and
+  thread/topic ID in separate fields, and persists explicit thread routing
+  through the normal revision validation path.
+- Conversational schedule schema, operator API comments, `docs/TECHNICAL.md`
+  and English/Vietnamese scheduler docs now describe these rules.
+
 ## Verification already green for this slice
+
+W2.7 gates are recorded in `2026-12-16-w2.7-progress.md`: backend lint/format
+passed, the full backend suite passed (**2346 passed, 4 skipped**), focused
+delivery/media suites passed (**98 tests**), frontend lint/build and website
+build passed, and isolated browser QA verified the thread picker end to end.
 
 W2.6 gates:
 
@@ -188,11 +217,11 @@ Earlier W2.5 gates:
 - Migration columns were smoke-checked on the dev SQLite DB: sessions, runs and
   channel_outbound_files all have the additive columns.
 
-W2.6 also hardened two pre-existing asynchronous tests that repeatedly blocked
-full-suite verification: the browser download fixture now uses a threading
-HTTP server for Chromium's parallel connections, and the scheduler notification
-assertion polls instead of assuming a fixed 200 ms landing time. Product
-behavior is unchanged.
+W2.6/W2.7 also hardened pre-existing asynchronous tests that repeatedly blocked
+full-suite verification: the browser download fixture uses a threading HTTP
+server for Chromium's parallel connections and now polls for asynchronous
+download completion, while the scheduler notification assertion polls instead
+of assuming a fixed 200 ms landing time. Product behavior is unchanged.
 
 ## Browser/manual QA already performed
 
@@ -229,6 +258,15 @@ selecting `Allowed chat IDs only` exposed the final ID-field copy
 errors. Temporary screenshots: `w26-discord-access-validation.png` and
 `w26-slack-restricted-access.png` under `/tmp/caberos-w25qa/shots/`.
 
+W2.7 browser QA restarted the isolated backend again, seeded synthetic
+`qa_fake` thread provenance, and used the Scheduler form end to end. The
+recent-destination picker listed `qa-chat-1 · thread topic-alpha` and
+`qa-chat-1 · thread topic-beta`; selecting beta populated native chat
+`qa-chat-1` and thread `topic-beta` separately. The created schedule revision
+persisted that reply address without composite chat IDs, Edit round-tripped it,
+and a final clean navigation had zero console errors. Temporary screenshot:
+`w27-scheduler-thread-picker.png` under `/tmp/caberos-w25qa/shots/`.
+
 ## Key decisions to not relitigate
 
 - Run linkage crash window: serialized per-conversation execution makes
@@ -247,15 +285,15 @@ errors. Temporary screenshots: `w26-discord-access-validation.png` and
 
 ## Next in order
 
-1. Inspect `git status`/`git diff` before editing; new work builds on
-   `7d1980d` plus the uncommitted W2.6 tree and must still ask before any
-   commit or push.
-2. W2.7: finish reply-address use for scheduler destinations and chat-picker
-   responses; do not put composite session keys in adapter chat IDs.
-3. W2.8/W2.9: cleanup/overload visibility, restart matrix, token rotation,
-   revoked access, duplicate same-bot configs and cross-agent/thread isolation.
-   Check unfinished W0.6/W0.9 fixture/planning gates before relying on the
-   Slack/Discord transport details.
+1. Inspect `git status`/`git diff` before editing; new work builds on the
+   committed W2.7 HEAD and must still ask before any commit or push.
+2. W2.8: bounded admission cleanup/overload handling and visible failure
+   outcomes; restart recovery without replaying linked runs or auto-resending
+   uncertain results; document event loss outside platform replay guarantees.
+3. W2.9: old polling/webhook paths, shutdown, token rotation, revoked access,
+   duplicate same-bot configs and cross-agent/thread isolation. Check unfinished
+   W0.6/W0.9 fixture/planning gates before relying on Slack/Discord transport
+   details.
 
 ## Gotchas
 

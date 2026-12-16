@@ -46,7 +46,7 @@ This is not a generalized message broker or another execution engine.
   matching and current-config revalidation. Disclose group decision authority
   and require explicit access selection for new Discord/Slack setups. Preserve
   old policy semantics and test deny/open/restricted behavior separately.
-- [ ] W2.7 Extend reply-address handling to decision notifications, text/files,
+- [x] W2.7 Extend reply-address handling to decision notifications, text/files,
   scheduler destinations and chat-picker responses. Do not put a composite
   session key into an adapter's channel ID. Existing schedules remain unchanged;
   Slack channel-level schedule delivery requires an explicit allowed target.

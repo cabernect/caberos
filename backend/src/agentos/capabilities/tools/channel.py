@@ -20,6 +20,7 @@ from sqlalchemy import select
 
 from ...models.channel_config import ChannelConfig
 from ...models.channel_outbound import ChannelOutboundFile
+from ...models.run import Run
 from ...models.schedule import ScheduleOccurrence, ScheduleRevision
 from ...models.session import Session
 from ...sandbox.workspace import WorkspaceManager
@@ -34,7 +35,12 @@ def _err(message: str, **extra: Any) -> dict[str, Any]:
 
 
 async def _destination_for_session(
-    db, *, agent_id: str, session_id: str | None, session_channel: str | None
+    db,
+    *,
+    agent_id: str,
+    run_id: str | None,
+    session_id: str | None,
+    session_channel: str | None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Interactive reply destination — the chat this run is answering."""
     from ...channels.decisions import chat_may_decide
@@ -62,13 +68,20 @@ async def _destination_for_session(
     if not chat_may_decide(cfg.extra_config, chat_id):
         return None, _err("destination chat is not in the channel's allowed chats")
     reply_address = None
-    if session is not None and session.reply_address:
+    run = await db.get(Run, run_id) if run_id else None
+    for raw_reply_address in (
+        run.reply_address if run is not None else None,
+        session.reply_address if session is not None else None,
+    ):
+        if not raw_reply_address:
+            continue
         try:
-            parsed = json.loads(session.reply_address)
-            if isinstance(parsed, dict):
-                reply_address = parsed
+            parsed = json.loads(raw_reply_address)
         except (TypeError, ValueError):
-            reply_address = None
+            continue
+        if isinstance(parsed, dict):
+            reply_address = parsed
+            break
     return {
         "channel": channel_name,
         "chat_id": chat_id,
@@ -83,7 +96,7 @@ async def _destination_for_schedule(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Schedule destination — only when the pinned revision's
     ``result_destination.file_policy`` is explicitly ``"selected"``."""
-    from ...channels.decisions import chat_may_decide
+    from ...channels.decisions import schedule_chat_may_deliver
 
     ctx = schedule_context or {}
     occurrence_id = ctx.get("occurrence_id")
@@ -103,14 +116,18 @@ async def _destination_for_schedule(
     chat_id = str(dest.get("chat_id") or "")
     if cfg is None or not cfg.enabled or cfg.agent_id != agent_id or not chat_id:
         return None, _err("schedule destination channel is no longer valid")
-    if not chat_may_decide(cfg.extra_config, chat_id):
+    if not schedule_chat_may_deliver(cfg.platform, cfg.extra_config, chat_id):
         return None, _err("schedule destination chat is not in the channel's allowed chats")
+    raw_reply_address = dest.get("reply_address")
+    reply_address = dict(raw_reply_address) if isinstance(raw_reply_address, dict) else None
+    if reply_address is not None:
+        reply_address["chat_id"] = chat_id
     return {
         "channel": cfg.platform,
         "chat_id": chat_id,
         "channel_config_id": cfg.id,
         "schedule_occurrence_id": occ.id,
-        "reply_address": None,
+        "reply_address": reply_address,
     }, None
 
 
@@ -166,6 +183,7 @@ async def channel_send_file(args: dict[str, Any], workspace_path: str, **kwargs:
         dest, err = await _destination_for_session(
             db,
             agent_id=agent_id,
+            run_id=run_id,
             session_id=session_id,
             session_channel=kwargs.get("session_channel"),
         )

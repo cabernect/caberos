@@ -103,6 +103,7 @@ class ChannelChatOut(BaseModel):
     chat_id: str
     allowed: bool  # passes the channel's inbound allow-list policy
     last_active: datetime | None = None
+    reply_address: dict[str, str] | None = None
 
 
 class ChannelTest(BaseModel):
@@ -331,15 +332,13 @@ async def list_channel_chats(
     db: AsyncSession = Depends(get_db),
     _op=Depends(require_operator),
 ) -> dict[str, list[ChannelChatOut]]:
-    """Chat IDs this channel has actually seen, for pickers (v0.2.8).
+    """Recent native chat/thread destinations for pickers.
 
-    Union of the configured allow-list and recent session external_user_ids.
-    ``allowed`` reports whether the ID passes the inbound allow-list policy —
-    a seen-but-disallowed chat can still be delivered to (delivery never
-    widens the allow-list), but the flag keeps the UI honest.
+    ``chat_id`` remains the platform-native chat/channel ID. Thread or reply
+    routing is exposed separately in ``reply_address`` so clients never need
+    to parse composite conversation keys.
     """
-    from sqlalchemy import func
-
+    from ..models.run import Run
     from ..models.session import Session
 
     result = await db.execute(select(ChannelConfig).where(ChannelConfig.id == config_id))
@@ -351,36 +350,94 @@ async def list_channel_chats(
     allowed_ids = extra.get("allowed_chat_ids")
     allowed_set = set(allowed_ids) if isinstance(allowed_ids, list) else None
 
-    rows = (
+    def activity_key(value: datetime | None) -> float:
+        return value.timestamp() if isinstance(value, datetime) else 0.0
+
+    def picker_reply_address(chat_id: str, raw: str | None) -> dict[str, str] | None:
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        reply = {}
+        for key in ("thread_id", "reply_to_message_id"):
+            value = parsed.get(key)
+            if value not in (None, ""):
+                reply[key] = str(value)[:255]
+        if not reply:
+            return None
+        reply["chat_id"] = chat_id
+        return reply
+
+    candidates: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def add_candidate(chat_id: str | None, raw_reply: str | None, active: datetime | None) -> None:
+        if chat_id in (None, ""):
+            return
+        native_chat_id = str(chat_id)
+        reply_address = picker_reply_address(native_chat_id, raw_reply)
+        key = (native_chat_id, str((reply_address or {}).get("thread_id") or ""))
+        current = candidates.get(key)
+        if current is None or activity_key(active) >= activity_key(current["last_active"]):
+            candidates[key] = {
+                "chat_id": native_chat_id,
+                "reply_address": reply_address,
+                "last_active": active,
+            }
+
+    session_rows = (
         await db.execute(
-            select(
-                Session.external_user_id,
-                func.max(Session.last_activity_at).label("last_active"),
-            )
+            select(Session.external_user_id, Session.reply_address, Session.last_activity_at)
             .where(
                 Session.agent_id == config.agent_id,
                 Session.channel == config.platform,
                 Session.external_user_id.is_not(None),
             )
-            .group_by(Session.external_user_id)
-            .order_by(func.max(Session.last_activity_at).desc())
-            .limit(20)
+            .order_by(Session.last_activity_at.desc())
+            .limit(100)
         )
     ).all()
+    for row in session_rows:
+        add_candidate(row.external_user_id, row.reply_address, row.last_activity_at)
 
-    seen = {r.external_user_id: r.last_active for r in rows}
+    run_rows = (
+        await db.execute(
+            select(Session.external_user_id, Run.reply_address, Run.started_at)
+            .select_from(Run)
+            .join(Session, Run.session_id == Session.id)
+            .where(
+                Session.agent_id == config.agent_id,
+                Session.channel == config.platform,
+                Session.external_user_id.is_not(None),
+                Run.reply_address.is_not(None),
+            )
+            .order_by(Run.started_at.desc())
+            .limit(100)
+        )
+    ).all()
+    for row in run_rows:
+        add_candidate(row.external_user_id, row.reply_address, row.started_at)
+
     for cid in allowed_set or ():
-        seen.setdefault(str(cid), None)
+        add_candidate(str(cid), None, None)
 
+    ordered = sorted(
+        candidates.values(),
+        key=lambda item: activity_key(item["last_active"]),
+        reverse=True,
+    )[:20]
     chats = [
         ChannelChatOut(
-            chat_id=cid,
-            allowed=allowed_set is None or cid in allowed_set,
-            last_active=last_active,
+            chat_id=item["chat_id"],
+            allowed=allowed_set is None or item["chat_id"] in allowed_set,
+            last_active=item["last_active"],
+            reply_address=item["reply_address"],
         )
-        for cid, last_active in seen.items()
+        for item in ordered
     ]
-    chats.sort(key=lambda c: (c.last_active is None, c.last_active or ""), reverse=True)
     return {"chats": chats}
 
 

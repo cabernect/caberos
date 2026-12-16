@@ -109,7 +109,9 @@ Kết quả xuất hiện trong history của agent và trong Observability, đ�
 
 ## Gửi kết quả tới channel
 
-Mặc định, occurrence hoàn thành sẽ nằm trong CaberOS — kết quả xuất hiện trong history của agent và một notification link tới run. Schedule có thể chọn một **channel destination**: chọn một channel đang bật của cùng agent và nhập chat ID. Trên channel giới hạn, chat phải nằm trong allow-list; trên channel mở, mọi chat ID đều được. Nhắn bot `chatid` để biết ID của bạn.
+Mặc định, occurrence hoàn thành sẽ nằm trong CaberOS — kết quả xuất hiện trong history của agent và một notification link tới run. Schedule có thể chọn một **channel destination**: chọn một channel đang bật của cùng agent, rồi chọn một chat/thread gần đây hoặc nhập chat ID native của platform. Trên channel giới hạn, chat phải nằm trong allow-list; trên channel mở không phải Slack, mọi chat ID đều được. Slack schedule delivery luôn yêu cầu target đã được allow-list tường minh, kể cả khi inbound Slack đang mở. Nhắn bot `chatid` để biết ID của bạn.
+
+Trường **Thread/topic ID** là tùy chọn và tách riêng khỏi chat ID. Chỉ dùng nó khi mọi occurrence đều phải trả lời trong một thread hoặc forum topic tường minh; không bao giờ dán composite conversation key vào chat ID. Schedule hiện có không có thread routing trừ khi bạn tự thêm rõ ràng.
 
 Khi được cấu hình, runtime sẽ gửi câu trả lời cuối của occurrence qua channel sau khi run hoàn thành — agent không cần tự gọi tool gửi tin. Việc delivery được ghi trên occurrence:
 

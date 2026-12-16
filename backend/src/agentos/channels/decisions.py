@@ -47,6 +47,19 @@ _COMMAND_RE = re.compile(r"^(approve|reject|answer)\s+([0-9a-fA-F-]{4,64})\b(.*)
 _ID_COMMAND_RE = re.compile(r"^/?(chatid|myid)\s*$", re.IGNORECASE)
 
 
+def _allow_list(extra_config: str | None) -> tuple[bool, set[str] | None]:
+    try:
+        extra = json.loads(extra_config or "{}")
+    except (TypeError, ValueError):
+        return False, None
+    allowed = extra.get("allowed_chat_ids")
+    if allowed is None:
+        return True, None
+    if not isinstance(allowed, list):
+        return False, None
+    return True, {str(c) for c in allowed}
+
+
 def chat_may_decide(extra_config: str | None, chat_id: str) -> bool:
     """Decision authority = the channel's inbound access policy.
 
@@ -54,16 +67,19 @@ def chat_may_decide(extra_config: str | None, chat_id: str) -> bool:
     can message the bot can also decide. A list (even empty) restricts both
     messaging and decisions to those chats.
     """
-    try:
-        extra = json.loads(extra_config or "{}")
-    except (TypeError, ValueError):
+    valid, allowed = _allow_list(extra_config)
+    if not valid:
         return False
-    allowed = extra.get("allowed_chat_ids")
-    if allowed is None:
-        return True
-    if not isinstance(allowed, list):
+    return allowed is None or chat_id in allowed
+
+
+def schedule_chat_may_deliver(platform: str, extra_config: str | None, chat_id: str) -> bool:
+    valid, allowed = _allow_list(extra_config)
+    if not valid:
         return False
-    return chat_id in {str(c) for c in allowed}
+    if platform == "slack":
+        return allowed is not None and chat_id in allowed
+    return allowed is None or chat_id in allowed
 
 
 def _parse_reply_address(raw: Any) -> dict[str, Any]:

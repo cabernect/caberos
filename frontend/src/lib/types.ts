@@ -909,9 +909,17 @@ export interface Schedule {
   occurrences?: ScheduleOccurrence[];
 }
 
+export interface ChannelReplyAddress {
+  chat_id?: string;
+  thread_id?: string;
+  reply_to_message_id?: string;
+}
+
 export interface ScheduleResultDestination {
   channel_config_id: string;
   chat_id: string;
+  /** Explicit optional thread/reply routing; chat_id stays platform-native. */
+  reply_address?: ChannelReplyAddress | null;
   /** "selected" = also deliver files the run queued via channel_send_file;
       absent = text-only forever (W6). */
   file_policy?: string | null;
@@ -1035,6 +1043,7 @@ export interface ChannelChat {
   /** passes the channel's inbound allow-list policy */
   allowed: boolean;
   last_active: string | null;
+  reply_address?: ChannelReplyAddress | null;
 }
 
 // Observability (Ticket 09)

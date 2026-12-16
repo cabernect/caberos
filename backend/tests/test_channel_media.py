@@ -495,6 +495,27 @@ async def test_send_file_happy_path_snapshots_bytes(db, env, tmp_path, outbound_
 
 
 @pytest.mark.asyncio
+async def test_send_file_row_prefers_the_runs_own_reply_address(db, env, tmp_path, outbound_root):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "report.txt").write_bytes(b"numbers")
+    session = await db.get(Session, "s1")
+    session.reply_address = json.dumps({"chat_id": CHAT, "thread_id": "newer-topic"})
+    run = await db.get(Run, "r1")
+    run.reply_address = json.dumps({"chat_id": CHAT, "thread_id": "owning-topic"})
+    await db.commit()
+
+    result = await channel_tools.channel_send_file(
+        {"path": "report.txt"},
+        str(ws),
+        **_kwargs(db, _agent_config(caps=["channel_send_file"]), ws),
+    )
+    assert result["ok"] is True
+    row = await db.get(ChannelOutboundFile, result["file_id"])
+    assert json.loads(row.reply_address)["thread_id"] == "owning-topic"
+
+
+@pytest.mark.asyncio
 async def test_selected_file_delivery_uses_the_run_reply_address(db, env, tmp_path, outbound_root):
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -636,11 +657,13 @@ async def test_send_file_rejects_oversize(db, env, tmp_path, outbound_root, monk
 # --- schedule file_policy --------------------------------------------------------
 
 
-async def _seed_schedule(db, *, file_policy=None, platform="telegram"):
+async def _seed_schedule(db, *, file_policy=None, platform="telegram", reply_address=None):
     sched = Schedule(agent_id=AGENT_ID, name="s", enabled=True)
     db.add(sched)
     await db.flush()
     dest = {"channel_config_id": "chan-1", "chat_id": CHAT}
+    if reply_address:
+        dest["reply_address"] = reply_address
     if file_policy:
         dest["file_policy"] = file_policy
     cfg = svc.build_revision_config(
@@ -791,6 +814,35 @@ async def test_send_file_in_schedule_with_file_policy(db, env, tmp_path, outboun
     assert row.schedule_occurrence_id == "occ-1"
     assert row.channel == "telegram"
     assert row.chat_id == CHAT
+
+
+@pytest.mark.asyncio
+async def test_send_file_in_schedule_carries_explicit_thread_reply_address(
+    db, env, tmp_path, outbound_root
+):
+    await _seed_schedule(
+        db,
+        file_policy="selected",
+        reply_address={"chat_id": CHAT, "thread_id": "topic-scheduled"},
+    )
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "brief.pdf").write_bytes(b"%PDF-1.4 fake")
+    result = await channel_tools.channel_send_file(
+        {"path": "brief.pdf"},
+        str(ws),
+        **_kwargs(
+            db,
+            _agent_config(caps=["channel_send_file"]),
+            ws,
+            session_id=None,
+            session_channel=None,
+            schedule_context={"occurrence_id": "occ-1"},
+        ),
+    )
+    assert result["ok"] is True
+    row = await db.get(ChannelOutboundFile, result["file_id"])
+    assert json.loads(row.reply_address) == {"chat_id": CHAT, "thread_id": "topic-scheduled"}
 
 
 @pytest.mark.asyncio

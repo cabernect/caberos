@@ -193,6 +193,72 @@ async def test_validate_destination_accepts_listed_chat(db, env):
 
 
 @pytest.mark.asyncio
+async def test_validate_destination_reply_address_shape(db, env):
+    valid = {
+        "channel_config_id": "chan-1",
+        "chat_id": CHAT,
+        "reply_address": {"chat_id": CHAT, "thread_id": "topic-9"},
+    }
+    assert await svc.validate_result_destination(db, AGENT_ID, valid) is None
+
+    mismatch = dict(valid)
+    mismatch["reply_address"] = {"chat_id": OTHER_CHAT, "thread_id": "topic-9"}
+    err = await svc.validate_result_destination(db, AGENT_ID, mismatch)
+    assert "must match" in err
+
+    bad_shape = dict(valid)
+    bad_shape["reply_address"] = "topic-9"
+    assert "must be an object" in await svc.validate_result_destination(db, AGENT_ID, bad_shape)
+
+    unknown_key = dict(valid)
+    unknown_key["reply_address"] = {"chat_id": CHAT, "workspace": "T1"}
+    err = await svc.validate_result_destination(db, AGENT_ID, unknown_key)
+    assert "not supported" in err
+
+    composite = dict(valid)
+    composite["chat_id"] = "slack:chan-1:T1:C1:root-1"
+    err = await svc.validate_result_destination(db, AGENT_ID, composite)
+    assert "composite conversation key" in err
+
+
+@pytest.mark.asyncio
+async def test_validate_destination_slack_requires_explicit_allowed_target(db):
+    db.add(
+        ChannelConfig(
+            id="chan-slack",
+            platform="slack",
+            agent_id=AGENT_ID,
+            encrypted_bot_token="x",
+            enabled=True,
+            extra_config=None,
+        )
+    )
+    await db.commit()
+    err = await svc.validate_result_destination(
+        db,
+        AGENT_ID,
+        {"channel_config_id": "chan-slack", "chat_id": "C123"},
+    )
+    assert "explicitly allowed" in err
+
+    cfg = await db.get(ChannelConfig, "chan-slack")
+    cfg.extra_config = json.dumps({"allowed_chat_ids": ["C123"]})
+    await db.commit()
+    assert (
+        await svc.validate_result_destination(
+            db,
+            AGENT_ID,
+            {
+                "channel_config_id": "chan-slack",
+                "chat_id": "C123",
+                "reply_address": {"chat_id": "C123", "thread_id": "1710000000.0001"},
+            },
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
 async def test_validate_destination_open_channel_accepts_any_chat(db):
     db.add(Agent(id="open-agent", name="Open Agent", enabled=True))
     db.add(
@@ -219,7 +285,9 @@ async def test_validate_destination_open_channel_accepts_any_chat(db):
 # --- _deliver_result ------------------------------------------------------------
 
 
-async def _seed_occurrence(db, *, with_answer: bool = True) -> ScheduleOccurrence:
+async def _seed_occurrence(
+    db, *, with_answer: bool = True, destination: dict | None = None
+) -> ScheduleOccurrence:
     await _seed_run(db)
     sched = Schedule(agent_id=AGENT_ID, name="s", enabled=True)
     db.add(sched)
@@ -227,7 +295,7 @@ async def _seed_occurrence(db, *, with_answer: bool = True) -> ScheduleOccurrenc
     cfg = {
         "trigger": {"kind": "interval", "every_seconds": 3600},
         "task_prompt": "report",
-        "result_destination": {"channel_config_id": "chan-1", "chat_id": CHAT},
+        "result_destination": destination or {"channel_config_id": "chan-1", "chat_id": CHAT},
     }
     rev = await svc.write_revision(db, sched, cfg)
     if with_answer:
@@ -255,6 +323,59 @@ async def test_deliver_result_sends_final_answer(db, env):
     assert len(env.delivered) == 1
     assert env.delivered[0].chat_id == CHAT
     assert env.delivered[0].text == "the report"
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_carries_explicit_thread_reply_address(db, env):
+    reply_address = {"chat_id": CHAT, "thread_id": "topic-9"}
+    occ = await _seed_occurrence(
+        db,
+        destination={
+            "channel_config_id": "chan-1",
+            "chat_id": CHAT,
+            "reply_address": reply_address,
+        },
+    )
+    await svc._deliver_result("occ-1")
+    await db.refresh(occ)
+    assert occ.delivery_status == "sent"
+    assert env.delivered[0].chat_id == CHAT
+    assert env.delivered[0].reply_address == reply_address
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_legacy_destination_has_no_reply_address(db, env):
+    await _seed_occurrence(db)
+    await svc._deliver_result("occ-1")
+    assert env.delivered[0].reply_address is None
+
+
+@pytest.mark.asyncio
+async def test_deliver_result_slack_open_channel_fails_closed(db, env):
+    db.add(
+        ChannelConfig(
+            id="chan-slack-open",
+            platform="slack",
+            agent_id=AGENT_ID,
+            encrypted_bot_token="x",
+            enabled=True,
+            extra_config=None,
+        )
+    )
+    await db.commit()
+    _active_channels[("slack", AGENT_ID)] = env
+    try:
+        occ = await _seed_occurrence(
+            db,
+            destination={"channel_config_id": "chan-slack-open", "chat_id": "C123"},
+        )
+        await svc._deliver_result("occ-1")
+    finally:
+        _active_channels.pop(("slack", AGENT_ID), None)
+    await db.refresh(occ)
+    assert occ.delivery_status == "failed"
+    assert "explicitly allowed" in occ.delivery_error
+    assert env.delivered == []
 
 
 @pytest.mark.asyncio
@@ -423,6 +544,45 @@ async def test_channel_chats_survives_session_history(db, env):
     chats = {c.chat_id: c for c in out["chats"]}
     assert chats[CHAT].last_active is not None
     assert chats[CHAT].model_dump()["last_active"] is not None
+
+
+@pytest.mark.asyncio
+async def test_channel_chats_returns_distinct_thread_reply_addresses(db, env):
+    from agentos.api.channels import list_channel_chats
+
+    db.add(Contact(id="c-picker", channel=PLATFORM, bot_id=AGENT_ID, external_user_id=CHAT))
+    db.add(
+        Session(
+            id="s-picker",
+            agent_id=AGENT_ID,
+            contact_id="c-picker",
+            channel=PLATFORM,
+            external_user_id=CHAT,
+        )
+    )
+    for run_id, thread_id in (("r-picker-a", "topic-a"), ("r-picker-b", "topic-b")):
+        db.add(
+            Run(
+                id=run_id,
+                session_id="s-picker",
+                contact_id="c-picker",
+                agent_id=AGENT_ID,
+                status="completed",
+                trigger="user_message",
+                reply_address=json.dumps({"chat_id": CHAT, "thread_id": thread_id}),
+            )
+        )
+    await db.commit()
+
+    out = await list_channel_chats("chan-1", db, None)
+    rows = [
+        c
+        for c in out["chats"]
+        if c.chat_id == CHAT and c.reply_address and c.reply_address.get("thread_id")
+    ]
+    assert {c.reply_address["thread_id"] for c in rows} == {"topic-a", "topic-b"}
+    assert all(c.reply_address["chat_id"] == CHAT for c in rows)
+    assert all(c.chat_id == CHAT for c in rows)
 
 
 # --- channel decision commands ---------------------------------------------------

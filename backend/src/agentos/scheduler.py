@@ -147,23 +147,49 @@ async def validate_result_destination(
     chat_id = str(dest.get("chat_id") or "")
     if not channel_config_id or not chat_id:
         return "result_destination needs channel_config_id and chat_id"
+    if ":" in chat_id:
+        return (
+            "result_destination chat_id must be the platform-native chat/channel ID — "
+            "put thread or reply routing in reply_address, not a composite conversation key"
+        )
+
+    reply_address = dest.get("reply_address")
+    if reply_address is not None:
+        if not isinstance(reply_address, dict):
+            return "result_destination.reply_address must be an object"
+        allowed_reply_keys = {"chat_id", "thread_id", "reply_to_message_id"}
+        for key, value in reply_address.items():
+            if key not in allowed_reply_keys:
+                return f"result_destination.reply_address.{key} is not supported"
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (str, int)):
+                return f"result_destination.reply_address.{key} must be a string"
+            if not str(value).strip() or len(str(value)) > 255:
+                return (
+                    f"result_destination.reply_address.{key} must be non-empty "
+                    "and at most 255 chars"
+                )
+        if str(reply_address.get("chat_id") or chat_id) != chat_id:
+            return "result_destination.reply_address.chat_id must match chat_id"
 
     from .models.channel_config import ChannelConfig
 
     cfg = await db.get(ChannelConfig, channel_config_id)
     if cfg is None or not cfg.enabled or cfg.agent_id != agent_id:
         return "result_destination channel not found, disabled, or owned by another agent"
-    try:
-        extra = json.loads(cfg.extra_config or "{}")
-    except (TypeError, ValueError):
-        extra = {}
-    allowed = extra.get("allowed_chat_ids")
-    if allowed is not None:
-        if not isinstance(allowed, list) or chat_id not in {str(c) for c in allowed}:
+    from .channels.decisions import schedule_chat_may_deliver
+
+    if not schedule_chat_may_deliver(cfg.platform, cfg.extra_config, chat_id):
+        if cfg.platform == "slack":
             return (
-                "result_destination chat_id is not in the channel's allowed_chat_ids "
-                "(channel settings) — delivery never targets unlisted chats"
+                "slack result_destination requires an explicitly allowed chat_id "
+                "in the channel's allowed_chat_ids"
             )
+        return (
+            "result_destination chat_id is not in the channel's allowed_chat_ids "
+            "(channel settings) — delivery never targets unlisted chats"
+        )
     if file_policy == "selected":
         # W6: file delivery requires a channel that actually implements it —
         # the flag is the audited support matrix, not an assumption.
@@ -821,11 +847,17 @@ async def _deliver_result(occurrence_id: str, *, resend: bool = False) -> None:
             # Send-time revalidation: creation-time validation is not enough —
             # the chat may have been removed from the allow-list since. The
             # channel's current access policy is authoritative at dispatch.
-            from .channels.decisions import chat_may_decide
+            from .channels.decisions import schedule_chat_may_deliver
 
-            if not chat_may_decide(channel_cfg.extra_config, str(dest.get("chat_id") or "")):
+            if not schedule_chat_may_deliver(
+                channel_cfg.platform, channel_cfg.extra_config, str(dest.get("chat_id") or "")
+            ):
                 occ.delivery_status = "failed"
-                occ.delivery_error = "destination chat is no longer on the channel allow-list"
+                occ.delivery_error = (
+                    "slack destination requires an explicitly allowed chat_id"
+                    if channel_cfg.platform == "slack"
+                    else "destination chat is no longer on the channel allow-list"
+                )
                 await db.commit()
                 return
 
@@ -869,6 +901,12 @@ async def _deliver_result(occurrence_id: str, *, resend: bool = False) -> None:
                 await mark_uncertain(db, file_rows, occ.delivery_error)
             else:
                 try:
+                    raw_reply_address = dest.get("reply_address")
+                    reply_address = (
+                        dict(raw_reply_address) if isinstance(raw_reply_address, dict) else None
+                    )
+                    if reply_address is not None:
+                        reply_address["chat_id"] = str(dest.get("chat_id") or "")
                     result = await channel.deliver(
                         OutboundMessage(
                             session_id=occ.run_id,
@@ -877,6 +915,7 @@ async def _deliver_result(occurrence_id: str, *, resend: bool = False) -> None:
                             # dropped report endings.
                             text=answer or "",
                             chat_id=str(dest.get("chat_id") or ""),
+                            reply_address=reply_address,
                             files=files,
                         )
                     )
