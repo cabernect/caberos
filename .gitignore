@@ -65,3 +65,6 @@ videos/
 
 # W11 vendored catalog bundle must ship — un-ignore this data dir
 !backend/src/agentos/providers/data/
+
+# CodeGraph local index
+.codegraph/

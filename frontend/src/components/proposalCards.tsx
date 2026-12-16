@@ -25,6 +25,12 @@ export function ApprovalProposalBody({
       return <ScheduleProposalBody proposal={proposal as Record<string, unknown>} />;
     }
   }
+  if (capability === "agent_create") {
+    const proposal = args?.proposal;
+    if (proposal && typeof proposal === "object") {
+      return <AgentCreateProposalBody proposal={proposal as Record<string, unknown>} />;
+    }
+  }
   if (!detail) return null;
   return (
     <div className="mt-2 break-all rounded-[8px] border border-line bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink-muted">
@@ -183,3 +189,104 @@ function ScheduleProposalBody({ proposal }: { proposal: Record<string, unknown> 
     </div>
   );
 }
+
+/** Structured review of a new agent's exact normalized config (v0.2.10 W1).
+ * The operator approves what will actually be written — grants, mode,
+ * workspace — not the model's description of it. */
+function AgentCreateProposalBody({ proposal }: { proposal: Record<string, unknown> }) {
+  const config = rec(proposal.config) ?? {};
+  const model = rec(config.model) ?? {};
+  const limits = rec(config.limits) ?? {};
+  const grants = Array.isArray(config.capabilities)
+    ? (config.capabilities as unknown[]).filter(
+        (g): g is Record<string, unknown> => typeof g === "object" && g !== null,
+      )
+    : [];
+  const skills = Array.isArray(proposal.skills)
+    ? (proposal.skills as unknown[]).filter((sk): sk is string => typeof sk === "string")
+    : [];
+  const warnings = Array.isArray(proposal.warnings)
+    ? (proposal.warnings as unknown[]).filter((w): w is string => typeof w === "string")
+    : [];
+  const workspace = str(config.workspace);
+  const approvalCount = grants.filter((g) => g.require_approval === true).length;
+
+  return (
+    <div className="mt-2 space-y-1.5 rounded-[8px] border border-line bg-surface px-2.5 py-2">
+      <Row label="Agent">
+        <span className="font-medium text-ink">{str(config.name) ?? "Unnamed"}</span>{" "}
+        <span className="font-mono text-[10px] text-ink-faint">{str(config.id)}</span>
+      </Row>
+      <Row label="Model">
+        <span className="font-mono text-[11px]">
+          {str(model.name) ?? "?"} <span className="text-ink-faint">via {str(model.provider_id) || "?"}</span>
+        </span>
+      </Row>
+      <Row label="Mode">
+        <span className="flex flex-wrap gap-1">
+          {config.yolo_mode === true ? <Chip tone="warn">yolo</Chip> : <Chip>standard</Chip>}
+          <Chip tone={str(config.sandbox_mode) === "strict" ? "muted" : "warn"}>
+            sandbox: {str(config.sandbox_mode) ?? "unknown"}
+          </Chip>
+          {str(config.workspace) ? <Chip>external workspace</Chip> : <Chip>managed workspace</Chip>}
+        </span>
+      </Row>
+      <Row label="Tools">
+        {config.capabilities == null ? (
+          <span className="text-warn">all tools — legacy unrestricted access</span>
+        ) : grants.length > 0 ? (
+          <span className="flex flex-wrap gap-1">
+            {grants.map((g) => (
+              <Chip key={str(g.name)} tone={g.require_approval === true ? "warn" : "muted"}>
+                {str(g.name)}
+              </Chip>
+            ))}
+            {approvalCount > 0 && (
+              <span className="text-[10px] text-ink-faint">{approvalCount} need approval per call</span>
+            )}
+          </span>
+        ) : (
+          <span className="text-ink-faint">none — this agent has no tools</span>
+        )}
+      </Row>
+      {skills.length > 0 && (
+        <Row label="Skills">
+          <span className="flex flex-wrap gap-1">
+            {skills.map((sk) => (
+              <Chip key={sk}>{sk}</Chip>
+            ))}
+          </span>
+        </Row>
+      )}
+      {(num(limits.max_cost_per_run) != null || num(limits.max_turns_per_run) != null) && (
+        <Row label="Limits">
+          <span className="font-mono text-[11px]">
+            {num(limits.max_turns_per_run) != null && `${num(limits.max_turns_per_run)} turns`}
+            {num(limits.max_cost_per_run) != null && ` · $${num(limits.max_cost_per_run)} per run`}
+          </span>
+        </Row>
+      )}
+      {str(config.task) && (
+        <Row label="Task">
+          <span className="line-clamp-3 whitespace-pre-wrap">{str(config.task)}</span>
+        </Row>
+      )}
+      {workspace && (
+        <Row label="Workspace">
+          <span className="break-all font-mono text-[11px]">{workspace}</span>
+        </Row>
+      )}
+      {warnings.map((w) => (
+        <div
+          key={w}
+          className="flex items-start gap-1.5 rounded-[6px] px-2 py-1.5 text-[11px]"
+          style={{ background: "var(--warning-tint)", color: "var(--warning)" }}
+        >
+          <TriangleAlert className="mt-px h-3 w-3 shrink-0" />
+          <span>{w}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+

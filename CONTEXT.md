@@ -51,6 +51,24 @@ A human response to an identified approval or clarification through a messaging
 channel, subject to the same authority and validity as other decision surfaces.
 _Avoid_: Treating arbitrary chat text as consent.
 
+**Agent Creation Proposal**:
+A reviewable description of a new agent's identity, model, permissions and
+operating settings, not an existing agent or permission to run its tasks.
+_Avoid_: Treating a draft, clarification or generated YAML as activation consent.
+
+**Channel Connection**:
+A configured link between one agent and a messaging platform account or app.
+_Avoid_: Equating configured credentials with a live, ready connection.
+
+**Channel Conversation**:
+The message context belonging to a particular platform scope, chat and,
+where applicable, thread.
+_Avoid_: Treating its address as the identity of the person speaking.
+
+**Channel Actor**:
+The platform person or app that authored an event in a channel conversation.
+_Avoid_: Treating recorded authorship as an additional permission grant.
+
 **Session Learning**:
 The recorded summary and memory contributions attributable to a conversation,
 not a separate private copy of everything the agent remembers.

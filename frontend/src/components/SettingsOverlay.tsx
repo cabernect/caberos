@@ -102,6 +102,10 @@ export function SettingsOverlay({ agent, open, onClose, onSaved, providers }: Se
           </div>
         </div>
 
+        {effectiveAgent?.id === "agent-builder" && (
+          <TemplateUpdateBanner agentId={effectiveAgent.id} onApplied={() => { onSaved(); }} />
+        )}
+
         {/* Tabs — segmented */}
         <div className="shrink-0 border-b border-line px-5 py-3">
           <FilterPills
@@ -1798,3 +1802,77 @@ function SaveButton({ onClick, disabled, label }: { onClick: () => void; disable
     </Button>
   );
 }
+
+// --- Default-builder template upgrade banner (v0.2.10 W1.7) ---
+
+function TemplateUpdateBanner({ agentId, onApplied }: { agentId: string; onApplied: () => void }) {
+  const [status, setStatus] = useState<{
+    available: boolean;
+    missing_capabilities: string[];
+    instructions_stale: boolean;
+    legacy_all_tools: boolean;
+  } | null>(null);
+  const [refreshInstructions, setRefreshInstructions] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [error, setError] = useState("");
+
+  const load = useCallback(() => {
+    api
+      .getTemplateUpdate(agentId)
+      .then((s) => setStatus(s.available ? s : null))
+      .catch(() => setStatus(null));
+  }, [agentId]);
+
+  useEffect(load, [load]);
+
+  if (!status) return null;
+
+  const apply = async () => {
+    setApplying(true);
+    setError("");
+    try {
+      await api.applyTemplateUpdate(agentId, refreshInstructions);
+      setStatus(null);
+      onApplied();
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : "Update failed");
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  return (
+    <div className="shrink-0 border-b border-line px-5 py-3" style={{ background: "var(--accent-tint)" }}>
+      <div className="text-[12px] font-medium text-ink">Template update available</div>
+      <ul className="mt-1 list-inside list-disc text-[11px] text-ink-2">
+        {status.missing_capabilities.length > 0 && (
+          <li>
+            Adds reviewed agent creation tools: {status.missing_capabilities.join(", ")}
+          </li>
+        )}
+        {status.instructions_stale && <li>Instructions differ from the shipped template</li>}
+        {status.legacy_all_tools && (
+          <li>Converts legacy all-tools access to the explicit grant list</li>
+        )}
+      </ul>
+      <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[11px] text-ink-2">
+        <input
+          type="checkbox"
+          checked={refreshInstructions}
+          onChange={(e) => setRefreshInstructions(e.target.checked)}
+        />
+        Also replace identity/instructions with the shipped template text
+      </label>
+      <div className="mt-2 flex items-center gap-2">
+        <Button size="sm" onClick={apply} disabled={applying}>
+          {applying ? "Applying…" : "Apply update"}
+        </Button>
+        <span className="text-[10px] text-ink-faint">
+          Creates a new version — your current config stays in history.
+        </span>
+      </div>
+      {error && <div className="mt-1 text-[11px] text-danger">{error}</div>}
+    </div>
+  );
+}
+

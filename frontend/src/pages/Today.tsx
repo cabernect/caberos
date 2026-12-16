@@ -55,7 +55,8 @@ const OUTCOME_ICON: Record<string, LucideIcon> = {
 };
 
 /** Human action label for a needs_you deep link, from where it lands. */
-function needsYouActionLabel(path: string): string {
+function needsYouActionLabel(path: string, kind: string): string {
+  if (kind === "builder_template_update") return "Review update";
   if (path.includes("/chat")) return "Open agent chat";
   if (path.includes("/traces")) return "View runs";
   if (path.includes("/agents")) return "Choose model";
@@ -234,7 +235,7 @@ export function Today() {
                               <>
                                 {item.action_path && (
                                   <Button size="sm" onClick={() => navigate(item.action_path!)}>
-                                    {needsYouActionLabel(item.action_path)}
+                                    {needsYouActionLabel(item.action_path, item.kind)}
                                   </Button>
                                 )}
                                 <Button size="sm" variant="outline" onClick={() => void dismissNeedsYou(item)}>

@@ -83,6 +83,41 @@ async def seed_default_agents() -> None:
         await db.commit()
 
 
+async def notify_builder_template_update() -> None:
+    """One operator-visible notice when the installed agent-builder predates
+    the shipped creation template. event_id dedups across restarts; once the
+    operator applies the upgrade the grants exist and this goes quiet."""
+    from .agent_service import get_active_config
+    from .builder_template import TEMPLATE_REVISION, template_update_status
+    from .capabilities.builtin import register_builtin_capabilities
+    from .notifications import create_notification
+
+    register_builtin_capabilities()
+    async with async_session_factory() as db:
+        config = await get_active_config(db, "agent-builder")
+        if config is None:
+            return  # operator deleted the builder — nothing to upgrade
+        status = template_update_status(config)
+        if not status["available"]:
+            return
+        await create_notification(
+            db,
+            notification_type="builder_template_update",
+            severity="info",
+            title="AgentBuilder template update available",
+            message=(
+                "The v0.2.10 AgentBuilder template adds reviewed agent creation "
+                "(discover → propose → create). Open the agent's settings to "
+                "review and apply — custom settings are preserved."
+            ),
+            action_path="/agents",
+            entity_id="agent-builder",
+            entity_type="agent",
+            event_id=f"builder_template_update:agent-builder:{TEMPLATE_REVISION}",
+        )
+        await db.commit()
+
+
 async def seed() -> None:
     await init_db()
 

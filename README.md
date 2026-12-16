@@ -143,12 +143,16 @@ and [v0.2.1 release plan](docs/plans/v0.2.1-release-plan.md).*
   updater popup dismissal, manual `/compact` Responses routing, and a
   configurable 8-hour browser idle timeout. Built on the released v0.2.8
   Reliable Everyday Automation baseline.
-- **Next direction** — workflows/sequence execution remain an uncommitted
-  candidate; no workflow engine, automatic sequence runner or delivery
-  date.
+- **Next planned: v0.2.10** — reviewed Agent Builder creation, Discord
+  Gateway, Slack Socket Mode, focused reliability fixes, workspace drag-to-chat
+  and accessibility-first computer-use tools plus a skill. Planning only;
+  see the [release plan](docs/plans/v0.2.10-release-plan.md) and
+  [W0-W8 details](docs/plans/v0.2.10/README.md). Desktop platform support is
+  still to be agreed. Workflows and video/meeting
+  analysis remain deferred; no new autonomy modes are planned.
 - **Release history and boundaries** — see the [changelog](CHANGELOG.md) and
   [product roadmap](docs/PRODUCT.md#roadmap). Remote terminals, realtime voice
-  and agent-authored apps are not part of v0.2.9.
+  and agent-authored apps are not part of v0.2.10.
 
 ## Features
 
@@ -653,6 +657,11 @@ Use the Playwright MCP server for real-browser testing. See `AGENTS.md` for deta
 
 ### Current And Next
 
+- **v0.2.10 (planned)** — Agent Builder, Connected Conversations & Computer Use
+  (working title): reviewed agent creation, Discord Gateway, Slack Socket Mode and
+  update/session-retry/run-budget reliability, workspace drag-to-chat and
+  accessibility-first computer-use tools/skill. Not implemented or verified;
+  see the [plan](docs/plans/v0.2.10-release-plan.md).
 - **v0.2.7 (released)** — rooms from v0.2.6 plus decision lifecycle,
   conversational scheduling, per-agent autonomy and memory-layer improvements.
 - **v0.2.8 (released)** — explicit scheduled-result
@@ -667,7 +676,7 @@ Use the Playwright MCP server for real-browser testing. See `AGENTS.md` for deta
 ### Earlier Release Highlights
 
 The following records summarize earlier releases; deferred items are not
-promises for v0.2.9.
+promises for v0.2.10.
 
 ### v0.1 (released)
 

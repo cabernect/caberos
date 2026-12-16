@@ -503,6 +503,19 @@ export const api = {
       { signal },
     ),
   getAgent: (id: string) => request<Agent>(`/api/agents/${id}`),
+  getTemplateUpdate: (id: string) =>
+    request<{
+      available: boolean;
+      missing_capabilities: string[];
+      instructions_stale: boolean;
+      legacy_all_tools: boolean;
+      template_revision: string;
+    }>(`/api/agents/${id}/template-update`),
+  applyTemplateUpdate: (id: string, refreshInstructions: boolean) =>
+    request<{ id: string; changed: boolean; version?: number }>(`/api/agents/${id}/template-update`, {
+      method: "POST",
+      body: JSON.stringify({ refresh_instructions: refreshInstructions }),
+    }),
   listCapabilities: () => request<CapabilityInfo[]>("/api/agents/capabilities"),
   createAgent: (data: {
     name: string;

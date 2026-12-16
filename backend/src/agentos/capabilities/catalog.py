@@ -35,7 +35,13 @@ SCHEDULE_CAPABILITY_NAMES = (
 # W6: external file delivery is opt-in only — the legacy all-tools grant
 # must never silently gain the ability to push workspace files to a chat.
 CHANNEL_FILE_CAPABILITY_NAMES = ("channel_send_file",)
-_OPT_IN_CAPABILITY_NAMES = frozenset(SCHEDULE_CAPABILITY_NAMES + CHANNEL_FILE_CAPABILITY_NAMES)
+# v0.2.10 W1: agent creation is opt-in only. No agent gains the ability to
+# provision other agents — or even discover/propose for them — merely by
+# having the legacy omitted-as-all grant.
+AGENT_BUILDER_CAPABILITY_NAMES = ("agent_discover", "agent_propose", "agent_create")
+_OPT_IN_CAPABILITY_NAMES = frozenset(
+    SCHEDULE_CAPABILITY_NAMES + CHANNEL_FILE_CAPABILITY_NAMES + AGENT_BUILDER_CAPABILITY_NAMES
+)
 
 
 def mcp_server_grant_name(server_id: str) -> str:

@@ -805,6 +805,17 @@ function describeCall(
         detail: name ? trunc(`${name}${paused}`) : undefined,
       };
     }
+    case "agent_discover":
+      return { label: "Discover agent resources" };
+    case "agent_propose": {
+      const name = str(a.name);
+      return { label: "Propose new agent", detail: trunc(name) };
+    }
+    case "agent_create": {
+      const proposal = a.proposal as Record<string, unknown> | undefined;
+      const cfg = proposal?.config as Record<string, unknown> | undefined;
+      return { label: "Create agent", detail: trunc(str(cfg?.name)) };
+    }
     default: {
       // MCP tools and anything unregistered: humanize the name.
       const words = capability.replace(/^mcp[._]/, "").replace(/[._-]+/g, " ").trim();
