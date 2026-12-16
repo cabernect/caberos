@@ -74,6 +74,9 @@ class Channel(ABC):
         self.bot_token = bot_token
         self.agent_id = agent_id
         self.webhook_secret = webhook_secret
+        # ChannelConfig row id — connection identity for admission dedup and
+        # lifecycle. Set by the registry at instantiation.
+        self.channel_config_id: str | None = None
         # Inbound allow-list: None = anyone may message the agent; a set
         # (possibly empty) = only these chat IDs reach the pipeline. Populated
         # by the registry from ChannelConfig.extra_config["allowed_chat_ids"].

@@ -7,7 +7,6 @@ DELETE /api/channels/{id}                 — remove a channel config
 POST   /api/channels/{id}/test            — send a test message
 """
 
-import asyncio
 import hmac
 import json
 import logging
@@ -25,7 +24,6 @@ from ..channels import get_channel, reload_channel, remove_channel
 from ..channels.base import OutboundMessage
 from ..db import get_db
 from ..models.channel_config import ChannelConfig
-from ..runner import run_agent
 from ..secret_store import encrypt
 
 log = logging.getLogger(__name__)
@@ -398,64 +396,41 @@ async def webhook_receiver(
         )
         return {"status": "notice"}
 
-    # Download deferred media bytes now that access is confirmed (W6).
-    await channel.materialize_attachments(inbound)
-    notice_only = (
-        inbound.notice
-        and not inbound.attachments
-        and inbound.text.strip() in ("", "[sent an attachment]")
+    # Durable admission (v0.2.10 W2/D05): commit BEFORE the webhook ACK so a
+    # retry after a crash dedups instead of re-running, and the FIFO lane
+    # owns media download, the run and reply delivery.
+    from ..channels.admission import (
+        AdmissionOverload,
+        admit_and_drain,
+        serialize_inbound_payload,
     )
-    if notice_only:
-        await channel.deliver(
-            OutboundMessage(
-                session_id="",
-                text=inbound.notice or "",
-                chat_id=inbound.external_user_id,
-            )
+
+    chat_id = inbound.external_user_id
+    connection = channel.channel_config_id or config.id
+    event_identity = str(
+        raw_payload.get("update_id") or raw_payload.get("event_id") or inbound.message_id
+    )
+    conversation_key = f"{platform}:{connection}:{chat_id}"
+    dedup_key = f"{platform}:{connection}:{event_identity}"
+    actor_id = str(
+        (
+            (raw_payload.get("message") or raw_payload.get("channel_post") or {}).get("from") or {}
+        ).get("id", "")
+    )
+    try:
+        await admit_and_drain(
+            platform=platform,
+            channel_config_id=config.id,
+            agent_id=agent_id,
+            conversation_key=conversation_key,
+            actor_id=actor_id,
+            event_id=event_identity,
+            dedup_key=dedup_key,
+            payload=serialize_inbound_payload(inbound),
         )
-        return {"status": "notice"}
-
-    # Send typing indicator (if supported)
-    await channel.send_typing(inbound.external_user_id)
-
-    # Run the agent (fire-and-forget — webhook must return quickly)
-    async def _run_and_deliver():
-        try:
-            from ..channel_outbound import deliver_run_reply
-
-            result = await run_agent(
-                agent_id=agent_id,
-                text=inbound.text,
-                user_id=inbound.external_user_id,
-                channel=platform,
-                trigger="user_message",
-                attachments=inbound.attachments or None,
-            )
-            # deliver_run_reply sends the recorded final answer plus any
-            # selected file snapshots — for failed runs the stored error
-            # message is the answer, same as the polling path.
-            if result.get("run_id"):
-                await deliver_run_reply(
-                    channel,
-                    run_id=result["run_id"],
-                    session_id=result["session_id"],
-                    chat_id=inbound.external_user_id,
-                    reply_to_message_id=inbound.message_id,
-                )
-            # A download-failure notice on a captioned message still gets a
-            # visible reply after the agent's answer.
-            if inbound.notice:
-                await channel.deliver(
-                    OutboundMessage(
-                        session_id="",
-                        text=inbound.notice,
-                        chat_id=inbound.external_user_id,
-                    )
-                )
-        except Exception:
-            log.error("Channel run failed", exc_info=True)
-
-    asyncio.create_task(_run_and_deliver())
+    except AdmissionOverload as exc:
+        log.error("webhook admission refused — %s", exc)
+        raise HTTPException(503, "overloaded — retry later") from exc
 
     return {"status": "accepted"}
 

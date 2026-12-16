@@ -66,6 +66,7 @@ async def _instantiate_channel(config: ChannelConfig) -> Channel | None:
             agent_id=config.agent_id,
             webhook_secret=config.webhook_secret,
         )
+        channel.channel_config_id = config.id
         if config.extra_config:
             try:
                 extra = json.loads(config.extra_config)

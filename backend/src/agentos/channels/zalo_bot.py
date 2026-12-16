@@ -516,67 +516,31 @@ class ZaloBotChannel(Channel):
                 )
                 return
 
-            # Download deferred media bytes now that access is confirmed.
-            await self.materialize_attachments(inbound)
-            notice_only = (
-                inbound.notice
-                and not inbound.attachments
-                and inbound.text.strip() in ("", "[sent an attachment]")
-            )
-            if notice_only:
+            # Durable admission (v0.2.10 W2/D05) — same seam as Telegram:
+            # commit before heavy work, FIFO lane owns media/run/delivery.
+            from .admission import AdmissionOverload, admit_and_drain, serialize_inbound_payload
+
+            chat_id = inbound.external_user_id
+            connection = self.channel_config_id or self.agent_id
+            event_identity = str(update.get("update_id") or inbound.message_id)
+            try:
+                await admit_and_drain(
+                    platform="zalo_bot",
+                    channel_config_id=self.channel_config_id,
+                    agent_id=self.agent_id,
+                    conversation_key=f"zalo_bot:{connection}:{chat_id}",
+                    actor_id=str(((update.get("message") or {}).get("from") or {}).get("id", "")),
+                    event_id=event_identity,
+                    dedup_key=f"zalo_bot:{connection}:{event_identity}",
+                    payload=serialize_inbound_payload(inbound),
+                )
+            except AdmissionOverload as exc:
+                log.error("Zalo Bot: admission refused — %s", exc)
                 await self.deliver(
                     OutboundMessage(
                         session_id="",
-                        text=inbound.notice or "",
-                        chat_id=inbound.external_user_id,
-                    )
-                )
-                return
-
-            log.info(
-                "Zalo Bot: processing update from %s: %s",
-                inbound.external_user_id,
-                inbound.text[:50],
-            )
-            await self.send_typing(inbound.external_user_id)
-
-            from ..channel_outbound import deliver_run_reply
-            from ..run_manager import get_run, start_run
-
-            result = await start_run(
-                agent_id=self.agent_id,
-                text=inbound.text,
-                user_id=inbound.external_user_id,
-                channel="zalo_bot",
-                trigger="user_message",
-                attachments=inbound.attachments or None,
-            )
-
-            # Wait for the run to complete so we can deliver the reply
-            run_id = result.get("run_id")
-            if run_id:
-                ctx = get_run(run_id)
-                if ctx:
-                    await ctx.task
-                    log.info("Zalo Bot: agent run status=%s", ctx.status)
-                else:
-                    log.warning("Zalo Bot: run context not found for %s", run_id)
-                await deliver_run_reply(
-                    self,
-                    run_id=run_id,
-                    session_id=result["session_id"],
-                    chat_id=inbound.external_user_id,
-                    reply_to_message_id=inbound.message_id,
-                )
-
-            # A download-failure notice on a captioned message still gets a
-            # visible reply after the agent's answer.
-            if inbound.notice:
-                await self.deliver(
-                    OutboundMessage(
-                        session_id="",
-                        text=inbound.notice,
-                        chat_id=inbound.external_user_id,
+                        text="I'm overloaded right now — please try again in a little while.",
+                        chat_id=chat_id,
                     )
                 )
 

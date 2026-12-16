@@ -586,9 +586,14 @@ async def lifespan(app: FastAPI):
     # background — channel startup involves network calls (webhook deletion,
     # API polls) that should not block the API from becoming available.
     from .channels import load_all_channels
+    from .channels.admission import prune_tombstones, recover_interrupted
 
     async def _load_channels():
         try:
+            # Recovery before ingress: stranded admissions reset/adopted so
+            # the first drained lanes see a clean state machine.
+            await recover_interrupted()
+            await prune_tombstones()
             await load_all_channels()
         except Exception:
             logging.getLogger("agentos.main").exception(
