@@ -269,6 +269,10 @@ async def agent_propose(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     if not isinstance(limits_raw, dict):
         errors.append("limits must be an object")
         limits_raw = {}
+    # Builder-flow defaults for children: the operator reviewing the card sees
+    # these exact numbers, so omit-means-default beats the builder improvising.
+    limits_raw.setdefault("max_turns_per_run", 200)
+    limits_raw.setdefault("max_cost_per_run", 10.0)
     try:
         limits = Limits(**limits_raw)
     except Exception as exc:

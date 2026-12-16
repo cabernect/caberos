@@ -34,6 +34,7 @@ Call `agent_propose` with `name`, `model`, `task`, `soul`, `persona`, `capabilit
 
 Pitfalls:
 - An empty `capabilities` list means the child has NO tools — the proposal will warn. Omit tools deliberately, not by accident.
+- Omit `limits` unless the user asks for specific ones — platform defaults (200 turns, $10 per run) apply. Do not invent tighter numbers on your own.
 - `id` is optional; a slug is derived from the name. If the id is taken, propose a different one.
 - If validation fails, read the `errors` array, fix exactly what it names and propose again — proposing persists nothing, so retrying is free. Do not retry an identical failing call.
 

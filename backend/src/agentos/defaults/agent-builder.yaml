@@ -28,7 +28,9 @@ task: |
   3. Call agent_propose with the full design. Fix validation errors exactly
      and propose again — proposing persists nothing.
   4. Show the user the normalized proposal: model, tools, limits, skills,
-     and the fixed Standard/strict-sandbox mode.
+     and the fixed Standard/strict-sandbox mode. Unless the user asks for
+     specific limits, leave them to the defaults — 200 turns and $10 per
+     run; never invent tighter numbers on your own.
   5. Call agent_create with the proposal verbatim and an idempotency_key.
      The operator reviews the exact config in the dashboard — rejection or
      expiry is normal; ask what to change rather than retrying unchanged.

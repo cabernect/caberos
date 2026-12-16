@@ -128,6 +128,16 @@ class TestPropose:
         expiry = datetime.fromisoformat(proposal["expires_at"])
         assert expiry > datetime.now(UTC)
 
+    async def test_omitted_limits_default_to_builder_flow_contract(self, db):
+        await _seed_provider(db)
+        config = _config(caps=list(AGENT_BUILDER_CAPABILITY_NAMES))
+        result = await _propose(db, config)
+        limits = result["proposal"]["config"]["limits"]
+        assert limits["max_turns_per_run"] == 200
+        assert limits["max_cost_per_run"] == 10.0
+        explicit = await _propose(db, config, limits={"max_cost_per_run": 2.0})
+        assert explicit["proposal"]["config"]["limits"]["max_cost_per_run"] == 2.0
+
     async def test_unknown_capability_rejected(self, db):
         await _seed_provider(db)
         config = _config(caps=list(AGENT_BUILDER_CAPABILITY_NAMES))
