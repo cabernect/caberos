@@ -736,7 +736,7 @@ async def test_download_lands_in_staging(tmp_path):
     )
     (srv / "data.csv").write_text("a,b\n1,2\n")
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(srv))
-    httpd = http.server.HTTPServer(("127.0.0.1", 0), handler)
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{httpd.server_port}/index.html"
 

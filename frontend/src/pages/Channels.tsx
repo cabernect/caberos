@@ -52,6 +52,10 @@ function modesFor(platform: string, supported?: string[]): string[] {
   return supported?.length ? supported : PLATFORM_MODES[platform] ?? ["polling", "webhook"];
 }
 
+function requiresExplicitAccess(platform: string): boolean {
+  return platform === "discord" || platform === "slack";
+}
+
 function defaultModeFor(platform: string): string {
   return modesFor(platform)[0];
 }
@@ -165,6 +169,8 @@ export function Channels() {
   const [appToken, setAppToken] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
   const [mode, setMode] = useState<string>("polling");
+  const [accessChoice, setAccessChoice] = useState<"" | "open" | "restricted">("");
+  const [accessChatIds, setAccessChatIds] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
@@ -214,6 +220,17 @@ export function Channels() {
     navigate(NAV_ROUTES[page]);
   };
 
+  const openAdd = (nextPlatform?: string) => {
+    if (nextPlatform) {
+      setPlatform(nextPlatform);
+      setMode(defaultModeFor(nextPlatform));
+    }
+    setAccessChoice("");
+    setAccessChatIds("");
+    setError("");
+    setShowAdd(true);
+  };
+
   const handleAdd = async () => {
     setError("");
     if (!agentId) {
@@ -228,6 +245,15 @@ export function Channels() {
       setError("Slack socket mode requires the app-level token");
       return;
     }
+    const explicitAccess = requiresExplicitAccess(platform);
+    if (explicitAccess && !accessChoice) {
+      setError("Choose who may message this agent");
+      return;
+    }
+    const parsedChatIds = accessChatIds
+      .split(/[\s,]+/)
+      .map((id) => id.trim())
+      .filter(Boolean);
     setSaving(true);
     try {
       await api.createChannel({
@@ -237,12 +263,19 @@ export function Channels() {
         app_token: appToken.trim() || undefined,
         webhook_secret: webhookSecret.trim() || undefined,
         mode,
+        allowed_chat_ids: explicitAccess
+          ? accessChoice === "open"
+            ? null
+            : parsedChatIds
+          : undefined,
       });
       setShowAdd(false);
       setBotToken("");
       setAppToken("");
       setWebhookSecret("");
       setMode(defaultModeFor(platform));
+      setAccessChoice("");
+      setAccessChatIds("");
       fetchData();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Failed to add channel");
@@ -396,7 +429,7 @@ export function Channels() {
           title="Channels"
           subtitle="Chat with your agents from the apps you already use."
           actions={
-            <Button onClick={() => setShowAdd(true)}>
+            <Button onClick={() => openAdd()}>
               <Plus />Add channel
             </Button>
           }
@@ -643,8 +676,10 @@ export function Channels() {
                           Chats allowed to message this bot can also reply{" "}
                           <code>approve &lt;ref&gt;</code>, <code>reject &lt;ref&gt;</code> or{" "}
                           <code>answer &lt;ref&gt; …</code> to pending approval and
-                          question prompts — no dashboard needed. On an open
-                          channel, anyone who finds the bot can decide.
+                          question prompts in that same conversation or thread — no
+                          dashboard needed. On an open group channel, anyone who finds
+                          the bot can decide there; actor identity is recorded, but
+                          there are no per-person roles.
                         </p>
                       )}
                       {ch.approval_policy === "auto_approve" && (
@@ -710,11 +745,7 @@ export function Channels() {
                       </div>
                       <Button
                         variant="secondary"
-                        onClick={() => {
-                          setPlatform(p.value);
-                          setMode(defaultModeFor(p.value));
-                          setShowAdd(true);
-                        }}
+                        onClick={() => openAdd(p.value)}
                       >
                         <Plus />Connect
                       </Button>
@@ -765,6 +796,10 @@ export function Channels() {
           setAppToken={setAppToken}
           webhookSecret={webhookSecret}
           setWebhookSecret={setWebhookSecret}
+          accessChoice={accessChoice}
+          setAccessChoice={setAccessChoice}
+          accessChatIds={accessChatIds}
+          setAccessChatIds={setAccessChatIds}
           mode={mode}
           setMode={setMode}
           saving={saving}
@@ -981,6 +1016,10 @@ function AddChannelModal({
   setAppToken,
   webhookSecret,
   setWebhookSecret,
+  accessChoice,
+  setAccessChoice,
+  accessChatIds,
+  setAccessChatIds,
   mode,
   setMode,
   saving,
@@ -999,6 +1038,10 @@ function AddChannelModal({
   setAppToken: (v: string) => void;
   webhookSecret: string;
   setWebhookSecret: (v: string) => void;
+  accessChoice: "" | "open" | "restricted";
+  setAccessChoice: (v: "" | "open" | "restricted") => void;
+  accessChatIds: string;
+  setAccessChatIds: (v: string) => void;
   mode: string;
   setMode: (v: string) => void;
   saving: boolean;
@@ -1110,6 +1153,53 @@ function AddChannelModal({
                 className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
               />
             </div>
+
+            {requiresExplicitAccess(platform) && (
+              <div>
+                <label className="mb-1 block text-[12px] text-ink-muted">Who may message this agent?</label>
+                <div className="space-y-2">
+                  <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line bg-surface px-3 py-2">
+                    <input
+                      type="radio"
+                      className="mt-0.5"
+                      checked={accessChoice === "open"}
+                      onChange={() => setAccessChoice("open")}
+                    />
+                    <span>
+                      <span className="block text-[13px] font-medium text-ink">Open access</span>
+                      <span className="block text-[11px] text-ink-faint">Anyone who finds the bot may message it.</span>
+                    </span>
+                  </label>
+                  <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line bg-surface px-3 py-2">
+                    <input
+                      type="radio"
+                      className="mt-0.5"
+                      checked={accessChoice === "restricted"}
+                      onChange={() => setAccessChoice("restricted")}
+                    />
+                    <span>
+                      <span className="block text-[13px] font-medium text-ink">Allowed chat IDs only</span>
+                      <span className="block text-[11px] text-ink-faint">Only the channel/chat IDs you choose may reach the agent.</span>
+                    </span>
+                  </label>
+                </div>
+                {accessChoice === "restricted" && (
+                  <input
+                    type="text"
+                    value={accessChatIds}
+                    onChange={(e) => setAccessChatIds(e.target.value)}
+                    placeholder="Comma-separated IDs — empty blocks all chats"
+                    className="mt-2 w-full rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+                  />
+                )}
+                <p className="mt-2 text-[11px] leading-relaxed text-ink-faint">
+                  In group channels, participants in an allowed conversation can approve,
+                  reject or answer actions for that same conversation. Actor identities are
+                  recorded, but CaberOS does not add per-person roles. Choose open access
+                  only when that authority is acceptable.
+                </p>
+              </div>
+            )}
 
             <div>
               <label className="mb-1 block text-[12px] text-ink-muted">Mode</label>

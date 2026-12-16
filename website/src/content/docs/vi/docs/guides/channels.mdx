@@ -38,11 +38,12 @@ Không expose agent chưa test và có quyền quá rộng qua public bot.
 3. Chọn platform.
 4. Bind một agent enabled.
 5. Nhập bot token.
-6. Chọn polling hoặc webhook nếu hỗ trợ.
-7. Webhook mode cần webhook secret.
-8. Save.
-9. Nhập platform chat ID và gửi test message.
-10. Gửi text thật và inspect run.
+6. Với Discord hoặc Slack, chọn rõ open access hoặc danh sách chat ID được phép. Trong group channel, người tham gia conversation được phép có thể gửi decision command hợp lệ ở đó.
+7. Chọn polling hoặc webhook nếu hỗ trợ.
+8. Webhook mode cần webhook secret.
+9. Save.
+10. Nhập platform chat ID và gửi test message.
+11. Gửi text thật và inspect run.
 
 Bot token được mã hóa. API chỉ báo token có tồn tại. Một platform-agent combination chỉ có một config.
 
@@ -108,7 +109,7 @@ Policy thiếu/không rõ fail closed thành deny. Policy chỉ ảnh hưởng c
 
 ## Decision replies
 
-Channel cũng có thể trả lời approval và câu hỏi làm rõ đang chờ trực tiếp, không cần mở dashboard. Ai được phép nhắn bot thì được phép quyết định — quyền decision đi theo cùng policy allowed-senders với chat. Trên channel mở, bất kỳ ai tìm thấy bot đều có thể approve; trên channel giới hạn, chỉ các chat trong allow-list mới quyết định được.
+Channel cũng có thể trả lời approval và câu hỏi làm rõ đang chờ trực tiếp, không cần mở dashboard. Quyền decision đi theo cùng policy allowed-senders với chat, và command phải thuộc đúng conversation hoặc thread sở hữu decision đang chờ. Trên channel mở, bất kỳ ai tìm thấy bot đều có thể approve trong conversation đó; trên channel giới hạn, chỉ các chat trong allow-list mới quyết định được. Với group channel, đây là lựa chọn truy cập cần cân nhắc: mọi người tham gia ở đó có thể approve hoặc reject action cho conversation chung. Actor identity được ghi lại, nhưng CaberOS không thêm role decision theo từng người.
 
 Khi một run thuộc session của channel cần quyết định, CaberOS sẽ gửi prompt tới chat đó:
 

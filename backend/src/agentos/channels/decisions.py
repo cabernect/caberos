@@ -66,6 +66,103 @@ def chat_may_decide(extra_config: str | None, chat_id: str) -> bool:
     return chat_id in {str(c) for c in allowed}
 
 
+def _parse_reply_address(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _thread_id(reply_address: Any) -> str:
+    return str(_parse_reply_address(reply_address).get("thread_id") or "")
+
+
+def _decision_scope_matches(
+    *,
+    run: Any,
+    session: Any,
+    platform: str,
+    chat_id: str,
+    conversation_key: str | None,
+    reply_address: dict[str, Any] | None,
+) -> bool:
+    """True when a decision command belongs to the run's conversation.
+
+    Older direct service callers may omit scope entirely; production adapters
+    pass D03 metadata, and then missing run provenance falls back only to the
+    legacy same-platform/same-chat route. Thread metadata is exact whenever
+    either side carries it — a root message cannot resolve a thread prompt.
+    """
+    if conversation_key is None and reply_address is None:
+        return True
+    if run is None:
+        return False
+
+    if conversation_key:
+        if run.conversation_key:
+            if str(run.conversation_key) != str(conversation_key):
+                return False
+        elif (
+            session is None
+            or session.channel != platform
+            or str(session.external_user_id or "") != str(chat_id)
+            or (session.conversation_key and str(session.conversation_key) != str(conversation_key))
+        ):
+            return False
+    elif run.conversation_key:
+        return False
+    elif (
+        session is None
+        or session.channel != platform
+        or str(session.external_user_id or "") != str(chat_id)
+    ):
+        return False
+
+    incoming_thread = _thread_id(reply_address)
+    run_reply = _parse_reply_address(getattr(run, "reply_address", None))
+    run_thread = str(run_reply.get("thread_id") or "")
+    if not run_reply:
+        run_thread = _thread_id(getattr(session, "reply_address", None))
+    if incoming_thread or run_thread:
+        return incoming_thread == run_thread
+    return True
+
+
+async def _rows_in_decision_scope(
+    db: AsyncSession,
+    rows: list[Any],
+    *,
+    platform: str,
+    chat_id: str,
+    conversation_key: str | None,
+    reply_address: dict[str, Any] | None,
+) -> list[Any]:
+    if conversation_key is None and reply_address is None:
+        return rows
+    from ..models.run import Run
+    from ..models.session import Session
+
+    scoped = []
+    for row in rows:
+        run = await db.get(Run, row.run_id)
+        session = await db.get(Session, run.session_id) if run is not None else None
+        if _decision_scope_matches(
+            run=run,
+            session=session,
+            platform=platform,
+            chat_id=chat_id,
+            conversation_key=conversation_key,
+            reply_address=reply_address,
+        ):
+            scoped.append(row)
+    return scoped
+
+
 def decision_ref(request_id: str) -> str:
     return request_id[:8]
 
@@ -163,7 +260,14 @@ async def _load_channel_config(db: AsyncSession, platform: str, agent_id: str) -
 
 
 async def try_channel_decision(
-    *, platform: str, agent_id: str, chat_id: str, text: str
+    *,
+    platform: str,
+    agent_id: str,
+    chat_id: str,
+    text: str,
+    conversation_key: str | None = None,
+    reply_address: dict[str, Any] | None = None,
+    actor_id: str | None = None,
 ) -> str | None:
     """Handle a channel message as a decision command.
 
@@ -187,10 +291,31 @@ async def try_channel_decision(
         if verb in ("approve", "reject") and rest:
             return f"Usage: {verb} <ref>"
 
-        actor = f"{platform}:{chat_id}"[:36]
+        actor_subject = str(actor_id or chat_id)
+        actor = f"{platform}:{actor_subject}"[:36]
         if verb in ("approve", "reject"):
-            return await _resolve_approval(db, agent_id, ref, verb, actor)
-        return await _resolve_elicitation(db, agent_id, ref, rest, actor)
+            return await _resolve_approval(
+                db,
+                agent_id,
+                ref,
+                verb,
+                actor,
+                platform=platform,
+                chat_id=chat_id,
+                conversation_key=conversation_key,
+                reply_address=reply_address,
+            )
+        return await _resolve_elicitation(
+            db,
+            agent_id,
+            ref,
+            rest,
+            actor,
+            platform=platform,
+            chat_id=chat_id,
+            conversation_key=conversation_key,
+            reply_address=reply_address,
+        )
 
 
 async def _deliver_reply(*, platform: str, agent_id: str, inbound: Any, text: str) -> None:
@@ -251,6 +376,9 @@ async def maybe_handle_decision(*, platform: str, agent_id: str, inbound: Any) -
             agent_id=agent_id,
             chat_id=inbound.external_user_id,
             text=text,
+            conversation_key=getattr(inbound, "conversation_key", None),
+            reply_address=getattr(inbound, "reply_address", None),
+            actor_id=getattr(inbound, "actor_id", None),
         )
     if reply is None:
         return False
@@ -259,7 +387,16 @@ async def maybe_handle_decision(*, platform: str, agent_id: str, inbound: Any) -
 
 
 async def _resolve_approval(
-    db: AsyncSession, agent_id: str, ref: str, verb: str, actor: str
+    db: AsyncSession,
+    agent_id: str,
+    ref: str,
+    verb: str,
+    actor: str,
+    *,
+    platform: str,
+    chat_id: str,
+    conversation_key: str | None,
+    reply_address: dict[str, Any] | None,
 ) -> str:
     from ..models.approval import ApprovalRequest
     from ..models.run import Run
@@ -278,6 +415,14 @@ async def _resolve_approval(
         )
         .scalars()
         .all()
+    )
+    rows = await _rows_in_decision_scope(
+        db,
+        list(rows),
+        platform=platform,
+        chat_id=chat_id,
+        conversation_key=conversation_key,
+        reply_address=reply_address,
     )
     if not rows:
         return f"No approval matching '{ref}'."
@@ -310,7 +455,16 @@ async def _resolve_approval(
 
 
 async def _resolve_elicitation(
-    db: AsyncSession, agent_id: str, ref: str, answer: str, actor: str
+    db: AsyncSession,
+    agent_id: str,
+    ref: str,
+    answer: str,
+    actor: str,
+    *,
+    platform: str,
+    chat_id: str,
+    conversation_key: str | None,
+    reply_address: dict[str, Any] | None,
 ) -> str:
     from ..models.elicitation import ElicitationRequest
     from ..models.run import Run
@@ -329,6 +483,14 @@ async def _resolve_elicitation(
         )
         .scalars()
         .all()
+    )
+    rows = await _rows_in_decision_scope(
+        db,
+        list(rows),
+        platform=platform,
+        chat_id=chat_id,
+        conversation_key=conversation_key,
+        reply_address=reply_address,
     )
     if not rows:
         return f"No question matching '{ref}'."

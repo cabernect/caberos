@@ -1,11 +1,12 @@
 # HANDOFF - v0.2.10 W2 channel foundation
 
-Branch: `feat/channels-w2`; commit `1bf5807` contains the W2.1/W2.3/W2.4
-implementation slice. The current uncommitted tree adds the verified W2.5
-configuration/identity/secret-handling slice.
+Branch: `feat/channels-w2`; commit `7d1980d` contains the W2.1/W2.3/W2.4/W2.5
+implementation slices. The current uncommitted tree adds the W2.6
+thread-aware decision/access-selection slice.
 Plan spec: `docs/plans/v0.2.10/02-channel-foundation.md`.
-Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`
-and `docs/plans/v0.2.10/test_result/2026-12-16-w2.5-progress.md`.
+Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`,
+`docs/plans/v0.2.10/test_result/2026-12-16-w2.5-progress.md` and
+`docs/plans/v0.2.10/test_result/2026-12-16-w2.6-progress.md`.
 Start a session with: "Continue v0.2.10 W2 on branch feat/channels-w2 -
 read HANDOFF.md first, use ponytail."
 Repo rule: **ask before committing or pushing**. Do not commit merely because
@@ -77,7 +78,7 @@ the tree is green.
   real httpx transport wrappers can stringify to `""`; never leave a blank
   operator-facing error.
 
-## Done in the current uncommitted tree — W2.5
+## Done in commit `7d1980d` — W2.5
 
 ### Modes, tokens and read boundaries
 
@@ -121,18 +122,77 @@ the tree is green.
   remove controls, platform-specific mode radios and honest W3/W4 transport
   guidance.
 
+## Done in the current uncommitted tree — W2.6
+
+### Thread-scoped deterministic decisions
+
+- `try_channel_decision` now accepts normalized `conversation_key`,
+  `reply_address` and `actor_id`; production `maybe_handle_decision` wiring
+  passes them from adapter/admission-rehydrated inbound messages.
+- Scoped approvals/questions resolve only rows belonging to the same exact
+  conversation key. If either side carries a thread ID, it must match exactly:
+  root messages cannot resolve thread prompts and cross-thread commands miss.
+- A run's own reply address remains authoritative. Session reply provenance is
+  only a legacy fallback when the run has no address, so a newer thread cannot
+  steal or block a root conversation's pending decision.
+- Direct legacy service callers that omit all scope metadata keep the old
+  agent-wide reference behavior. Scoped calls can use only the legacy
+  same-platform/same-chat fallback for pre-D03 rows (including
+  reply-address-only partial metadata); keyed rows cannot escape
+  into another workspace/channel/thread or dashboard/unscoped run.
+- Candidate lookup and pending-only/first-valid-response/usage-error semantics
+  remain the existing deterministic service; decisions still bypass admission
+  and never enter FIFO lanes.
+- Decision audit actors prefer verified platform `actor_id` where available,
+  preserving chat identity as the legacy fallback. This records group actors
+  without adding per-person authority roles.
+- The resolver reloads the current channel row at execution time. Disabled
+  channels and chats removed from the current allow-list cannot resolve stale
+  pending decisions.
+
+### Explicit Discord/Slack access selection and disclosure
+
+- Creating a new Discord or Slack channel now requires the
+  `allowed_chat_ids` field to be explicitly present: `null` selects open
+  access, a list selects restricted access. Omitting the field is a 422;
+  Telegram/Zalo create semantics are unchanged.
+- The Add Channel UI requires an explicit open/restricted choice for Discord
+  and Slack, lets the operator seed restricted chat/channel IDs, warns that an
+  empty list blocks all chats, and discloses that group participants in an
+  allowed conversation can approve/reject/answer actions there.
+- Channel cards and English/Vietnamese channel docs now describe same-conversation
+  or same-thread decision scope, group participant authority and actor audit
+  limits. `docs/TECHNICAL.md` records the resolver contract.
+
 ## Verification already green for this slice
 
+W2.6 gates:
+
 - `cd backend && uv run ruff check src/ tests/` — pass.
-- `cd backend && uv run ruff format --check src/ tests/` — pass, 408 files.
-- `cd backend && uv run pytest -q` — **2326 passed, 4 skipped**.
+- `cd backend && uv run ruff format --check src/ tests/` — pass, 410 files.
+- `cd backend && uv run pytest -q` — **2338 passed, 4 skipped**.
+- Focused decision suite (`tests/test_delivery_decisions.py`) — **45 passed**.
+- Browser/scheduler flake regression slice — **47 passed**.
 - `cd frontend && npm run lint` — pass, warnings only.
 - `cd frontend && npm run build` — pass.
+- `cd website && npm run build` — pass with the already-installed Node
+  v22.23.5 binary on PATH; the default v22.22.3 is below the website engine
+  floor. Locale coverage, Astro check and static build all passed.
+
+Earlier W2.5 gates:
+
+- Full backend suite at that point — **2326 passed, 4 skipped**.
 - Focused W2.5 suites (`tests/test_channels.py` + `tests/test_channel_lifecycle.py`)
   — **132 passed**; admission suite — **91 passed**.
 - Earlier W2.1/W2.3/W2.4 focused channel/chat selection — **125 passed**.
 - Migration columns were smoke-checked on the dev SQLite DB: sessions, runs and
   channel_outbound_files all have the additive columns.
+
+W2.6 also hardened two pre-existing asynchronous tests that repeatedly blocked
+full-suite verification: the browser download fixture now uses a threading
+HTTP server for Chromium's parallel connections, and the scheduler notification
+assertion polls instead of assuming a fixed 200 ms landing time. Product
+behavior is unchanged.
 
 ## Browser/manual QA already performed
 
@@ -160,13 +220,22 @@ and submitting without it produced `Slack socket mode requires the app-level
 token` without creating a channel. Browser console had zero errors. Live
 screenshots are temporary under `/tmp/caberos-w25qa/shots/`, not repo fixtures.
 
+W2.6 browser QA reused the same isolated environment after restarting the QA
+backend. Discord Add Channel showed the explicit access radio choices and
+submitting without one produced `Choose who may message this agent`; no
+channel was created. Slack Socket Mode setup showed the same disclosure, and
+selecting `Allowed chat IDs only` exposed the final ID-field copy
+`Comma-separated IDs — empty blocks all chats`. Browser console had zero
+errors. Temporary screenshots: `w26-discord-access-validation.png` and
+`w26-slack-restricted-access.png` under `/tmp/caberos-w25qa/shots/`.
+
 ## Key decisions to not relitigate
 
 - Run linkage crash window: serialized per-conversation execution makes
   adoption unambiguous; crash between run start and link commit remains the
   accepted tiny window. Recovery never re-runs linked rows.
 - Decisions never enter admission — adapters resolve them pre-admission, which
-  is the D05 bypass. Thread-aware matching is still W2.6.
+  is the D05 bypass.
 - Webhook ACK happens after admission commit. `admit_and_drain` awaits only the
   commit, not the FIFO lane.
 - Admission payload cap is 8000 chars and must remain valid JSON. Text is the
@@ -178,15 +247,15 @@ screenshots are temporary under `/tmp/caberos-w25qa/shots/`, not repo fixtures.
 
 ## Next in order
 
-1. Inspect `git status`/`git diff` before editing; new work should build on
-   `1bf5807` and must still ask before any commit or push.
-2. W2.6: thread-aware deterministic decision matching and group-authority
-   disclosure; preserve deny/open/restricted behavior. Check unfinished
-   W0.6/W0.9 fixture/planning gates first.
-3. W2.7: finish reply-address use for scheduler destinations and chat-picker
+1. Inspect `git status`/`git diff` before editing; new work builds on
+   `7d1980d` plus the uncommitted W2.6 tree and must still ask before any
+   commit or push.
+2. W2.7: finish reply-address use for scheduler destinations and chat-picker
    responses; do not put composite session keys in adapter chat IDs.
-4. W2.8/W2.9: cleanup/overload visibility, restart matrix, token rotation,
+3. W2.8/W2.9: cleanup/overload visibility, restart matrix, token rotation,
    revoked access, duplicate same-bot configs and cross-agent/thread isolation.
+   Check unfinished W0.6/W0.9 fixture/planning gates before relying on the
+   Slack/Discord transport details.
 
 ## Gotchas
 
@@ -201,6 +270,3 @@ screenshots are temporary under `/tmp/caberos-w25qa/shots/`, not repo fixtures.
 - `channel_send_file` test fixtures often insert channels directly into
   `_active_channels` in disabled initial lifecycle state; tighten readiness
   checks only after updating those fixtures deliberately.
-- Earlier in the pass `tests/test_browser.py::test_download_lands_in_staging`
-  failed once with an empty staged file, then passed repeatedly in isolation;
-  the final full suite passed. Treat as browser-timing flake unless reproducible.

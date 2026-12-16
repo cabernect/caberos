@@ -2,11 +2,13 @@
 
 Status: in progress on `feat/channels-w2` (on main; PR #132 merged).
 W2.1, W2.3 and W2.4 are implemented and verified in commit `1bf5807`;
-W2.5 is implemented and verified in the current uncommitted tree. W2.6-W2.9
-remain open. Depends on W0; D03-D06. Owns A06-A10.
+W2.5 is implemented and verified in commit `7d1980d`; W2.6 is implemented
+and verified in the current uncommitted tree. W2.7-W2.9 remain open.
+Depends on W0; D03-D06. Owns A06-A10.
 Mid-implementation state lives in `HANDOFF.md` at the repo root, not here.
-Progress evidence: `test_result/2026-12-16-w2.1-w2.4-progress.md` and
-`test_result/2026-12-16-w2.5-progress.md`.
+Progress evidence: `test_result/2026-12-16-w2.1-w2.4-progress.md`,
+`test_result/2026-12-16-w2.5-progress.md` and
+`test_result/2026-12-16-w2.6-progress.md`.
 
 ## Outcome
 
@@ -40,7 +42,7 @@ This is not a generalized message broker or another execution engine.
   separate Slack app token; prevent secrets in read projections, generic JSON,
   audit payloads, logs, diagnostics or crash reports. Verify bot/workspace
   identity before accepting events; detect duplicate listener ownership.
-- [ ] W2.6 Reuse allow-list and deterministic decision services with thread-aware
+- [x] W2.6 Reuse allow-list and deterministic decision services with thread-aware
   matching and current-config revalidation. Disclose group decision authority
   and require explicit access selection for new Discord/Slack setups. Preserve
   old policy semantics and test deny/open/restricted behavior separately.

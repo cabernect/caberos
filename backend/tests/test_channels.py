@@ -567,6 +567,70 @@ class TestChannelAPI:
         assert resp.status_code == 200
         assert resp.json()["allowed_chat_ids"] is None
 
+    def test_discord_slack_create_requires_explicit_access_selection(self, client, db_session):
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "discord",
+                "agent_id": "agent-discord-missing-access",
+                "bot_token": "token",
+                "enabled": False,
+            },
+        )
+        assert resp.status_code == 422
+        assert "explicit access selection" in resp.json()["detail"]
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "discord",
+                "agent_id": "agent-discord-open",
+                "bot_token": "token",
+                "enabled": False,
+                "allowed_chat_ids": None,
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["allowed_chat_ids"] is None
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "slack",
+                "agent_id": "agent-slack-missing-access",
+                "bot_token": "xoxb-token",
+                "app_token": "xapp-token",
+                "enabled": False,
+            },
+        )
+        assert resp.status_code == 422
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "slack",
+                "agent_id": "agent-slack-restricted",
+                "bot_token": "xoxb-token",
+                "app_token": "xapp-token",
+                "enabled": False,
+                "allowed_chat_ids": [],
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["allowed_chat_ids"] == []
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "telegram",
+                "agent_id": "agent-telegram-implicit-open",
+                "bot_token": "token",
+                "enabled": False,
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["allowed_chat_ids"] is None
+
     def test_platform_specific_mode_validation(self, client, db_session):
         resp = client.post(
             "/api/channels",
@@ -584,6 +648,7 @@ class TestChannelAPI:
             "/api/channels",
             json={
                 "platform": "discord",
+                "allowed_chat_ids": None,
                 "agent_id": "agent-1",
                 "bot_token": "token",
                 "mode": "gateway",
@@ -603,6 +668,7 @@ class TestChannelAPI:
             "/api/channels",
             json={
                 "platform": "slack",
+                "allowed_chat_ids": None,
                 "agent_id": "agent-1",
                 "bot_token": bot_secret,
                 "mode": "socket",
@@ -615,6 +681,7 @@ class TestChannelAPI:
             "/api/channels",
             json={
                 "platform": "slack",
+                "allowed_chat_ids": None,
                 "agent_id": "agent-1",
                 "bot_token": bot_secret,
                 "app_token": app_secret,
@@ -637,6 +704,7 @@ class TestChannelAPI:
             "/api/channels",
             json={
                 "platform": "slack",
+                "allowed_chat_ids": None,
                 "agent_id": "agent-1",
                 "bot_token": "xoxb-old",
                 "app_token": "xapp-old",
@@ -715,6 +783,7 @@ class TestChannelAPI:
             "/api/channels",
             json={
                 "platform": "slack",
+                "allowed_chat_ids": None,
                 "agent_id": "agent-1",
                 "bot_token": "xoxb-unusual-create-secret",
                 "app_token": "xapp-unusual-create-secret",

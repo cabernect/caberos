@@ -429,11 +429,22 @@ async def test_channel_chats_survives_session_history(db, env):
 
 
 class _Inbound:
-    def __init__(self, text: str, chat_id: str = CHAT):
+    def __init__(
+        self,
+        text: str,
+        chat_id: str = CHAT,
+        *,
+        actor_id: str | None = None,
+        conversation_key: str | None = None,
+        reply_address: dict | None = None,
+    ):
         self.text = text
         self.external_user_id = chat_id
         self.session_id = "s1"
         self.message_id = "m1"
+        self.actor_id = actor_id
+        self.conversation_key = conversation_key
+        self.reply_address = reply_address
 
 
 @pytest.mark.asyncio
@@ -506,6 +517,306 @@ async def test_decision_approve_resolves_pending(db, env):
     assert "already approved" in reply2
     await db.refresh(approval)
     assert approval.status == "approved"
+    approval_registry.cleanup(approval.id)
+
+
+@pytest.mark.asyncio
+async def test_decision_records_verified_actor_when_available(db, env):
+    await _seed_run(db, session_channel=PLATFORM)
+    approval = ApprovalRequest(
+        id=str(uuid.uuid4()),
+        run_id="r1",
+        call_id="call-actor",
+        capability_name="terminal",
+        args="{}",
+        status="pending",
+    )
+    db.add(approval)
+    await db.commit()
+    approval_registry.register(approval.id, session_id="s1", capability="terminal", args={})
+
+    reply = await try_channel_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        chat_id=CHAT,
+        text=f"approve {approval.id[:8]}",
+        actor_id="platform-user-99",
+    )
+    assert reply is not None and reply.startswith("Approval")
+    await db.refresh(approval)
+    assert approval.decided_by == f"{PLATFORM}:platform-user-99"
+    approval_registry.cleanup(approval.id)
+
+
+async def _seed_scoped_channel_run(
+    db,
+    *,
+    suffix: str,
+    conversation_key: str,
+    thread_id: str | None = None,
+) -> tuple[Run, Session]:
+    contact = Contact(
+        id=f"c-{suffix}",
+        channel=PLATFORM,
+        bot_id=AGENT_ID,
+        external_user_id=CHAT,
+    )
+    reply = {"chat_id": CHAT}
+    if thread_id:
+        reply["thread_id"] = thread_id
+    session = Session(
+        id=f"s-{suffix}",
+        agent_id=AGENT_ID,
+        contact_id=contact.id,
+        channel=PLATFORM,
+        external_user_id=CHAT,
+        channel_config_id="chan-1",
+        conversation_key=conversation_key,
+        reply_address=json.dumps(reply),
+    )
+    run = Run(
+        id=f"r-{suffix}",
+        session_id=session.id,
+        contact_id=contact.id,
+        agent_id=AGENT_ID,
+        status="awaiting_approval",
+        trigger="user_message",
+        channel_config_id="chan-1",
+        conversation_key=conversation_key,
+        reply_address=json.dumps(reply),
+    )
+    db.add_all([contact, session, run])
+    await db.commit()
+    return run, session
+
+
+async def _add_pending_approval(db, run_id: str, suffix: str) -> ApprovalRequest:
+    approval = ApprovalRequest(
+        id=str(uuid.uuid4()),
+        run_id=run_id,
+        call_id=f"call-{suffix}",
+        capability_name="terminal",
+        args="{}",
+        status="pending",
+    )
+    db.add(approval)
+    await db.commit()
+    approval_registry.register(approval.id, session_id="s1", capability="terminal", args={})
+    return approval
+
+
+@pytest.mark.asyncio
+async def test_thread_scoped_decision_resolves_only_in_same_thread(db, env):
+    key = f"{PLATFORM}:chan-1:{CHAT}:root-1"
+    run, _session = await _seed_scoped_channel_run(
+        db, suffix="thread-match", conversation_key=key, thread_id="root-1"
+    )
+    approval = await _add_pending_approval(db, run.id, "thread-match")
+    ref = decision_ref(approval.id)
+
+    cross_thread = await try_channel_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        chat_id=CHAT,
+        text=f"approve {ref}",
+        conversation_key=key,
+        reply_address={"chat_id": CHAT, "thread_id": "root-2"},
+    )
+    assert "No approval matching" in cross_thread
+    await db.refresh(approval)
+    assert approval.status == "pending"
+
+    same_thread = await try_channel_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        chat_id=CHAT,
+        text=f"approve {ref}",
+        conversation_key=key,
+        reply_address={"chat_id": CHAT, "thread_id": "root-1"},
+    )
+    assert "approved" in same_thread
+    await db.refresh(approval)
+    assert approval.status == "approved"
+    approval_registry.cleanup(approval.id)
+
+
+@pytest.mark.asyncio
+async def test_root_decision_does_not_inherit_newer_session_thread(db, env):
+    key = f"{PLATFORM}:chan-1:{CHAT}"
+    run, session = await _seed_scoped_channel_run(
+        db, suffix="root-stable", conversation_key=key, thread_id=None
+    )
+    session.reply_address = json.dumps({"chat_id": CHAT, "thread_id": "newer-thread"})
+    await db.commit()
+    approval = await _add_pending_approval(db, run.id, "root-stable")
+    ref = decision_ref(approval.id)
+
+    reply = await try_channel_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        chat_id=CHAT,
+        text=f"approve {ref}",
+        conversation_key=key,
+        reply_address={"chat_id": CHAT},
+    )
+    assert "approved" in reply
+    await db.refresh(approval)
+    assert approval.status == "approved"
+    approval_registry.cleanup(approval.id)
+
+
+@pytest.mark.asyncio
+async def test_decision_reference_does_not_escape_conversation_or_workspace_scope(db, env):
+    key = "slack:chan-1:T1:C1:root-1"
+    run, _session = await _seed_scoped_channel_run(
+        db, suffix="scope-escape", conversation_key=key, thread_id="root-1"
+    )
+    approval = await _add_pending_approval(db, run.id, "scope-escape")
+    ref = decision_ref(approval.id)
+
+    for bad_key, bad_reply in (
+        ("slack:chan-1:T2:C1:root-1", {"chat_id": CHAT, "thread_id": "root-1"}),
+        ("slack:chan-1:T1:C2:root-1", {"chat_id": CHAT, "thread_id": "root-1"}),
+        ("slack:chan-1:T1:C1:root-9", {"chat_id": CHAT, "thread_id": "root-9"}),
+    ):
+        reply = await try_channel_decision(
+            platform=PLATFORM,
+            agent_id=AGENT_ID,
+            chat_id=CHAT,
+            text=f"reject {ref}",
+            conversation_key=bad_key,
+            reply_address=bad_reply,
+        )
+        assert "No approval matching" in reply
+        await db.refresh(approval)
+        assert approval.status == "pending"
+    approval_registry.cleanup(approval.id)
+
+
+@pytest.mark.asyncio
+async def test_thread_scoped_answer_resolves_only_in_same_thread(db, env):
+    key = f"{PLATFORM}:chan-1:{CHAT}:root-answer"
+    run, _session = await _seed_scoped_channel_run(
+        db, suffix="answer-thread", conversation_key=key, thread_id="root-answer"
+    )
+    elicitation = ElicitationRequest(
+        id=str(uuid.uuid4()),
+        run_id=run.id,
+        call_id="call-answer-thread",
+        question="Which market?",
+        status="pending",
+    )
+    db.add(elicitation)
+    await db.commit()
+    elicitation_registry.register(elicitation.id)
+    ref = decision_ref(elicitation.id)
+
+    cross = await try_channel_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        chat_id=CHAT,
+        text=f"answer {ref} Vietnam",
+        conversation_key=key,
+        reply_address={"chat_id": CHAT},
+    )
+    assert "No question matching" in cross
+    await db.refresh(elicitation)
+    assert elicitation.status == "pending"
+
+    same = await try_channel_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        chat_id=CHAT,
+        text=f"answer {ref} Vietnam",
+        conversation_key=key,
+        reply_address={"chat_id": CHAT, "thread_id": "root-answer"},
+    )
+    assert "accepted" in same
+    await db.refresh(elicitation)
+    assert elicitation.status == "answered"
+    elicitation_registry.cleanup(elicitation.id)
+
+
+@pytest.mark.asyncio
+async def test_reply_only_scope_does_not_cross_chats(db, env):
+    await _seed_run(db, session_channel=PLATFORM)
+    approval = await _add_pending_approval(db, "r1", "reply-only-scope")
+    ref = decision_ref(approval.id)
+
+    cross_chat = await try_channel_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        chat_id=OTHER_CHAT,
+        text=f"approve {ref}",
+        reply_address={"chat_id": OTHER_CHAT},
+    )
+    assert "No approval matching" in cross_chat
+    await db.refresh(approval)
+    assert approval.status == "pending"
+
+    same_chat = await try_channel_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        chat_id=CHAT,
+        text=f"approve {ref}",
+        reply_address={"chat_id": CHAT},
+    )
+    assert "approved" in same_chat
+    await db.refresh(approval)
+    assert approval.status == "approved"
+    approval_registry.cleanup(approval.id)
+
+
+@pytest.mark.asyncio
+async def test_scoped_channel_decision_cannot_resolve_dashboard_or_unscoped_run(db, env):
+    await _seed_run(db)  # legacy/session-less shape: no channel or conversation key
+    approval = await _add_pending_approval(db, "r1", "dashboard-scope")
+    ref = decision_ref(approval.id)
+
+    reply = await try_channel_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        chat_id=CHAT,
+        text=f"approve {ref}",
+        conversation_key=f"{PLATFORM}:chan-1:{CHAT}",
+        reply_address={"chat_id": CHAT},
+    )
+    assert "No approval matching" in reply
+    await db.refresh(approval)
+    assert approval.status == "pending"
+    approval_registry.cleanup(approval.id)
+
+
+@pytest.mark.asyncio
+async def test_decision_revalidates_current_channel_config(db, env):
+    await _seed_run(db)
+    approval = await _add_pending_approval(db, "r1", "config-revalidation")
+    cfg = await db.get(ChannelConfig, "chan-1")
+    cfg.extra_config = json.dumps({"allowed_chat_ids": [OTHER_CHAT]})
+    await db.commit()
+
+    reply = await try_channel_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        chat_id=CHAT,
+        text=f"approve {decision_ref(approval.id)}",
+    )
+    assert "cannot send decisions" in reply
+    await db.refresh(approval)
+    assert approval.status == "pending"
+
+    cfg.extra_config = json.dumps({"allowed_chat_ids": [CHAT]})
+    cfg.enabled = False
+    await db.commit()
+    reply = await try_channel_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        chat_id=CHAT,
+        text=f"approve {decision_ref(approval.id)}",
+    )
+    assert "cannot send decisions" in reply
+    await db.refresh(approval)
+    assert approval.status == "pending"
     approval_registry.cleanup(approval.id)
 
 
@@ -583,6 +894,59 @@ async def test_decision_bypasses_queued_admissions_without_new_run(db, env, monk
 
 
 @pytest.mark.asyncio
+async def test_media_caption_cannot_authorize_decision(db, env, monkeypatch):
+    run, _session = await _seed_run(db, session_channel=PLATFORM)
+    approval = ApprovalRequest(
+        id=str(uuid.uuid4()),
+        run_id=run.id,
+        call_id="call-caption",
+        capability_name="terminal",
+        args="{}",
+        status="pending",
+    )
+    db.add(approval)
+    await db.commit()
+    approval_registry.register(approval.id, session_id="s1", capability="terminal", args={})
+
+    admission_calls = []
+
+    def fake_admit_and_drain(**kwargs):
+        admission_calls.append(kwargs)
+        return asyncio.create_task(asyncio.sleep(0))
+
+    monkeypatch.setattr(admission_module, "admit_and_drain", fake_admit_and_drain)
+    channel = TelegramChannel("token", AGENT_ID)
+    channel.channel_config_id = "chan-1"
+
+    await channel._process_update(
+        {
+            "update_id": 1000,
+            "message": {
+                "message_id": 1000,
+                "chat": {"id": CHAT},
+                "from": {"id": 111},
+                "caption": f"approve {decision_ref(approval.id)}",
+                "photo": [
+                    {
+                        "file_id": "photo-file",
+                        "file_unique_id": "photo-unique",
+                        "width": 90,
+                        "height": 90,
+                        "file_size": 100,
+                    }
+                ],
+            },
+        }
+    )
+
+    await db.refresh(approval)
+    assert approval.status == "pending"
+    assert admission_calls
+    assert not env.delivered
+    approval_registry.cleanup(approval.id)
+
+
+@pytest.mark.asyncio
 async def test_decision_reject_pending(db, env):
     await _seed_run(db)
     approval = ApprovalRequest(
@@ -650,6 +1014,37 @@ async def test_decision_usage_errors(db, env):
         platform=PLATFORM, agent_id=AGENT_ID, chat_id=CHAT, text="approve deadbeef"
     )
     assert "No approval" in reply
+
+
+@pytest.mark.asyncio
+async def test_maybe_handle_decision_propagates_inbound_actor(db, env):
+    await _seed_run(db, session_channel=PLATFORM)
+    approval = ApprovalRequest(
+        id=str(uuid.uuid4()),
+        run_id="r1",
+        call_id="call-inbound-actor",
+        capability_name="terminal",
+        args="{}",
+        status="pending",
+    )
+    db.add(approval)
+    await db.commit()
+    approval_registry.register(approval.id, session_id="s1", capability="terminal", args={})
+
+    consumed = await maybe_handle_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        inbound=_Inbound(
+            f"approve {approval.id[:8]}",
+            actor_id="inbound-user-7",
+            conversation_key=f"{PLATFORM}:chan-1:{CHAT}",
+            reply_address={"chat_id": CHAT},
+        ),
+    )
+    assert consumed is True
+    await db.refresh(approval)
+    assert approval.decided_by == f"{PLATFORM}:inbound-user-7"
+    approval_registry.cleanup(approval.id)
 
 
 @pytest.mark.asyncio

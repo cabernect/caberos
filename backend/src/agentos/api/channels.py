@@ -52,10 +52,10 @@ class ChannelCreate(BaseModel):
     mode: str | None = None  # platform-specific default when omitted
     extra_config: dict[str, Any] | None = None
     approval_policy: str = "deny"  # auto_approve, operator, deny
-    # Inbound allow-list: null/omitted = anyone may message the agent; a list
-    # (even empty) = only these chat IDs reach the pipeline. The same policy
-    # also gates decision replies (approve/reject/answer <ref>) — whoever may
-    # chat may decide (v0.2.8).
+    # Inbound allow-list: null = anyone may message the agent; a list
+    # (even empty) = only these chat IDs reach the pipeline. New Discord/Slack
+    # configs must send the field explicitly; other platforms preserve omitted
+    # as open. The same policy also gates decision replies.
     allowed_chat_ids: list[str] | None = None
 
 
@@ -184,6 +184,12 @@ async def create_channel(
         raise HTTPException(422, "Bot token is required")
     if req.platform == "slack" and mode == "socket" and req.enabled and not app_token:
         raise HTTPException(422, "Slack socket mode requires an app-level token")
+    if req.platform in {"discord", "slack"} and "allowed_chat_ids" not in req.model_fields_set:
+        raise HTTPException(
+            422,
+            f"New {req.platform} channels require an explicit access selection: "
+            "pass allowed_chat_ids as null for open access or a list for an allow-list",
+        )
 
     extra = dict(req.extra_config or {})
     _validate_extra_config(extra, (bot_token, app_token, _secret_text(req.webhook_secret)))

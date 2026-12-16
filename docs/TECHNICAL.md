@@ -147,6 +147,22 @@ ID to paste into settings. `notify_pending_decision` mirrors a pending
 prompt into the run's channel chat when that session's chat may decide;
 delivery failures are logged, never raised.
 
+v0.2.10/W2.6 scopes deterministic decisions to the owning conversation.
+Production adapters pass the normalized `conversation_key` and reply address
+into the resolver; a keyed run must match that key exactly, and thread IDs
+are exact whenever either side carries one, so a root/cross-thread message
+cannot resolve a thread prompt. Direct legacy service callers that omit all
+scope metadata retain the old agent-wide reference behavior; scoped calls may
+fall back only to the legacy same-platform/same-chat route for pre-D03 rows,
+including when only reply-address metadata is present.
+The resolver reloads the current channel row at execution time and rejects
+disabled or no-longer-allowed chats rather than trusting stale admission
+state. When the adapter supplies a verified `actor_id`, decision audit fields
+record that platform actor; older paths retain the chat fallback. Creating a
+new Discord or Slack channel requires the `allowed_chat_ids` field to be
+explicitly present (`null` = open, list = restricted) so group decision
+authority is a deliberate setup choice.
+
 ## 4. Data model (`models/`)
 
 Tables, grouped:

@@ -40,11 +40,12 @@ Do not expose an untested broadly privileged agent through a public bot.
 3. Choose the platform.
 4. Bind one enabled agent.
 5. Enter the bot token.
-6. Choose polling or webhook where supported.
-7. For webhook mode, set a webhook secret.
-8. Save the channel.
-9. Enter a platform chat ID and send the built-in test message.
-10. Send a real inbound text message and inspect its run.
+6. For Discord or Slack, explicitly choose open access or an allowed-chat-ID list. In group channels, participants in an allowed conversation can issue valid decision commands there.
+7. Choose polling or webhook where supported.
+8. For webhook mode, set a webhook secret.
+9. Save the channel.
+10. Enter a platform chat ID and send the built-in test message.
+11. Send a real inbound text message and inspect its run.
 
 CaberOS permits one configuration for the same platform and agent combination. Use a different agent or remove the existing configuration before creating another identical binding.
 
@@ -156,7 +157,7 @@ Use `deny` for new channels. Move to `operator` only if someone reliably monitor
 
 ## Decision replies
 
-A channel can also answer pending approvals and clarifying questions directly, without opening the dashboard. Whoever may message the bot may decide — decision authority follows the same allowed-senders policy as chat. On an open channel that means anyone who finds the bot can approve; on a restricted channel only the chats in the allow-list can.
+A channel can also answer pending approvals and clarifying questions directly, without opening the dashboard. Decision authority follows the same allowed-senders policy as chat, and the command must belong to the same conversation or thread that owns the pending decision. On an open channel that means anyone who finds the bot can approve in that conversation; on a restricted channel only the chats in the allow-list can. In a group channel this is an explicit access decision: every participant there may be able to approve or reject actions for that shared conversation. Actor identity is recorded, but CaberOS does not add per-person decision roles.
 
 When a run on that channel's session needs a decision, CaberOS posts a prompt to that chat:
 
