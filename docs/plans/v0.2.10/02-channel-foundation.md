@@ -1,8 +1,8 @@
 # W2 - Shared Channel Admission, Identity And Lifecycle
 
 Status: in progress on `feat/channels-w2` (on main; PR #132 merged).
-W2.1, W2.3 and W2.4 are implemented and verified in the current uncommitted
-working tree; W2.5-W2.9 remain open. Depends on W0; D03-D06. Owns A06-A10.
+W2.1, W2.3 and W2.4 are implemented and verified in commit `1bf5807`;
+W2.5-W2.9 remain open. Depends on W0; D03-D06. Owns A06-A10.
 Mid-implementation state lives in `HANDOFF.md` at the repo root, not here.
 Progress evidence: `test_result/2026-12-16-w2.1-w2.4-progress.md`.
 

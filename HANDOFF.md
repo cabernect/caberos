@@ -1,7 +1,7 @@
 # HANDOFF - v0.2.10 W2 channel foundation
 
-Branch: `feat/channels-w2` (base `6d35e31`; W2.1/W2.3/W2.4 work is still
-uncommitted in the working tree).
+Branch: `feat/channels-w2`; commit `1bf5807` contains the W2.1/W2.3/W2.4
+implementation slice.
 Plan spec: `docs/plans/v0.2.10/02-channel-foundation.md`.
 Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`.
 Start a session with: "Continue v0.2.10 W2 on branch feat/channels-w2 -
@@ -21,7 +21,7 @@ the tree is green.
 - PR #132 / commit `8a8667c` is the durable-admission base. The present dirty
   tree builds on it.
 
-## Done in the current uncommitted tree
+## Done in commit `1bf5807`
 
 ### W2.1 — normalized identity/reply metadata
 
@@ -75,7 +75,7 @@ the tree is green.
   real httpx transport wrappers can stringify to `""`; never leave a blank
   operator-facing error.
 
-## Verification already green on this dirty tree
+## Verification already green for this slice
 
 - `cd backend && uv run ruff check src/ tests/` — pass.
 - `cd backend && uv run ruff format --check src/ tests/` — pass, 408 files.
@@ -122,18 +122,17 @@ Isolated synthetic QA only, never replacing the normal dev DB: backend
 
 ## Next in order
 
-1. Inspect `git diff` before editing; this tree is large and uncommitted.
-2. Commit only after asking the operator. A coherent commit is the current
-   W2.1 + W2.3-proof + W2.4 slice plus docs/evidence.
-3. W2.5: platform-specific `gateway`/`socket` mode model/API/UI, token
+1. Inspect `git status`/`git diff` before editing; new work should build on
+   `1bf5807` and must still ask before any commit or push.
+2. W2.5: platform-specific `gateway`/`socket` mode model/API/UI, token
    presence/update/clear semantics, encrypted Slack app token storage,
    secret-leak audit, verified identity before accepting events, duplicate
    listener ownership detection. Check unfinished W0.6/W0.9 decisions first.
-4. W2.6: thread-aware deterministic decision matching and group-authority
+3. W2.6: thread-aware deterministic decision matching and group-authority
    disclosure; preserve deny/open/restricted behavior.
-5. W2.7: finish reply-address use for scheduler destinations and chat-picker
+4. W2.7: finish reply-address use for scheduler destinations and chat-picker
    responses; do not put composite session keys in adapter chat IDs.
-6. W2.8/W2.9: cleanup/overload visibility, restart matrix, token rotation,
+5. W2.8/W2.9: cleanup/overload visibility, restart matrix, token rotation,
    revoked access, duplicate same-bot configs and cross-agent/thread isolation.
 
 ## Gotchas
