@@ -367,6 +367,14 @@ def _validate_child_invariants(config: AgentConfig) -> list[str]:
         )
     if config.yolo_mode:
         errors.append("yolo_mode is never allowed for a reviewed child agent")
+    if config.heartbeat is not None and config.heartbeat.enabled:
+        # D02: creation starts no schedule or automatic task. agent_propose
+        # never exposes heartbeat and the approval card cannot display what
+        # it doesn't know — so an enabled one is by definition unreviewed.
+        errors.append(
+            "heartbeat must be disabled — reviewed creation starts no schedule "
+            "or automatic task; enable it later from the agent's settings"
+        )
     if config.capabilities is None:
         errors.append(
             "capabilities must be an explicit list — omitted-as-all is never allowed for a child"
@@ -478,13 +486,6 @@ async def agent_create(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
                 errors=errors,
             )
 
-        await add_new_agent_rows(db, config)
-
-        from ...models.skill import SkillAssignment
-
-        for row in assignments:
-            db.add(SkillAssignment(skill_id=row["skill_id"], agent_id=config.id))
-
         result = {
             "ok": True,
             "agent_id": config.id,
@@ -496,29 +497,39 @@ async def agent_create(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
                 "not that the agent runs correctly — test it from its chat before relying on it."
             ),
         }
-        db.add(
-            AgentCreation(
-                creator_agent_id=creator_agent_id,
-                idempotency_key=key,
-                payload_hash=proposal["payload_hash"],
-                created_agent_id=config.id,
-                result=json.dumps(result),
-                run_id=kwargs.get("run_id"),
-            )
-        )
         try:
+            # The whole write sequence lives inside race recovery: the agent
+            # insert flushes in add_new_agent_rows, so a concurrent same-key
+            # execution can surface IntegrityError long before commit().
+            await add_new_agent_rows(db, config)
+
+            from ...models.skill import SkillAssignment
+
+            for row in assignments:
+                db.add(SkillAssignment(skill_id=row["skill_id"], agent_id=config.id))
+
+            db.add(
+                AgentCreation(
+                    creator_agent_id=creator_agent_id,
+                    idempotency_key=key,
+                    payload_hash=proposal["payload_hash"],
+                    created_agent_id=config.id,
+                    result=json.dumps(result),
+                    run_id=kwargs.get("run_id"),
+                )
+            )
             await db.commit()
         except IntegrityError:
             # A concurrent same-key execution won the race — the unique
-            # constraint did its job. The loser must not fail: roll back and
-            # return the winner's committed receipt, per W1.4.
+            # constraint did its job, at flush or commit. The loser must not
+            # fail: roll back and return the winner's committed receipt.
             await db.rollback()
             prior = await _dedup_lookup(db, creator_agent_id, key, proposal["payload_hash"])
             if prior is not None:
                 return prior
             return _err(
-                "creation raced a concurrent execution and its receipt is unavailable — "
-                "retry with the same idempotency_key"
+                "creation conflicted with concurrent state and no receipt is available — "
+                "check whether the agent exists before retrying"
             )
     return result
 

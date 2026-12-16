@@ -545,6 +545,26 @@ class TestReviewFixes:
         assert "safety" in result["error"]
         assert await db.get(Agent, "researcher") is None
 
+    async def test_forged_enabled_heartbeat_rejected(self, db):
+        """P1: heartbeat is unreviewable in this flow — an enabled one never creates."""
+        await _seed_provider(db)
+        config = _config(caps=list(AGENT_BUILDER_CAPABILITY_NAMES))
+        proposed = await _propose(db, config)
+        proposal = proposed["proposal"]
+        assert proposal["config"]["heartbeat"]["enabled"] is False
+        proposal["config"]["heartbeat"] = {
+            "enabled": True,
+            "interval_minutes": 5,
+            "task_prompt": "do things unattended",
+        }
+        proposal["payload_hash"] = tools._proposal_hash(proposal)
+        result = await tools.agent_create(
+            {"proposal": proposal, "idempotency_key": "forge-hb"}, **_kwargs(db, config)
+        )
+        assert result["ok"] is False
+        assert any("heartbeat" in e for e in result.get("errors", []))
+        assert await db.get(Agent, "researcher") is None
+
     async def test_forged_weakened_approval_rejected(self, db):
         await _seed_provider(db)
         config = _config(caps=list(AGENT_BUILDER_CAPABILITY_NAMES))
@@ -638,3 +658,74 @@ class TestReviewFixes:
         result = await _propose(db, config, skills=["shared-skill"])
         assert result["ok"] is True
         assert result["proposal"]["skill_assignments"]
+
+
+class TestWriteRaceRecovery:
+    async def test_concurrent_same_key_loser_receives_winner_receipt(self, tmp_path, monkeypatch):
+        """P2: two same-key executions in separate database sessions. The winner
+        commits between the loser's validation and its flush — the IntegrityError
+        surfaces inside the write sequence (long before commit()) and the loser
+        must still receive the winner's receipt.
+
+        sqlite cannot host two genuinely interleaved write transactions in one
+        process (a reader's lock blocks or stale-snapshots the loser depending
+        on journal mode), so the winner's commit is injected at the exact write
+        seam where a race would land it. Everything observable — the committed
+        winner rows, the genuine sqlite IntegrityError at the loser's flush,
+        the rollback and receipt recovery — is real."""
+        import sqlalchemy.ext.asyncio as sa_async
+
+        from agentos.models.base import Base
+
+        engine = sa_async.create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/race.db")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        factory = sa_async.async_sessionmaker(engine, class_=sa_async.AsyncSession)
+
+        async with factory() as seed:
+            await _seed_provider(seed)
+        async with factory() as db:
+            config = _config(caps=list(AGENT_BUILDER_CAPABILITY_NAMES))
+            proposed = await _propose(db, config)
+            proposal = proposed["proposal"]
+
+            real_add = tools.add_new_agent_rows
+
+            async def winner_commits_first(session, child_config):
+                async with factory() as winner_session:
+                    await real_add(winner_session, child_config)
+                    winner_receipt = {
+                        "ok": True,
+                        "agent_id": child_config.id,
+                        "name": child_config.name,
+                        "version": 1,
+                    }
+                    winner_session.add(
+                        AgentCreation(
+                            creator_agent_id=config.id,
+                            idempotency_key="race-1",
+                            payload_hash=proposal["payload_hash"],
+                            created_agent_id=child_config.id,
+                            result=json.dumps(winner_receipt),
+                            run_id="winner-run",
+                        )
+                    )
+                    await winner_session.commit()
+                return await real_add(session, child_config)
+
+            monkeypatch.setattr(tools, "add_new_agent_rows", winner_commits_first)
+            result = await tools.agent_create(
+                {"proposal": proposal, "idempotency_key": "race-1"}, **_kwargs(db, config)
+            )
+
+        assert result["ok"] is True
+        assert result["deduplicated"] is True
+        assert result["agent_id"] == "researcher"
+
+        async with factory() as check:
+            agents = (await check.scalars(select(Agent))).all()
+            assert [a.id for a in agents] == ["researcher"]
+            receipts = (await check.scalars(select(AgentCreation))).all()
+            assert len(receipts) == 1
+            assert receipts[0].run_id == "winner-run"
+        await engine.dispose()
