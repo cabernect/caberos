@@ -13,6 +13,7 @@ from sqlalchemy import select
 
 from ..db import async_session_factory
 from ..models.channel_config import ChannelConfig
+from ..redaction import exception_text
 from ..secret_store import decrypt
 from .base import Channel
 
@@ -23,6 +24,13 @@ _channel_classes: dict[str, type[Channel]] = {}
 
 # Active channel instances: (platform, agent_id) → Channel
 _active_channels: dict[tuple[str, str], Channel] = {}
+
+# Verified listener ownership: (platform, public identity key) → registry key.
+# The claim happens after handshake but before a polling/gateway/socket
+# listener starts, so two agents cannot compete for the same bot's events.
+_listener_owners: dict[tuple[str, str], tuple[str, str]] = {}
+_listener_owner_lock = asyncio.Lock()
+_LISTENER_MODES = {"polling", "gateway", "socket"}
 
 
 def register_channel_class(platform: str, cls: type[Channel]) -> None:
@@ -72,6 +80,13 @@ async def _instantiate_channel(config: ChannelConfig) -> Channel | None:
         return None
 
     try:
+        if not config.encrypted_bot_token:
+            log.warning(
+                "Channel %s for agent %s has no bot token",
+                config.platform,
+                config.agent_id,
+            )
+            return None
         bot_token = decrypt(config.encrypted_bot_token)
         channel = cls(
             bot_token=bot_token,
@@ -79,6 +94,8 @@ async def _instantiate_channel(config: ChannelConfig) -> Channel | None:
             webhook_secret=config.webhook_secret,
         )
         channel.channel_config_id = config.id
+        if config.encrypted_app_token:
+            channel.app_token = decrypt(config.encrypted_app_token)
         if config.extra_config:
             try:
                 extra = json.loads(config.extra_config)
@@ -94,28 +111,73 @@ async def _instantiate_channel(config: ChannelConfig) -> Channel | None:
         # Lifecycle ownership starts asynchronously: readiness requires the
         # platform handshake, and a slow token check must not block the API.
         # Reload/shutdown cancels and awaits this task before replacement.
-        channel._lifecycle_task = asyncio.create_task(channel.start(config.mode))
+        channel._lifecycle_task = asyncio.create_task(_start_owned_channel(channel, config))
 
         return channel
-    except Exception:
+    except Exception as exc:
         log.error(
-            "Failed to load channel %s for agent %s",
+            "Failed to load channel %s for agent %s\n%s",
             config.platform,
             config.agent_id,
-            exc_info=True,
+            exception_text(exc, include_traceback=True),
         )
         return None
+
+
+async def _claim_listener_owner(channel: Channel, registry_key: tuple[str, str], mode: str) -> None:
+    if mode not in _LISTENER_MODES:
+        return
+    owner_key = channel.listener_owner_key()
+    if not owner_key:
+        raise RuntimeError("verified platform identity has no listener ownership id")
+    lookup = (channel.platform, owner_key)
+    async with _listener_owner_lock:
+        existing = _listener_owners.get(lookup)
+        if existing is not None and existing != registry_key:
+            raise RuntimeError(
+                f"duplicate listener identity — already connected for agent {existing[1]}"
+            )
+        _listener_owners[lookup] = registry_key
+        channel._listener_owner_key = owner_key
+
+
+async def _unclaim_listener_owner(channel: Channel, registry_key: tuple[str, str]) -> None:
+    owner_key = getattr(channel, "_listener_owner_key", None)
+    if not owner_key:
+        return
+    lookup = (channel.platform, owner_key)
+    async with _listener_owner_lock:
+        if _listener_owners.get(lookup) == registry_key:
+            _listener_owners.pop(lookup, None)
+    channel._listener_owner_key = None
+
+
+async def _start_owned_channel(channel: Channel, config: ChannelConfig) -> None:
+    registry_key = (config.platform, config.agent_id)
+
+    async def claim(owner: Channel) -> None:
+        await _claim_listener_owner(owner, registry_key, config.mode)
+
+    try:
+        await channel.start(config.mode, ownership_claim=claim)
+    finally:
+        # A failed/cancelled startup must not keep a stale ownership claim
+        # that blocks a later token rotation or reload.
+        if channel.lifecycle_state != "ready":
+            await _unclaim_listener_owner(channel, registry_key)
 
 
 async def _release_channel(channel: Channel | None) -> None:
     """Cancel startup and await listener ownership release."""
     if channel is None:
         return
+    registry_key = (channel.platform, channel.agent_id)
     stop = getattr(channel, "stop", None)
     if stop is not None:
         await stop()
     elif hasattr(channel, "stop_polling"):
         await channel.stop_polling()
+    await _unclaim_listener_owner(channel, registry_key)
 
 
 async def reload_channel(config: ChannelConfig) -> Channel | None:

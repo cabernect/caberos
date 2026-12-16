@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import settings
 from .models.channel_outbound import ChannelOutboundFile
+from .redaction import exception_text
 
 if TYPE_CHECKING:
     from .channels.base import OutboundFile
@@ -264,7 +265,8 @@ async def deliver_run_reply(
             result = await channel.deliver(outbound)
         except Exception as exc:
             # Ambiguous acceptance — mark uncertain, never claim sent/failed.
-            safe = str(exc).replace(getattr(channel, "bot_token", "\x00"), "***")[:300]
+            redacter = getattr(channel, "_redact_exception", None)
+            safe = (redacter(exc) if redacter else exception_text(exc))[:300]
             await mark_uncertain(db, rows, f"{type(exc).__name__}: {safe}")
             await db.commit()
             return {"success": False, "error": f"{type(exc).__name__}: {safe}", "uncertain": True}

@@ -1012,10 +1012,12 @@ export interface ChannelInfo {
   platform: string;
   agent_id: string;
   enabled: boolean;
-  mode: string; // "polling" or "webhook"
+  mode: string; // platform-specific: polling/webhook/gateway/socket
   has_webhook_secret: boolean;
   webhook_url: string;
   has_token: boolean;
+  has_app_token?: boolean;
+  supported_modes?: string[];
   extra_config: Record<string, unknown> | null;
   /** null = anyone may message the agent; a list (even empty) = only these chat IDs.
       The same policy also gates decision replies (approve/reject/answer). */

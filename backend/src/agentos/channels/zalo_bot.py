@@ -255,8 +255,12 @@ class ZaloBotChannel(Channel):
                 kept.append(att)
             except MediaError as exc:
                 failures.append(f"{att.filename}: {exc}")
-            except Exception:
-                log.exception("Zalo Bot: media download failed for %s", att.filename)
+            except Exception as exc:
+                log.error(
+                    "Zalo Bot: media download failed for %s — %s",
+                    att.filename,
+                    self._redact_exception(exc),
+                )
                 failures.append(f"{att.filename}: download failed")
         inbound.attachments = kept
         if failures:
@@ -285,7 +289,7 @@ class ZaloBotChannel(Channel):
                 )
                 if isinstance(resp, dict):
                     if not resp.get("ok", True):
-                        err = resp.get("description", "unknown error")
+                        err = self._redact_text(resp.get("description") or "unknown error")
                         log.error("Zalo Bot sendMessage failed: %s", err)
                         parts.append({"kind": "text", "status": "failed", "error": err[:300]})
                         return {
@@ -299,11 +303,11 @@ class ZaloBotChannel(Channel):
                     )
                 parts.append({"kind": "text", "status": "sent", "message_id": last_message_id})
             except Exception as e:
-                log.error("Zalo Bot deliver failed: %r", e)
+                log.error("Zalo Bot deliver failed: %s", self._redact_exception(e))
                 parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
                 return {
                     "success": False,
-                    "error": str(e),
+                    "error": self._redact_exception(e),
                     "message_id": last_message_id,
                     "parts": parts,
                     "uncertain": True,
@@ -337,7 +341,7 @@ class ZaloBotChannel(Channel):
                 method, fields, file_field, filename, mime or None, f.data
             )
         except Exception as e:
-            log.error("Zalo Bot file send failed (%s): %r", filename, e)
+            log.error("Zalo Bot file send failed (%s): %s", filename, self._redact_exception(e))
             return {
                 "kind": "file",
                 "file_id": f.id,
@@ -346,7 +350,7 @@ class ZaloBotChannel(Channel):
                 "error": type(e).__name__,
             }
         if isinstance(resp, dict) and resp.get("ok") is False:
-            err = str(resp.get("description") or "send rejected")[:300]
+            err = self._redact_text(resp.get("description") or "send rejected")[:300]
             return {
                 "kind": "file",
                 "file_id": f.id,
@@ -462,7 +466,7 @@ class ZaloBotChannel(Channel):
                             if self.lifecycle_state == "reconnecting":
                                 self._set_lifecycle("ready")
                             continue  # No updates during long-poll — normal, poll again
-                        desc = resp.get("description", "unknown error")
+                        desc = self._redact_text(resp.get("description") or "unknown error")
                         self._set_lifecycle("reconnecting", desc)
                         log.error("Zalo Bot getUpdates failed: %s", desc)
                         await asyncio.sleep(error_backoff)
@@ -490,7 +494,7 @@ class ZaloBotChannel(Channel):
                 raise
             except Exception as e:
                 self._set_lifecycle("reconnecting", e)
-                log.error("Zalo Bot poll loop error: %r", e)
+                log.error("Zalo Bot poll loop error: %s", self._redact_exception(e))
                 await asyncio.sleep(error_backoff)
                 error_backoff = min(error_backoff * 2, 300)  # cap at 5 min
 
@@ -558,10 +562,10 @@ class ZaloBotChannel(Channel):
                     or str(((update.get("message") or {}).get("from") or {}).get("id", "")),
                     event_id=inbound.event_id or event_identity,
                     dedup_key=f"zalo_bot:{connection}:{event_identity}",
-                    payload=serialize_inbound_payload(inbound),
+                    payload=serialize_inbound_payload(inbound, self._secret_values()),
                 )
             except AdmissionOverload as exc:
-                log.error("Zalo Bot: admission refused — %s", exc)
+                log.error("Zalo Bot: admission refused — %s", self._redact_exception(exc))
                 await self.deliver(
                     OutboundMessage(
                         session_id="",
@@ -570,8 +574,8 @@ class ZaloBotChannel(Channel):
                     )
                 )
 
-        except Exception:
-            log.error("Zalo Bot: failed to process update", exc_info=True)
+        except Exception as exc:
+            log.error("Zalo Bot: failed to process update\n%s", self._redact_exception_trace(exc))
 
     def format_text(self, text: str) -> str:
         """Zalo Bot supports markdown — pass through."""

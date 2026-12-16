@@ -233,8 +233,12 @@ class TelegramChannel(Channel):
                 kept.append(att)
             except MediaError as exc:
                 failures.append(f"{att.filename}: {exc}")
-            except Exception:
-                log.exception("Telegram: media download failed for %s", att.filename)
+            except Exception as exc:
+                log.error(
+                    "Telegram: media download failed for %s — %s",
+                    att.filename,
+                    self._redact_exception(exc),
+                )
                 failures.append(f"{att.filename}: download failed")
         inbound.attachments = kept
         if failures:
@@ -310,21 +314,23 @@ class TelegramChannel(Channel):
                         {
                             "kind": "text",
                             "status": "failed",
-                            "error": str(resp.get("description") or "send rejected")[:300],
+                            "error": self._redact_text(resp.get("description") or "send rejected")[
+                                :300
+                            ],
                         }
                     )
                     return {
                         "success": False,
-                        "error": str(resp.get("description") or "send rejected"),
+                        "error": self._redact_text(resp.get("description") or "send rejected"),
                         "message_id": last_message_id,
                         "parts": parts,
                     }
             except Exception as e:
-                log.error("Telegram deliver failed: %r", e)
+                log.error("Telegram deliver failed: %s", self._redact_exception(e))
                 parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
                 return {
                     "success": False,
-                    "error": str(e),
+                    "error": self._redact_exception(e),
                     "message_id": last_message_id,
                     "parts": parts,
                     "uncertain": True,
@@ -365,7 +371,7 @@ class TelegramChannel(Channel):
                 f.data,
             )
         except Exception as e:
-            log.error("Telegram file send failed (%s): %r", filename, e)
+            log.error("Telegram file send failed (%s): %s", filename, self._redact_exception(e))
             return {
                 "kind": "file",
                 "file_id": f.id,
@@ -386,7 +392,7 @@ class TelegramChannel(Channel):
             "file_id": f.id,
             "filename": filename,
             "status": "failed",
-            "error": str(resp.get("description") or "send rejected")[:300],
+            "error": self._redact_text(resp.get("description") or "send rejected")[:300],
         }
 
     async def send_typing(self, chat_id: str) -> None:
@@ -476,7 +482,10 @@ class TelegramChannel(Channel):
 
                 if not resp.get("ok"):
                     self._set_lifecycle("reconnecting", resp.get("description") or "poll failed")
-                    log.error("Telegram getUpdates failed: %s", resp.get("description"))
+                    log.error(
+                        "Telegram getUpdates failed: %s",
+                        self._redact_text(resp.get("description") or ""),
+                    )
                     await asyncio.sleep(5)  # Back off on error
                     continue
 
@@ -496,7 +505,7 @@ class TelegramChannel(Channel):
                 raise
             except Exception as e:
                 self._set_lifecycle("reconnecting", e)
-                log.error("Telegram poll loop error: %r", e)
+                log.error("Telegram poll loop error: %s", self._redact_exception(e))
                 await asyncio.sleep(5)  # Back off on unexpected error
 
     async def _process_update(self, update: dict[str, Any]) -> None:
@@ -577,10 +586,10 @@ class TelegramChannel(Channel):
                     ),
                     event_id=inbound.event_id or str(update.get("update_id", "")),
                     dedup_key=dedup_key,
-                    payload=serialize_inbound_payload(inbound),
+                    payload=serialize_inbound_payload(inbound, self._secret_values()),
                 )
             except AdmissionOverload as exc:
-                log.error("Telegram: admission refused — %s", exc)
+                log.error("Telegram: admission refused — %s", self._redact_exception(exc))
                 await self.deliver(
                     OutboundMessage(
                         session_id="",
@@ -589,8 +598,8 @@ class TelegramChannel(Channel):
                     )
                 )
 
-        except Exception:
-            log.error("Telegram: failed to process update", exc_info=True)
+        except Exception as exc:
+            log.error("Telegram: failed to process update\n%s", self._redact_exception_trace(exc))
 
     def format_text(self, text: str) -> str:
         """Pass through markdown — Telegram supports it natively."""

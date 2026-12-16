@@ -1761,6 +1761,7 @@ export const api = {
     platform: string;
     agent_id: string;
     bot_token: string;
+    app_token?: string;
     webhook_secret?: string;
     mode?: string;
     allowed_chat_ids?: string[] | null;
@@ -1773,7 +1774,11 @@ export const api = {
     id: string,
     data: {
       bot_token?: string;
+      app_token?: string;
+      remove_bot_token?: boolean;
+      remove_app_token?: boolean;
       webhook_secret?: string;
+      remove_webhook_secret?: boolean;
       enabled?: boolean;
       mode?: string;
       agent_id?: string;

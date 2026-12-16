@@ -242,8 +242,12 @@ class ZaloOAChannel(Channel):
                 kept.append(att)
             except MediaError as exc:
                 failures.append(f"{att.filename}: {exc}")
-            except Exception:
-                log.exception("Zalo OA: attachment download failed for %s", att.filename)
+            except Exception as exc:
+                log.error(
+                    "Zalo OA: attachment download failed for %s — %s",
+                    att.filename,
+                    self._redact_exception(exc),
+                )
                 failures.append(f"{att.filename}: download failed")
         inbound.attachments = kept
         if failures:
@@ -274,7 +278,7 @@ class ZaloOAChannel(Channel):
                     last_msg_id = resp.get("data", {}).get("message_id")
                     parts.append({"kind": "text", "status": "sent", "message_id": last_msg_id})
                 else:
-                    error_msg = resp.get("message", "Unknown Zalo OA error")
+                    error_msg = self._redact_text(resp.get("message") or "Unknown Zalo OA error")
                     log.error("Zalo OA deliver failed: %s (error=%s)", error_msg, resp.get("error"))
                     parts.append({"kind": "text", "status": "failed", "error": error_msg[:300]})
                     return {
@@ -284,11 +288,11 @@ class ZaloOAChannel(Channel):
                         "parts": parts,
                     }
             except Exception as e:
-                log.error("Zalo OA deliver failed: %r", e)
+                log.error("Zalo OA deliver failed: %s", self._redact_exception(e))
                 parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
                 return {
                     "success": False,
-                    "error": str(e),
+                    "error": self._redact_exception(e),
                     "message_id": last_msg_id,
                     "parts": parts,
                     "uncertain": True,
@@ -356,7 +360,7 @@ class ZaloOAChannel(Channel):
                 },
             )
         except Exception as e:
-            log.error("Zalo OA file send failed (%s): %r", filename, e)
+            log.error("Zalo OA file send failed (%s): %s", filename, self._redact_exception(e))
             return self._file_part(f, filename, "uncertain", type(e).__name__)
 
         if resp.get("error") == 0 or resp.get("error") is None:

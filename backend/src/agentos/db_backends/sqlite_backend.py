@@ -222,6 +222,7 @@ class SQLiteBackend(DatabaseBackend):
             ("mcp_servers", "require_approval", "BOOLEAN DEFAULT 1"),
             ("mcp_servers", "oauth_config", "TEXT"),
             ("channel_configs", "mode", "VARCHAR(20) DEFAULT 'polling'"),
+            ("channel_configs", "encrypted_app_token", "TEXT"),
             ("sessions", "channel", "VARCHAR(50)"),
             ("sessions", "external_user_id", "VARCHAR(255)"),
             ("channel_configs", "approval_policy", "VARCHAR(20) DEFAULT 'deny'"),

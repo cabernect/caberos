@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from ..redaction import exception_text, redact_json_with_secrets, redact_with_secrets
+
 
 @dataclass
 class OutputConstraints:
@@ -80,6 +82,10 @@ class Channel(ABC):
 
     def __init__(self, bot_token: str, agent_id: str, webhook_secret: str = ""):
         self.bot_token = bot_token
+        # Optional secondary credential (Slack app-level token). Assigned by
+        # the registry after construction so older adapter constructors stay
+        # unchanged; used only for redaction until W4 opens Socket Mode.
+        self.app_token = ""
         self.agent_id = agent_id
         self.webhook_secret = webhook_secret
         # ChannelConfig row id — connection identity for admission dedup and
@@ -113,10 +119,19 @@ class Channel(ABC):
             cause = getattr(cause, "__cause__", None) or getattr(cause, "__context__", None)
         if not text:
             text = type(error).__name__
-        text = text[:500]
-        if self.bot_token:
-            text = text.replace(self.bot_token, "***")
-        return text[:300]
+        return self._redact_text(text)[:300]
+
+    def _secret_values(self) -> tuple[str, ...]:
+        return (self.bot_token, self.app_token, self.webhook_secret)
+
+    def _redact_text(self, text: object) -> str:
+        return redact_with_secrets(text, self._secret_values())
+
+    def _redact_exception(self, error: BaseException) -> str:
+        return exception_text(error, self._secret_values())
+
+    def _redact_exception_trace(self, error: BaseException) -> str:
+        return exception_text(error, self._secret_values(), include_traceback=True)
 
     def _set_lifecycle(self, state: str, error: object | None = None) -> None:
         now = datetime.now(UTC)
@@ -140,7 +155,7 @@ class Channel(ABC):
         if stopper is not None:
             await stopper()
 
-    async def start(self, mode: str) -> None:
+    async def start(self, mode: str, ownership_claim=None) -> None:
         """Connect this channel's ingress lifecycle.
 
         Ready is never object construction: the platform handshake must succeed
@@ -155,6 +170,11 @@ class Channel(ABC):
             self._set_lifecycle("connecting")
             try:
                 identity = await asyncio.wait_for(self.handshake(), timeout=10)
+                self.lifecycle_identity = redact_json_with_secrets(
+                    dict(identity or {}), self._secret_values()
+                )
+                if ownership_claim is not None:
+                    await ownership_claim(self)
                 if mode == "polling":
                     starter = getattr(self, "start_polling", None)
                     if starter is None:
@@ -164,7 +184,6 @@ class Channel(ABC):
                     raise RuntimeError(f"{mode} mode is not implemented for this channel")
                 elif mode != "webhook":
                     raise RuntimeError(f"unsupported channel mode: {mode}")
-                self.lifecycle_identity = dict(identity or {})
                 self._set_lifecycle("ready")
             except Exception as exc:
                 with contextlib.suppress(Exception):
@@ -212,6 +231,15 @@ class Channel(ABC):
             else None,
             "identity": dict(self.lifecycle_identity),
         }
+
+    def listener_owner_key(self) -> str:
+        """Stable public identity used to detect duplicate listener owners.
+
+        This is a platform account/workspace id, never a token or secret.
+        Empty means the adapter did not expose enough verified identity for
+        ownership detection.
+        """
+        return str(self.lifecycle_identity.get("id") or "")
 
     def chat_allowed(self, chat_id: str) -> bool:
         """True when this chat may reach the agent under the allow-list."""

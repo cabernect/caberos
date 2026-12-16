@@ -360,6 +360,38 @@ class TestPayload:
         assert len(encoded) <= 8000
         assert json.loads(encoded)["text"]  # valid JSON, never a truncated string
 
+    def test_serialize_redacts_configured_secret_material_before_persistence(self):
+        from agentos.pipeline import Attachment, InboundMessage
+
+        inbound = InboundMessage(
+            channel="slack",
+            bot_id="a",
+            external_user_id="C123",
+            text="token xapp-unit-test-secret and xoxb-unit-test-secret",
+            message_id="m-secret",
+            session_id=None,
+            new_session=False,
+            reply_address={"channel": "C123", "token": "xapp-unit-test-secret"},
+            attachments=[
+                Attachment(
+                    type="file",
+                    mime_type="text/plain",
+                    data="",
+                    filename="secret.txt",
+                    remote={"url": "https://files.example/xoxb-unit-test-secret"},
+                )
+            ],
+        )
+
+        payload = serialize_inbound_payload(
+            inbound, ("xoxb-unit-test-secret", "xapp-unit-test-secret", "t")
+        )
+        encoded = json.dumps(payload)
+
+        assert "xapp-unit-test-secret" not in encoded
+        assert "xoxb-unit-test-secret" not in encoded
+        assert payload["reply_address"]["token"] == "***"
+
 
 async def test_telegram_receive_populates_d03_metadata_without_moving_legacy_key():
     from agentos.channels.telegram import TelegramChannel

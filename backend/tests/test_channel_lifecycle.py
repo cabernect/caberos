@@ -1,12 +1,14 @@
 """D06 channel lifecycle states and registry ownership release (v0.2.10 W2.4)."""
 
 import asyncio
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from agentos.channels.base import Channel
 from agentos.channels.registry import (
     _active_channels,
+    _listener_owners,
     list_active_channels,
     register_channel_class,
     reload_channel,
@@ -22,6 +24,7 @@ AGENT = "lifecycle-agent"
 class LifecycleFakeChannel(Channel):
     platform = PLATFORM
     created: list["LifecycleFakeChannel"] = []
+    start_error: Exception | None = None
 
     def __init__(self, bot_token: str, agent_id: str, webhook_secret: str = ""):
         super().__init__(bot_token, agent_id, webhook_secret)
@@ -38,6 +41,8 @@ class LifecycleFakeChannel(Channel):
         return {"id": "bot-1", "username": "fakebot"}
 
     async def start_polling(self):
+        if LifecycleFakeChannel.start_error:
+            raise LifecycleFakeChannel.start_error
         self.listener_started = True
 
     async def stop_polling(self):
@@ -56,10 +61,15 @@ class LifecycleFakeChannel(Channel):
 @pytest.fixture(autouse=True)
 def cleanup():
     LifecycleFakeChannel.created.clear()
+    LifecycleFakeChannel.start_error = None
+    _listener_owners.clear()
     register_channel_class(PLATFORM, LifecycleFakeChannel)
     yield
     LifecycleFakeChannel.created.clear()
+    LifecycleFakeChannel.start_error = None
     _active_channels.pop((PLATFORM, AGENT), None)
+    _active_channels.pop((PLATFORM, "other-agent"), None)
+    _listener_owners.clear()
 
 
 @pytest.mark.asyncio
@@ -133,6 +143,7 @@ async def test_reload_awaits_old_listener_release_before_replacement(db):
         platform=PLATFORM,
         agent_id=AGENT,
         encrypted_bot_token=encrypt("new-token"),
+        encrypted_app_token=encrypt("xapp-secondary-secret"),
         enabled=True,
         mode="polling",
     )
@@ -149,6 +160,7 @@ async def test_reload_awaits_old_listener_release_before_replacement(db):
     new = await asyncio.wait_for(reload_task, timeout=2)
 
     assert new is not None
+    assert new.app_token == "xapp-secondary-secret"
     assert _active_channels[(PLATFORM, AGENT)] is new
     assert old.listener_stopped is True
     assert len(LifecycleFakeChannel.created) == 2
@@ -179,3 +191,223 @@ def test_enabled_config_without_running_instance_projects_error():
     assert projection.lifecycle["state"] == "error"
     assert projection.lifecycle["ready"] is False
     assert "not running" in projection.lifecycle["error"]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_verified_listener_identity_never_starts_second_listener(db):
+    first_config = ChannelConfig(
+        id="owner-cfg-1",
+        platform=PLATFORM,
+        agent_id=AGENT,
+        encrypted_bot_token=encrypt("same-bot-token"),
+        enabled=True,
+        mode="polling",
+    )
+    second_config = ChannelConfig(
+        id="owner-cfg-2",
+        platform=PLATFORM,
+        agent_id="other-agent",
+        encrypted_bot_token=encrypt("same-bot-token"),
+        enabled=True,
+        mode="polling",
+    )
+
+    first = await reload_channel(first_config)
+    assert first is not None
+    for _ in range(50):
+        if first.lifecycle_status()["ready"]:
+            break
+        await asyncio.sleep(0.01)
+    assert first.lifecycle_status()["ready"] is True
+
+    second = await reload_channel(second_config)
+    assert second is not None
+    for _ in range(50):
+        if second.lifecycle_status()["state"] == "error":
+            break
+        await asyncio.sleep(0.01)
+
+    status = second.lifecycle_status()
+    assert status["state"] == "error"
+    assert "duplicate listener identity" in (status["error"] or "")
+    assert second.listener_started is False
+    assert first.lifecycle_status()["ready"] is True
+
+    await remove_channel(PLATFORM, AGENT)
+    await remove_channel(PLATFORM, "other-agent")
+
+
+@pytest.mark.asyncio
+async def test_failed_listener_start_releases_ownership_claim(db):
+    LifecycleFakeChannel.start_error = RuntimeError("listener unavailable")
+    config = ChannelConfig(
+        id="owner-cfg-failed-listener",
+        platform=PLATFORM,
+        agent_id=AGENT,
+        encrypted_bot_token=encrypt("same-bot-token"),
+        enabled=True,
+        mode="polling",
+    )
+
+    channel = await reload_channel(config)
+    assert channel is not None
+    for _ in range(50):
+        if channel.lifecycle_status()["state"] == "error":
+            break
+        await asyncio.sleep(0.01)
+
+    assert channel.lifecycle_status()["state"] == "error"
+    assert channel.listener_started is False
+    assert _listener_owners == {}
+
+    LifecycleFakeChannel.start_error = None
+    replacement = await reload_channel(config)
+    assert replacement is not None
+    for _ in range(50):
+        if replacement.lifecycle_status()["ready"]:
+            break
+        await asyncio.sleep(0.01)
+    assert replacement.lifecycle_status()["ready"] is True
+
+    await remove_channel(PLATFORM, AGENT)
+
+
+@pytest.mark.asyncio
+async def test_listener_ownership_is_released_for_token_rotation(db):
+    first_config = ChannelConfig(
+        id="owner-cfg-rotate",
+        platform=PLATFORM,
+        agent_id=AGENT,
+        encrypted_bot_token=encrypt("old-token"),
+        enabled=True,
+        mode="polling",
+    )
+    first = await reload_channel(first_config)
+    assert first is not None
+    for _ in range(50):
+        if first.lifecycle_status()["ready"]:
+            break
+        await asyncio.sleep(0.01)
+    assert first.lifecycle_status()["ready"] is True
+
+    replacement = await reload_channel(first_config)
+    assert replacement is not None
+    for _ in range(50):
+        if replacement.lifecycle_status()["ready"]:
+            break
+        await asyncio.sleep(0.01)
+
+    assert replacement is not first
+    assert replacement.lifecycle_status()["ready"] is True
+    assert "duplicate" not in (replacement.lifecycle_status()["error"] or "")
+
+    await remove_channel(PLATFORM, AGENT)
+
+
+def test_exact_secret_is_redacted_before_lifecycle_error_truncation():
+    ch = LifecycleFakeChannel("unusual-token-shape", AGENT)
+    error = RuntimeError(("x" * 280) + " unusual-token-shape" + ("y" * 200))
+
+    projected = ch._redact_lifecycle_error(error)
+
+    assert "unusual-token-shape" not in projected
+    assert "***" in projected
+
+
+def test_app_token_is_redacted_from_lifecycle_error():
+    ch = LifecycleFakeChannel("bot-secret", AGENT, webhook_secret="hook-secret")
+    ch.app_token = "xapp-secondary-secret"
+
+    projected = ch._redact_lifecycle_error(RuntimeError("bad xapp-secondary-secret hook-secret"))
+
+    assert "xapp-secondary-secret" not in projected
+    assert "hook-secret" not in projected
+    assert "***" in projected
+
+
+@pytest.mark.asyncio
+async def test_verified_identity_projection_redacts_echoed_secret_material():
+    ch = LifecycleFakeChannel("unusual-token-shape", AGENT, webhook_secret="hook-secret")
+    ch.app_token = "xapp-secondary-secret"
+
+    async def leaky_handshake():
+        return {
+            "id": "bot-1",
+            "username": "fakebot",
+            "echo": "unusual-token-shape",
+            "nested": {"app": "xapp-secondary-secret", "hook": "hook-secret"},
+        }
+
+    ch.handshake = leaky_handshake
+    await ch.start("webhook")
+
+    identity = ch.lifecycle_status()["identity"]
+    assert identity["echo"] == "***"
+    assert identity["nested"]["app"] == "***"
+    assert identity["nested"]["hook"] == "***"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["polling", "webhook"])
+async def test_webhook_does_not_accept_events_before_verified_ready(db, mode):
+    config = ChannelConfig(
+        id=f"webhook-ready-cfg-{mode}",
+        platform=PLATFORM,
+        agent_id=AGENT,
+        encrypted_bot_token=encrypt("token"),
+        enabled=True,
+        mode=mode,
+    )
+    db.add(config)
+    await db.commit()
+    channel = LifecycleFakeChannel("token", AGENT)
+    _active_channels[(PLATFORM, AGENT)] = channel
+
+    from httpx import ASGITransport, AsyncClient
+
+    from agentos.main import app
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(
+            f"/api/channels/{PLATFORM}/webhook?agent_id={AGENT}",
+            json={"update_id": "evt-1"},
+        )
+        assert resp.status_code == 503
+
+        channel._set_lifecycle("ready")
+        resp = await client.post(
+            f"/api/channels/{PLATFORM}/webhook?agent_id={AGENT}",
+            json={"update_id": "evt-1"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "ignored"
+
+    _active_channels.pop((PLATFORM, AGENT), None)
+
+
+@pytest.mark.asyncio
+async def test_slack_handshake_verifies_workspace_identity_before_socket_error():
+    from agentos.channels.slack import SlackChannel
+
+    channel = SlackChannel("xoxb-test-token", AGENT)
+    response = {
+        "ok": True,
+        "user_id": "U123",
+        "user": "caberbot",
+        "team_id": "T123",
+        "team": "Test Workspace",
+        "bot_id": "B123",
+    }
+    with patch.object(channel, "_call_api", new=AsyncMock(return_value=response)):
+        identity = await channel.handshake()
+        assert identity["team_id"] == "T123"
+        assert identity["username"] == "caberbot"
+
+        await channel.start("socket")
+
+    status = channel.lifecycle_status()
+    assert channel.listener_owner_key() == "T123:B123"
+    assert status["state"] == "error"
+    assert status["ready"] is False
+    assert "socket mode is not implemented" in (status["error"] or "")
+    assert status["identity"]["team_id"] == "T123"

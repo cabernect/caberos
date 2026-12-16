@@ -15,16 +15,24 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import require_operator
 from ..channels import get_channel, reload_channel, remove_channel
 from ..channels.base import OutboundMessage
+from ..channels.modes import default_mode, supported_modes, valid_mode
 from ..db import get_db
 from ..models.channel_config import ChannelConfig
-from ..secret_store import encrypt
+from ..redaction import (
+    SECRET_KEY_RE,
+    bound_payload,
+    redact_json_with_secrets,
+    redact_secrets,
+    redact_with_secrets,
+)
+from ..secret_store import decrypt, encrypt
 
 log = logging.getLogger(__name__)
 
@@ -37,10 +45,11 @@ router = APIRouter(prefix="/api/channels", tags=["channels"])
 class ChannelCreate(BaseModel):
     platform: str  # "telegram", "discord", "zalo", ...
     agent_id: str
-    bot_token: str  # plaintext — encrypted before storage
-    webhook_secret: str = ""
+    bot_token: SecretStr  # plaintext in transit only — encrypted before storage
+    app_token: SecretStr | None = None  # Slack app-level token (socket mode)
+    webhook_secret: SecretStr | None = None
     enabled: bool = True
-    mode: str = "polling"  # "polling" or "webhook"
+    mode: str | None = None  # platform-specific default when omitted
     extra_config: dict[str, Any] | None = None
     approval_policy: str = "deny"  # auto_approve, operator, deny
     # Inbound allow-list: null/omitted = anyone may message the agent; a list
@@ -53,8 +62,12 @@ class ChannelCreate(BaseModel):
 class ChannelUpdate(BaseModel):
     """Partial update — all fields optional. bot_token=None means keep existing."""
 
-    bot_token: str | None = None  # if provided, re-encrypt and update
-    webhook_secret: str | None = None
+    bot_token: SecretStr | None = None  # non-empty value replaces; absent/blank keeps
+    app_token: SecretStr | None = None
+    remove_bot_token: bool = False
+    remove_app_token: bool = False
+    webhook_secret: SecretStr | None = None
+    remove_webhook_secret: bool = False
     enabled: bool | None = None
     mode: str | None = None
     approval_policy: str | None = None
@@ -73,6 +86,8 @@ class ChannelOut(BaseModel):
     has_webhook_secret: bool
     webhook_url: str
     has_token: bool
+    has_app_token: bool = False
+    supported_modes: list[str] = []
     extra_config: dict[str, Any] | None = None
     approval_policy: str = "deny"
     allowed_chat_ids: list[str] | None = None
@@ -92,6 +107,42 @@ class ChannelChatOut(BaseModel):
 
 class ChannelTest(BaseModel):
     chat_id: str  # where to send the test message
+
+
+def _secret_text(value: SecretStr | None) -> str:
+    return value.get_secret_value().strip() if value is not None else ""
+
+
+def _validate_mode(platform: str, mode: str) -> None:
+    if not valid_mode(platform, mode):
+        allowed = ", ".join(supported_modes(platform))
+        raise HTTPException(
+            422,
+            f"Unsupported {platform} mode; expected one of: {allowed}",
+        )
+
+
+def _contains_secret_key(value: Any, secrets=()) -> bool:
+    if isinstance(value, dict):
+        return any(
+            SECRET_KEY_RE.search(str(key)) is not None
+            or redact_with_secrets(str(key), secrets) != str(key)
+            or _contains_secret_key(item, secrets)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return any(_contains_secret_key(item, secrets) for item in value)
+    return isinstance(value, str) and (
+        bool(redact_secrets(value)[1]) or redact_with_secrets(value, secrets) != value
+    )
+
+
+def _validate_extra_config(extra: dict[str, Any], secrets=()) -> None:
+    if _contains_secret_key(extra, secrets):
+        raise HTTPException(
+            422,
+            "Secrets are not allowed in extra_config; use the dedicated token/secret fields",
+        )
 
 
 # --- Routes ---
@@ -125,7 +176,17 @@ async def create_channel(
     if existing.scalar_one_or_none():
         raise HTTPException(409, f"Channel {req.platform} already configured for this agent")
 
+    mode = req.mode or default_mode(req.platform)
+    _validate_mode(req.platform, mode)
+    bot_token = _secret_text(req.bot_token)
+    app_token = _secret_text(req.app_token)
+    if not bot_token:
+        raise HTTPException(422, "Bot token is required")
+    if req.platform == "slack" and mode == "socket" and req.enabled and not app_token:
+        raise HTTPException(422, "Slack socket mode requires an app-level token")
+
     extra = dict(req.extra_config or {})
+    _validate_extra_config(extra, (bot_token, app_token, _secret_text(req.webhook_secret)))
     if req.allowed_chat_ids is not None:
         extra["allowed_chat_ids"] = [str(c) for c in req.allowed_chat_ids]
 
@@ -133,10 +194,11 @@ async def create_channel(
         id=str(uuid.uuid4()),
         platform=req.platform,
         agent_id=req.agent_id,
-        encrypted_bot_token=encrypt(req.bot_token),
-        webhook_secret=req.webhook_secret,
+        encrypted_bot_token=encrypt(bot_token),
+        encrypted_app_token=encrypt(app_token) if app_token else None,
+        webhook_secret=_secret_text(req.webhook_secret),
         enabled=req.enabled,
-        mode=req.mode,
+        mode=mode,
         extra_config=json.dumps(extra) if extra else None,
         approval_policy=req.approval_policy,
     )
@@ -165,14 +227,40 @@ async def update_channel(
 
     old_agent_id = config.agent_id
 
-    if req.bot_token is not None:
-        config.encrypted_bot_token = encrypt(req.bot_token)
-    if req.webhook_secret is not None:
-        config.webhook_secret = req.webhook_secret
+    bot_token = _secret_text(req.bot_token)
+    app_token = _secret_text(req.app_token)
+    webhook_secret = _secret_text(req.webhook_secret)
+    if req.remove_bot_token and bot_token:
+        raise HTTPException(422, "Replace or remove the bot token, not both")
+    if req.remove_app_token and app_token:
+        raise HTTPException(422, "Replace or remove the app token, not both")
+    if req.remove_webhook_secret and webhook_secret:
+        raise HTTPException(422, "Replace or remove the webhook secret, not both")
+
+    if req.remove_bot_token:
+        config.encrypted_bot_token = ""
+    elif bot_token:
+        config.encrypted_bot_token = encrypt(bot_token)
+    if req.remove_app_token:
+        config.encrypted_app_token = None
+    elif app_token:
+        config.encrypted_app_token = encrypt(app_token)
+    if req.remove_webhook_secret:
+        config.webhook_secret = ""
+    elif webhook_secret:
+        config.webhook_secret = webhook_secret
     if req.enabled is not None:
         config.enabled = req.enabled
     if req.mode is not None:
+        _validate_mode(config.platform, req.mode)
         config.mode = req.mode
+    if (
+        config.platform == "slack"
+        and config.mode == "socket"
+        and config.enabled
+        and not config.encrypted_app_token
+    ):
+        raise HTTPException(422, "Slack socket mode requires an app-level token")
     if req.approval_policy is not None:
         config.approval_policy = req.approval_policy
     if req.agent_id is not None and req.agent_id != config.agent_id:
@@ -312,8 +400,15 @@ async def test_channel(
         text="✅ CaberOS channel test — connection working!",
         chat_id=req.chat_id,
     )
-    result = await channel.deliver(outbound)
-    return result
+    try:
+        return await channel.deliver(outbound)
+    except Exception as exc:
+        redacter = getattr(channel, "_redact_exception", None)
+        return {
+            "success": False,
+            "error": redacter(exc) if redacter else redact_secrets(str(exc))[0],
+            "uncertain": True,
+        }
 
 
 @router.post("/{platform}/webhook")
@@ -356,6 +451,8 @@ async def webhook_receiver(
     channel = get_channel(platform, agent_id)
     if channel is None:
         raise HTTPException(404, f"No active {platform} channel for agent {agent_id}")
+    if not channel.lifecycle_status()["ready"]:
+        raise HTTPException(503, "Channel identity is not verified yet")
 
     # Parse the webhook payload
     try:
@@ -431,7 +528,7 @@ async def webhook_receiver(
             actor_id=actor_id,
             event_id=event_identity,
             dedup_key=dedup_key,
-            payload=serialize_inbound_payload(inbound),
+            payload=serialize_inbound_payload(inbound, channel._secret_values()),
         )
     except AdmissionOverload as exc:
         log.error("webhook admission refused — %s", exc)
@@ -444,12 +541,35 @@ def _config_to_out(config: ChannelConfig) -> ChannelOut:
     """Convert a ChannelConfig to a ChannelOut response."""
     from ..channels.registry import _channel_classes
 
-    extra = json.loads(config.extra_config) if config.extra_config else None
+    raw_extra = json.loads(config.extra_config) if config.extra_config else None
+    extra = None
+    if isinstance(raw_extra, dict):
+        # ChannelConfig.extra_config is generic JSON, so the read boundary gets
+        # the same fail-closed secret scrub as observability payloads. Existing
+        # rows with legacy secret-looking keys are redacted rather than echoed.
+        secrets = [config.webhook_secret]
+        for encrypted in (config.encrypted_bot_token, config.encrypted_app_token):
+            if encrypted:
+                try:
+                    secrets.append(decrypt(encrypted))
+                except Exception:
+                    pass
+        scrubbed = redact_json_with_secrets(raw_extra, secrets)
+        extra, _, _ = bound_payload(scrubbed, budget=4000)
     cls = _channel_classes.get(config.platform)
     # Build the webhook URL
     webhook_url = f"/api/channels/{config.platform}/webhook?agent_id={config.agent_id}"
     channel = get_channel(config.platform, config.agent_id)
-    if channel is not None and config.enabled:
+    if config.enabled and not config.encrypted_bot_token:
+        lifecycle = {
+            "state": "error",
+            "ready": False,
+            "error": "bot token missing",
+            "transition_at": None,
+            "last_ready_at": None,
+            "identity": {},
+        }
+    elif channel is not None and config.enabled:
         lifecycle = channel.lifecycle_status()
     elif config.enabled:
         # Enabled configuration without an owner is not merely disabled —
@@ -480,6 +600,8 @@ def _config_to_out(config: ChannelConfig) -> ChannelOut:
         has_webhook_secret=bool(config.webhook_secret),
         webhook_url=webhook_url,
         has_token=bool(config.encrypted_bot_token),
+        has_app_token=bool(config.encrypted_app_token),
+        supported_modes=list(supported_modes(config.platform)),
         extra_config=extra,
         approval_policy=config.approval_policy or "deny",
         allowed_chat_ids=extra.get("allowed_chat_ids") if extra else None,

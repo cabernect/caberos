@@ -2,9 +2,11 @@
 
 Status: in progress on `feat/channels-w2` (on main; PR #132 merged).
 W2.1, W2.3 and W2.4 are implemented and verified in commit `1bf5807`;
-W2.5-W2.9 remain open. Depends on W0; D03-D06. Owns A06-A10.
+W2.5 is implemented and verified in the current uncommitted tree. W2.6-W2.9
+remain open. Depends on W0; D03-D06. Owns A06-A10.
 Mid-implementation state lives in `HANDOFF.md` at the repo root, not here.
-Progress evidence: `test_result/2026-12-16-w2.1-w2.4-progress.md`.
+Progress evidence: `test_result/2026-12-16-w2.1-w2.4-progress.md` and
+`test_result/2026-12-16-w2.5-progress.md`.
 
 ## Outcome
 
@@ -33,7 +35,7 @@ This is not a generalized message broker or another execution engine.
   bridge existing polling adapters without rewriting their transports.
   Registry reload must await old ownership release, settle workers correctly
   and never report ready solely because an instance exists.
-- [ ] W2.5 Extend channel config/API/UI for platform-specific `gateway`/`socket`
+- [x] W2.5 Extend channel config/API/UI for platform-specific `gateway`/`socket`
   modes, readiness and token presence/update/clear semantics. Encrypt the
   separate Slack app token; prevent secrets in read projections, generic JSON,
   audit payloads, logs, diagnostics or crash reports. Verify bot/workspace

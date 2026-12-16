@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from . import db as _db_module
 from .agent_service import get_active_config, get_agent
 from .models.schedule import Schedule, ScheduleOccurrence, ScheduleRevision
+from .redaction import exception_text
 
 
 # runner is resolved lazily: capabilities.tools.schedule (loaded via
@@ -920,7 +921,9 @@ async def _deliver_result(occurrence_id: str, *, resend: bool = False) -> None:
                         )[:500]
                 except Exception as e:
                     occ.delivery_status = "uncertain"
-                    occ.delivery_error = f"{type(e).__name__}: {e}"[:500]
+                    redacter = getattr(channel, "_redact_exception", None)
+                    safe_error = redacter(e) if redacter else exception_text(e)
+                    occ.delivery_error = f"{type(e).__name__}: {safe_error}"[:500]
                     if file_rows:
                         await mark_uncertain(db, file_rows, occ.delivery_error)
             await db.commit()

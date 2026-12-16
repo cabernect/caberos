@@ -1,9 +1,11 @@
 # HANDOFF - v0.2.10 W2 channel foundation
 
 Branch: `feat/channels-w2`; commit `1bf5807` contains the W2.1/W2.3/W2.4
-implementation slice.
+implementation slice. The current uncommitted tree adds the verified W2.5
+configuration/identity/secret-handling slice.
 Plan spec: `docs/plans/v0.2.10/02-channel-foundation.md`.
-Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`.
+Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`
+and `docs/plans/v0.2.10/test_result/2026-12-16-w2.5-progress.md`.
 Start a session with: "Continue v0.2.10 W2 on branch feat/channels-w2 -
 read HANDOFF.md first, use ponytail."
 Repo rule: **ask before committing or pushing**. Do not commit merely because
@@ -75,14 +77,60 @@ the tree is green.
   real httpx transport wrappers can stringify to `""`; never leave a blank
   operator-facing error.
 
+## Done in the current uncommitted tree — W2.5
+
+### Modes, tokens and read boundaries
+
+- `channels/modes.py` is the canonical platform-mode vocabulary: Telegram
+  polling/webhook, Zalo Bot polling/webhook, Zalo OA webhook, Discord
+  webhook/gateway and Slack socket. API writes reject unsupported modes; the UI
+  renders legacy values honestly instead of silently converting them.
+- `ChannelConfig.encrypted_app_token` is additive in the model and SQLite /
+  Postgres patch lists. API output exposes `has_app_token` only.
+- Create/update request models use `SecretStr` for bot token, app token and
+  webhook secret. Blank/absent update values keep existing material; explicit
+  remove flags clear it; simultaneous replace-and-remove is a 422.
+- Enabled Slack socket configuration requires an app-level token at creation
+  and after relevant updates.
+- Secret-looking keys/values in generic `extra_config` are rejected on write.
+  Existing rows are fail-closed scrubbed with `redact_json_with_secrets` and
+  bounded before API projection.
+- `serialize_inbound_payload(..., secrets=...)` redacts configured secret
+  material before admission persistence; webhook, Telegram and Zalo Bot call
+  sites pass channel secret values.
+- `redact_with_secrets` avoids destructive short exact-string replacement;
+  `redact_json_with_secrets` handles exact JSON scalar matches while using
+  substring replacement only for sufficiently long secrets.
+
+### Identity, readiness and duplicate ownership
+
+- Verified handshake identity is redacted before projection and claimed as
+  listener ownership before listener startup. A second live config with the
+  same public identity fails as `duplicate listener identity — already
+  connected for agent …` and its listener never starts.
+- Failed/cancelled startup and token rotation release listener ownership.
+- Slack has a W2 foundation adapter. `auth.test` verifies bot/workspace
+  identity, composite team+bot identity is used for ownership, and ingress /
+  delivery honestly remain unimplemented until W4.
+- Webhook ingress returns 503 before verified ready instead of accepting
+  events merely because an instance exists.
+- Channel lifecycle errors, adapter exception receipts/logs, outbound delivery
+  errors and test-channel errors now route through channel-aware redaction
+  rather than raw exception strings.
+- Channels UI includes Slack, separate app-token fields, token keep/replace/
+  remove controls, platform-specific mode radios and honest W3/W4 transport
+  guidance.
+
 ## Verification already green for this slice
 
 - `cd backend && uv run ruff check src/ tests/` — pass.
 - `cd backend && uv run ruff format --check src/ tests/` — pass, 408 files.
-- `cd backend && uv run pytest -q` — **2309 passed, 4 skipped** in 237s.
+- `cd backend && uv run pytest -q` — **2326 passed, 4 skipped**.
 - `cd frontend && npm run lint` — pass, warnings only.
 - `cd frontend && npm run build` — pass.
-- Focused channel/chat selection — **125 passed**.
+- Focused W2.5 suites (`tests/test_channels.py` + `tests/test_channel_lifecycle.py`)
+  — **132 passed**; admission suite — **91 passed**.
+- Earlier W2.1/W2.3/W2.4 focused channel/chat selection — **125 passed**.
 - Migration columns were smoke-checked on the dev SQLite DB: sessions, runs and
   channel_outbound_files all have the additive columns.
 
@@ -104,6 +152,14 @@ Isolated synthetic QA only, never replacing the normal dev DB: backend
   histories.
 - Screenshots were temporary under `/tmp/caberos-w2qa/shots/`, not repo fixtures.
 
+W2.5 browser QA used `/tmp/caberos-w25qa` on the same isolated ports. The
+Channels overview showed one fake listener live and the second same-identity
+config in `duplicate listener identity` error. The Slack tile rendered as
+Socket Mode; the Add Channel modal exposed the separate app-level token field
+and submitting without it produced `Slack socket mode requires the app-level
+token` without creating a channel. Browser console had zero errors. Live
+screenshots are temporary under `/tmp/caberos-w25qa/shots/`, not repo fixtures.
+
 ## Key decisions to not relitigate
 
 - Run linkage crash window: serialized per-conversation execution makes
@@ -124,15 +180,12 @@ Isolated synthetic QA only, never replacing the normal dev DB: backend
 
 1. Inspect `git status`/`git diff` before editing; new work should build on
    `1bf5807` and must still ask before any commit or push.
-2. W2.5: platform-specific `gateway`/`socket` mode model/API/UI, token
-   presence/update/clear semantics, encrypted Slack app token storage,
-   secret-leak audit, verified identity before accepting events, duplicate
-   listener ownership detection. Check unfinished W0.6/W0.9 decisions first.
-3. W2.6: thread-aware deterministic decision matching and group-authority
-   disclosure; preserve deny/open/restricted behavior.
-4. W2.7: finish reply-address use for scheduler destinations and chat-picker
+2. W2.6: thread-aware deterministic decision matching and group-authority
+   disclosure; preserve deny/open/restricted behavior. Check unfinished
+   W0.6/W0.9 fixture/planning gates first.
+3. W2.7: finish reply-address use for scheduler destinations and chat-picker
    responses; do not put composite session keys in adapter chat IDs.
-5. W2.8/W2.9: cleanup/overload visibility, restart matrix, token rotation,
+4. W2.8/W2.9: cleanup/overload visibility, restart matrix, token rotation,
    revoked access, duplicate same-bot configs and cross-agent/thread isolation.
 
 ## Gotchas
@@ -140,7 +193,9 @@ Isolated synthetic QA only, never replacing the normal dev DB: backend
 - Do not mistake `Channel` instance presence for readiness; use
   `lifecycle_status()["ready"]`.
 - Do not put secrets in lifecycle errors, generic `extra_config`, diagnostics
-  or audit payloads. Redaction currently replaces the exact bot token.
+  or audit payloads. Use `redact_json_with_secrets` for JSON-shaped data and
+  channel `_secret_values()`/redaction helpers; exact substring replacement is
+  intentionally length-limited so tiny tokens do not corrupt ordinary text.
 - `legacy_route` in `Pipeline._resolve_session` is deliberately coupled to
   keyed/non-keyed routing; changing it can merge or split user histories.
 - `channel_send_file` test fixtures often insert channels directly into

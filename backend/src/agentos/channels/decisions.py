@@ -27,7 +27,17 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..redaction import exception_text
+
 log = logging.getLogger(__name__)
+
+
+def _exception_trace_for_channel(channel: Any, exc: BaseException) -> str:
+    redacter = getattr(channel, "_redact_exception_trace", None)
+    if redacter is not None:
+        return redacter(exc)
+    return exception_text(exc, include_traceback=True)
+
 
 _COMMAND_RE = re.compile(r"^(approve|reject|answer)\s+([0-9a-fA-F-]{4,64})\b(.*)$", re.DOTALL)
 # Self-discovery: "chatid" / "/chatid" / "myid" → reply with this chat's ID.
@@ -184,6 +194,7 @@ async def try_channel_decision(
 
 
 async def _deliver_reply(*, platform: str, agent_id: str, inbound: Any, text: str) -> None:
+    channel = None
     try:
         from .base import OutboundMessage
         from .registry import get_channel
@@ -199,8 +210,11 @@ async def _deliver_reply(*, platform: str, agent_id: str, inbound: Any, text: st
                     reply_address=getattr(inbound, "reply_address", None),
                 )
             )
-    except Exception:
-        log.debug("Channel decision reply delivery failed", exc_info=True)
+    except Exception as exc:
+        log.debug(
+            "Channel decision reply delivery failed\n%s",
+            _exception_trace_for_channel(channel, exc),
+        )
 
 
 async def maybe_reply_chat_id(*, platform: str, agent_id: str, inbound: Any) -> bool:
@@ -353,6 +367,7 @@ async def _resolve_elicitation(
 async def notify_pending_decision(*, run_id: str, request_id: str, kind: str) -> None:
     """Best-effort: post a pending approval/question to the session's channel
     chat when that chat is linked for decisions. Never raises."""
+    channel = None
     try:
         from ..channels.base import OutboundMessage
         from ..channels.registry import get_channel
@@ -420,5 +435,10 @@ async def notify_pending_decision(*, run_id: str, request_id: str, kind: str) ->
                     reply_address=reply_address,
                 )
             )
-    except Exception:
-        log.debug("Channel decision notify failed for %s %s", kind, request_id, exc_info=True)
+    except Exception as exc:
+        log.debug(
+            "Channel decision notify failed for %s %s\n%s",
+            kind,
+            request_id,
+            _exception_trace_for_channel(channel, exc),
+        )

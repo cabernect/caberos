@@ -99,6 +99,7 @@ class PostgresBackend(DatabaseBackend):
             ("execution_manifests", "core_revision_id", "TEXT"),
             ("execution_manifests", "core_identity_source_version_id", "TEXT"),
             ("channel_configs", "mode", "VARCHAR(20) DEFAULT 'polling'"),
+            ("channel_configs", "encrypted_app_token", "TEXT"),
             ("runs", "context_tokens", "INTEGER DEFAULT 0"),
             ("runs", "max_context_tokens", "INTEGER DEFAULT 0"),
             ("runs", "compacted", "BOOLEAN DEFAULT FALSE"),

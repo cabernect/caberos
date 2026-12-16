@@ -30,8 +30,31 @@ from sqlalchemy.exc import IntegrityError
 
 from ..db import async_session_factory
 from ..models.channel_admission import ChannelAdmission
+from ..redaction import exception_text, redact_json_with_secrets
 
 log = logging.getLogger(__name__)
+
+
+def _redact_for_channel(channel: Any, text: object) -> str:
+    redacter = getattr(channel, "_redact_text", None)
+    if redacter is not None:
+        return redacter(text)
+    return exception_text(RuntimeError(str(text)))
+
+
+def _exception_trace_for_channel(channel: Any, exc: BaseException) -> str:
+    redacter = getattr(channel, "_redact_exception_trace", None)
+    if redacter is not None:
+        return redacter(exc)
+    return exception_text(exc, include_traceback=True)
+
+
+def _exception_for_channel(channel: Any, exc: BaseException) -> str:
+    redacter = getattr(channel, "_redact_exception", None)
+    if redacter is not None:
+        return redacter(exc)
+    return exception_text(exc)
+
 
 LEASE_SECONDS = 300
 PER_CONVERSATION_BACKLOG = 100
@@ -155,8 +178,12 @@ def poke_drain(conversation_key: str, drain_factory) -> None:
     async def _lane() -> None:
         try:
             await drain_factory()
-        except Exception:
-            log.exception("channel drain lane failed: %s", conversation_key)
+        except Exception as exc:
+            log.error(
+                "channel drain lane failed: %s\n%s",
+                conversation_key,
+                exception_text(exc, include_traceback=True),
+            )
         # shortcut: entries linger keyed by conversation — a done task lets
         # the next poke replace it, closing the exit/poke race. Lanes are
         # few (one per active conversation); prune if that ever grows.
@@ -365,9 +392,9 @@ def _rehydrate_inbound(row: ChannelAdmission) -> Any:
     )
 
 
-def serialize_inbound_payload(inbound: Any) -> dict[str, Any]:
+def serialize_inbound_payload(inbound: Any, secrets=()) -> dict[str, Any]:
     """Adapter inbound -> storable payload. Text bounded, never media bytes."""
-    return {
+    payload = {
         "chat_id": inbound.external_user_id,
         "message_id": inbound.message_id,
         "text": (inbound.text or "")[:8000],
@@ -389,6 +416,7 @@ def serialize_inbound_payload(inbound: Any) -> dict[str, Any]:
             for a in (inbound.attachments or [])
         ],
     }
+    return redact_json_with_secrets(payload, secrets)
 
 
 async def drain_conversation(conversation_key: str) -> None:
@@ -508,11 +536,22 @@ async def drain_conversation(conversation_key: str) -> None:
                     row.id,
                     owner,
                     state="uncertain",
-                    error=str(delivery.get("error") or "delivery failed")[:400],
+                    error=_redact_for_channel(channel, delivery.get("error") or "delivery failed")[
+                        :400
+                    ],
                 )
         except Exception as exc:
-            log.exception("admission %s processing failed", row.id)
-            await settle(row.id, owner, state="failed", error=str(exc)[:400])
+            log.error(
+                "admission %s processing failed\n%s",
+                row.id,
+                _exception_trace_for_channel(channel, exc),
+            )
+            await settle(
+                row.id,
+                owner,
+                state="failed",
+                error=_exception_for_channel(channel, exc)[:400],
+            )
 
 
 def admit_and_drain(

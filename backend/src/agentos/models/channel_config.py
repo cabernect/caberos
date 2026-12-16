@@ -29,6 +29,9 @@ class ChannelConfig(Base, IdMixin, TimestampMixin):
         String(36), nullable=False
     )  # which agent handles this channel
     encrypted_bot_token: Mapped[str] = mapped_column(Text, nullable=False)  # Fernet-encrypted
+    # Optional second platform credential (currently Slack's app-level token).
+    # Presence is operator-visible; the plaintext never is.
+    encrypted_app_token: Mapped[str | None] = mapped_column(Text, nullable=True)
     webhook_secret: Mapped[str] = mapped_column(
         String(255), default=""
     )  # optional secret for webhook validation
