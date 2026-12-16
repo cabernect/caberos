@@ -39,21 +39,94 @@ Status: planned. Owns implementation readiness, not product acceptance.
     discover/propose/create flow. Existing builders upgrade through the
     reviewed template-update path (`builder_template.py` + API + settings
     banner), never a silent seed overwrite.
-- [ ] W0.3 Trace channel registry startup/reload/shutdown, API secret handling,
+- [x] W0.3 Trace channel registry startup/reload/shutdown, API secret handling,
   platform-specific modes, run admission, contact/session resolution, decisions,
   selected-file and scheduled delivery. Document current assumptions shared by
   Telegram/Zalo before extending identity and lifecycle (D03-D06).
+
+  Audit findings (baseline `7540027` + W1), concrete symbols:
+  - Registry (`channels/registry.py`): keyed `(platform, agent_id)`;
+    `list_active_channels` hardcodes `connected: True` for any instance —
+    no lifecycle states at all. `reload_channel` pops then reinstantiates;
+    `stop_polling` is duck-typed, no ownership-release barrier, no settle
+    policy for in-flight work.
+  - Admission (`telegram.py:_poll_loop`/`_process_update`): fire-and-forget
+    `asyncio.create_task` per update — no durable admission record, no
+    persisted dedup key. The Telegram offset lives only in memory; the
+    server-side ACK happens implicitly on the next getUpdates, so the crash
+    window is every acknowledged-but-unprocessed update. Same shape in the
+    Zalo adapters.
+  - Update tasks `await ctx.task` for the whole run but are never tracked —
+    `stop_polling` cancels only the poll loop; orphaned run-waiters die
+    silently on shutdown and their replies are lost.
+  - Ordering: none. Same-chat concurrent messages race into separate tasks;
+    `pipeline.py` Step 6 serializes harness execution per session via
+    `session_locks`, but lock acquisition order is arrival-race, not FIFO,
+    and waiting tasks are unbounded in-memory.
+  - Sessions (`pipeline.resolve_session`): keyed `channel +
+    external_user_id` (which carries the platform *chat* id, misnamed),
+    persistent reuse even across close. No thread concept anywhere.
+  - Decisions (`channels/decisions.py`): deterministic regex commands,
+    pending-only transitions, first-valid across surfaces, deadline suffix,
+    access = inbound policy (`chat_may_decide`). Solid base — extend with
+    thread-aware matching, do not rebuild.
+  - Secrets: `encrypted_bot_token` Fernet at rest; API exposes `has_token`
+    presence only. Correct pattern — extend to the Slack app token.
+  - Delivery: `deliver_run_reply` after `await ctx.task`; file sends are
+    durable (`ChannelOutboundFile` snapshot bytes) but text replies are
+    not — a crash between run completion and delivery loses the reply
+    with no uncertainty record.
 - [ ] W0.4 Choose async Discord/Slack SDKs or direct clients with reasons:
   heartbeat/resume/ACK support, TLS trust/proxy behavior, license, Python 3.12,
   PyInstaller hidden imports, dependency advisories and shutdown behavior.
   Capture current official protocol/scopes/limits; no new SDK is installed
   merely to write the plan.
-- [ ] W0.5 Fix concrete admission schema, uniqueness keys, queue/worker caps,
+- [x] W0.5 Fix concrete admission schema, uniqueness keys, queue/worker caps,
   owner/lease recovery, local ordering and retention. Draw crash windows:
   receipt commit -> ACK -> run creation/link -> completion -> reply dispatch.
   Ensure run linkage cannot race the receipt transaction.
   Separate deterministic decisions/Stop and in-run prompts from ordinary
   conversation queue/result barriers so a waiting run cannot block its input.
+
+  Concrete decisions:
+  - New table `channel_admissions`: `id`, `platform`, `channel_config_id`,
+    `conversation_key` (platform scope + channel/chat + optional thread —
+    exactly what D03 resolves), `actor_id`, `event_id`, `dedup_key`
+    UNIQUE (`platform:channel_config_id:event_identity`),
+    `state` (accepted | processing | run_linked | completed | failed |
+    uncertain | consumed_decision), `run_id` NULL, `lease_owner` NULL,
+    `lease_expires_at` NULL, `payload_json` (bounded text + attachment
+    metadata, never media bytes), `error`, timestamps.
+  - State machine: insert `accepted` (dedup-key conflict = duplicate, no
+    work) -> claim with owner token + lease -> `processing` -> run creation
+    and `run_linked` update commit in ONE transaction (link cannot race)
+    -> terminal `completed`/`failed`/`uncertain` after reply-dispatch
+    outcome is known. Decision commands skip the run states straight to
+    `consumed_decision`.
+  - Crash windows: (1) committed admission, crash before ACK — platform
+    retries, dedup key absorbs the duplicate, ACK every duplicate envelope;
+    (2) crash after ACK before run-link — startup recovery finds
+    accepted/processing rows with expired leases and reprocesses WITHOUT
+    re-ACKing; (3) crash after run-linked — never re-run; recovery attaches
+    only delivery of the existing run's outcome; (4) reply dispatch crash —
+    outcome is `uncertain`, operator-visible, never blindly auto-resent.
+  - Caps: per-conversation unprocessed backlog 100, global unlinked
+    admissions 1000 — overload refuses admission BEFORE ACK with a visible
+    error path (Slack may then retry; Telegram drops are documented as
+    loss, not exactly-once). Lease 300s, owner = uuid per claim.
+    Tombstone retention 72h covers Slack/Discord retry windows; Telegram
+    duplicates beyond its own server-side window are operator-visible
+    misses, not silent.
+  - FIFO: per-conversation execution order = `channel_admissions.created_at`
+    acceptance order; one worker per conversation drains in order, holding
+    no session-lock across admissions. Unrelated conversations drain
+    concurrently. Reply dispatch is part of the same per-conversation
+    drain, so a slow file upload cannot be overtaken. Terminal failure is
+    ordering-terminal too — later work proceeds, nothing deadlocks.
+  - Decision bypass: deterministic decision/Stop matching runs at admission
+    parse time, BEFORE queue insertion; consumed decisions never enter the
+    FIFO. In-run approval/question outbound prompts bypass the reply-order
+    barrier by construction (they are not final results).
 - [ ] W0.6 Define Slack event subscriptions/scopes, bot/app identity verification,
   exact trigger rules and supported file types; confirm Discord intents,
   thread-parent lookup and file limits. Review shared-channel disclosure and
