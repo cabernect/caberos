@@ -67,8 +67,15 @@ def apply_template_update(
         if g.name not in existing
     ]
     if additions:
-        grants = list(updated.capabilities or [])
-        grants.extend(additions)
+        # Replace same-name grants in place — permission resolution stops at
+        # the first match, so appending an enabled twin behind a disabled
+        # grant would report success while creation stays unavailable.
+        addition_by_name = {g.name: g for g in additions}
+        grants = [
+            addition_by_name.pop(g.name, g) if g.name in addition_by_name else g
+            for g in (updated.capabilities or [])
+        ]
+        grants.extend(addition_by_name.values())
         updated.capabilities = grants
     if refresh_instructions:
         updated.soul = template.soul

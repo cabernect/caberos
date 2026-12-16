@@ -184,3 +184,47 @@ class TestFreshSeed:
             names = {g.name for g in config.capabilities or []}
             assert "agent_create" in names
             assert "agent_propose" in config.task
+
+
+def _builder_with_grants(grants: list[CapabilityGrant]) -> AgentConfig:
+    return AgentConfig(
+        id="agent-builder",
+        name="AgentBuilder",
+        model=ModelConfig(provider_id="prov-1", name="gpt-test"),
+        soul="old soul",
+        persona="old persona",
+        task="old yaml-copy task",
+        capabilities=grants,
+    )
+
+
+class TestReviewFixes:
+    """Regression tests for PR #132 review findings."""
+
+    def test_disabled_grant_replaced_in_place_not_duplicated(self):
+        """P2: a disabled agent_create must not end up shadowed by a twin."""
+        config = _builder_with_grants(
+            [CapabilityGrant(name="agent_create", enabled=False, require_approval=False)]
+        )
+        updated = apply_template_update(config)
+        matches = [g for g in updated.capabilities or [] if g.name == "agent_create"]
+        assert len(matches) == 1
+        assert matches[0].enabled is True
+
+    def test_repeated_apply_is_noop(self):
+        """P2: applying twice yields an identical config the second time."""
+        once = apply_template_update(_legacy_builder())
+        twice = apply_template_update(once)
+        assert once.to_dict() == twice.to_dict()
+
+    def test_existing_grants_survive_alongside_replacement(self):
+        config = _builder_with_grants(
+            [
+                CapabilityGrant(name="read_file", enabled=True),
+                CapabilityGrant(name="agent_create", enabled=False),
+            ]
+        )
+        updated = apply_template_update(config)
+        names = [g.name for g in updated.capabilities or []]
+        assert names.count("read_file") == 1
+        assert names.count("agent_create") == 1

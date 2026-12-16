@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from ...agent_service import add_new_agent_rows
 from ...config_schema import AgentConfig, CapabilityGrant, Limits
@@ -109,7 +110,18 @@ async def agent_discover(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 
     skills = []
     skill_rows = (
-        (await db.execute(select(Skill).where(Skill.status == "published").order_by(Skill.name)))
+        (
+            await db.execute(
+                select(Skill)
+                .where(
+                    Skill.status == "published",
+                    # Agent-local skills are private to their owner — offering
+                    # them here would propose assignments that can never work.
+                    Skill.scope.in_(["built-in", "global"]),
+                )
+                .order_by(Skill.name)
+            )
+        )
         .scalars()
         .all()
     )
@@ -218,7 +230,14 @@ async def _validate_skills(db: Any, names: list[str]) -> tuple[list[dict[str, An
         if not rows:
             errors.append(f"skill {name!r} is not a published skill — call agent_discover")
             continue
-        for row in rows:
+        assignable = [row for row in rows if row.scope in ("built-in", "global")]
+        if not assignable:
+            errors.append(
+                f"skill {name!r} is agent-local to another agent and cannot be "
+                "assigned to a child — only built-in and global skills are assignable"
+            )
+            continue
+        for row in assignable:
             if row.scope == "global" and row.availability == "selected":
                 assignments.append({"skill_id": row.id, "name": name})
     return assignments, errors
@@ -334,6 +353,45 @@ async def agent_propose(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 # -- creation -------------------------------------------------------------
 
 
+def _validate_child_invariants(config: AgentConfig) -> list[str]:
+    """Re-enforce the child safety rules at execution, independent of what the
+    proposal claims. The payload hash proves the proposal wasn't altered in
+    transit — it does NOT prove the reviewed invariants hold, because a caller
+    can hash any self-consistent config. Policy lives here, not in the hash."""
+    errors: list[str] = []
+    if not config.id or not AGENT_ID_RE.fullmatch(config.id):
+        errors.append("child id violates the lowercase alphanumeric/dash shape")
+    if config.sandbox_mode != "strict":
+        errors.append(
+            f"sandbox_mode must be strict for reviewed creation, got {config.sandbox_mode!r}"
+        )
+    if config.yolo_mode:
+        errors.append("yolo_mode is never allowed for a reviewed child agent")
+    if config.capabilities is None:
+        errors.append(
+            "capabilities must be an explicit list — omitted-as-all is never allowed for a child"
+        )
+    else:
+        seen: set[str] = set()
+        for grant in config.capabilities:
+            if grant.name in seen:
+                errors.append(f"duplicate capability grant {grant.name!r}")
+                continue
+            seen.add(grant.name)
+            cap = registry.get(grant.name)
+            if cap is None or cap.kind == "mcp_tool":
+                errors.append(f"unknown capability grant {grant.name!r}")
+                continue
+            if grant.name in CONTROL_PLANE_CAPS:
+                errors.append(f"{grant.name!r} is control-plane and cannot be granted to a child")
+                continue
+            if cap.require_approval and not grant.require_approval:
+                errors.append(
+                    f"{grant.name!r} requires approval — a child grant cannot weaken that"
+                )
+    return errors
+
+
 async def _dedup_lookup(
     db: Any, creator_agent_id: str, key: str, payload_hash: str
 ) -> dict[str, Any] | None:
@@ -376,9 +434,6 @@ async def agent_create(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
             expires = expires.replace(tzinfo=UTC)
     except ValueError:
         return _err("proposal has no valid expiry — call agent_propose again")
-    if expires <= _now():
-        return _err("proposal expired — call agent_propose again for a fresh review")
-
     config_raw = proposal.get("config")
     if not isinstance(config_raw, dict):
         return _err("proposal has no config — call agent_propose again")
@@ -388,12 +443,25 @@ async def agent_create(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         return _err(f"proposal config is invalid: {exc}")
 
     async with kwargs.get("db_lock") or _null_lock():
-        # Dedup first: a replayed execution returns the stored receipt even
-        # though the agent it created now exists (which revalidation below
-        # would otherwise read as a conflict).
+        # Dedup first — before expiry: D02 keeps a completed receipt
+        # retrievable after the proposal deadline; only unexecuted expired
+        # proposals reject. A replay also short-circuits the exists-check
+        # below, which would otherwise read the child it created as a conflict.
         prior = await _dedup_lookup(db, creator_agent_id, key, proposal["payload_hash"])
         if prior is not None:
             return prior
+
+        if expires <= _now():
+            return _err("proposal expired — call agent_propose again for a fresh review")
+
+        # The hash proves integrity, not policy: re-enforce the child safety
+        # rules against the actual config before anything is created.
+        invariant_errors = _validate_child_invariants(config)
+        if invariant_errors:
+            return _err(
+                "proposal violates child safety rules — call agent_propose again",
+                errors=invariant_errors,
+            )
 
         # Execute-time revalidation — provider, model, skills and the id
         # itself may have changed between review and now.
@@ -438,7 +506,20 @@ async def agent_create(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
                 run_id=kwargs.get("run_id"),
             )
         )
-        await db.commit()
+        try:
+            await db.commit()
+        except IntegrityError:
+            # A concurrent same-key execution won the race — the unique
+            # constraint did its job. The loser must not fail: roll back and
+            # return the winner's committed receipt, per W1.4.
+            await db.rollback()
+            prior = await _dedup_lookup(db, creator_agent_id, key, proposal["payload_hash"])
+            if prior is not None:
+                return prior
+            return _err(
+                "creation raced a concurrent execution and its receipt is unavailable — "
+                "retry with the same idempotency_key"
+            )
     return result
 
 

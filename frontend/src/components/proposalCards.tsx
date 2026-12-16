@@ -224,13 +224,17 @@ function AgentCreateProposalBody({ proposal }: { proposal: Record<string, unknow
       </Row>
       <Row label="Mode">
         <span className="flex flex-wrap gap-1">
-          <Chip>standard</Chip>
-          <Chip>sandbox: strict</Chip>
+          {config.yolo_mode === true ? <Chip tone="warn">yolo</Chip> : <Chip>standard</Chip>}
+          <Chip tone={str(config.sandbox_mode) === "strict" ? "muted" : "warn"}>
+            sandbox: {str(config.sandbox_mode) ?? "unknown"}
+          </Chip>
           {str(config.workspace) ? <Chip>external workspace</Chip> : <Chip>managed workspace</Chip>}
         </span>
       </Row>
       <Row label="Tools">
-        {grants.length > 0 ? (
+        {config.capabilities == null ? (
+          <span className="text-warn">all tools — legacy unrestricted access</span>
+        ) : grants.length > 0 ? (
           <span className="flex flex-wrap gap-1">
             {grants.map((g) => (
               <Chip key={str(g.name)} tone={g.require_approval === true ? "warn" : "muted"}>

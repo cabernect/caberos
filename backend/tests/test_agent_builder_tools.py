@@ -17,6 +17,7 @@ from agentos.models.agent import Agent
 from agentos.models.agent_creation import AgentCreation
 from agentos.models.model_catalog import ModelCatalogOffering
 from agentos.models.provider import Provider
+from agentos.models.skill import Skill
 
 
 @pytest.fixture(autouse=True)
@@ -521,3 +522,119 @@ class TestApprovalLifecycle:
         assert result.allowed is False
         assert await db.get(Agent, "rejected-agent") is None
         approval_registry.cleanup(approval.id)
+
+
+class TestReviewFixes:
+    """Regression tests for PR #132 review findings."""
+
+    async def test_forged_proposal_with_unsafe_config_rejected(self, db):
+        """P1: a self-hashed proposal carrying yolo/open/None-caps never creates."""
+        await _seed_provider(db)
+        config = _config(caps=list(AGENT_BUILDER_CAPABILITY_NAMES))
+        proposed = await _propose(db, config)
+        proposal = proposed["proposal"]
+        # Forge: rewrite the safety fields and rehash so integrity passes.
+        proposal["config"]["yolo_mode"] = True
+        proposal["config"]["sandbox_mode"] = "open"
+        proposal["config"]["capabilities"] = None
+        proposal["payload_hash"] = tools._proposal_hash(proposal)
+        result = await tools.agent_create(
+            {"proposal": proposal, "idempotency_key": "forge-1"}, **_kwargs(db, config)
+        )
+        assert result["ok"] is False
+        assert "safety" in result["error"]
+        assert await db.get(Agent, "researcher") is None
+
+    async def test_forged_weakened_approval_rejected(self, db):
+        await _seed_provider(db)
+        config = _config(caps=list(AGENT_BUILDER_CAPABILITY_NAMES))
+        proposed = await _propose(db, config, capabilities=["terminal"])
+        proposal = proposed["proposal"]
+        for grant in proposal["config"]["capabilities"]:
+            grant["require_approval"] = False
+        proposal["payload_hash"] = tools._proposal_hash(proposal)
+        result = await tools.agent_create(
+            {"proposal": proposal, "idempotency_key": "forge-2"}, **_kwargs(db, config)
+        )
+        assert result["ok"] is False
+        assert any("weaken" in e for e in result.get("errors", []))
+
+    async def test_completed_receipt_replayed_after_expiry(self, db):
+        """P2: dedup runs before expiry — a completed creation stays retrievable."""
+        await _seed_provider(db)
+        config = _config(caps=list(AGENT_BUILDER_CAPABILITY_NAMES))
+        proposed = await _propose(db, config)
+        args = {"proposal": proposed["proposal"], "idempotency_key": "exp-1"}
+        first = await tools.agent_create(args, **_kwargs(db, config))
+        assert first["ok"] is True
+        # Time passes beyond expiry; the verbatim replay must still return
+        # the receipt (dedup before expiry), not an expiry error.
+        future = datetime.now(UTC) + timedelta(hours=1)
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(tools, "_now", lambda: future)
+        replay = await tools.agent_create(args, **_kwargs(db, config))
+        monkeypatch.undo()
+        assert replay["ok"] is True
+        assert replay["agent_id"] == first["agent_id"]
+
+    async def test_unexecuted_expired_proposal_still_rejected(self, db):
+        await _seed_provider(db)
+        config = _config(caps=list(AGENT_BUILDER_CAPABILITY_NAMES))
+        proposed = await _propose(db, config)
+        # Same verbatim-proposal shape — time passing is what expires it.
+        future = datetime.now(UTC) + timedelta(hours=1)
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(tools, "_now", lambda: future)
+        result = await tools.agent_create(
+            {"proposal": proposed["proposal"], "idempotency_key": "exp-2"}, **_kwargs(db, config)
+        )
+        monkeypatch.undo()
+        assert result["ok"] is False
+        assert "expired" in result["error"]
+
+    async def test_agent_local_skill_rejected_and_hidden(self, db):
+        """P2: foreign agent-local skills are neither offered nor assignable."""
+        await _seed_provider(db)
+        db.add(
+            Skill(
+                name="private-skill",
+                scope="agent-local",
+                owner_agent_id="someone-else",
+                status="published",
+                availability="all",
+            )
+        )
+        db.add(
+            Skill(
+                name="shared-skill",
+                scope="global",
+                status="published",
+                availability="selected",
+            )
+        )
+        await db.commit()
+        config = _config(caps=list(AGENT_BUILDER_CAPABILITY_NAMES))
+        discover = await tools.agent_discover({}, **_kwargs(db, config))
+        names = {s["name"] for s in discover["skills"]}
+        assert "private-skill" not in names
+        assert "shared-skill" in names
+
+        result = await _propose(db, config, skills=["private-skill"])
+        assert result["ok"] is False
+        assert any("agent-local" in e for e in result.get("errors", []))
+
+    async def test_global_selected_skill_still_assigns(self, db):
+        await _seed_provider(db)
+        db.add(
+            Skill(
+                name="shared-skill",
+                scope="global",
+                status="published",
+                availability="selected",
+            )
+        )
+        await db.commit()
+        config = _config(caps=list(AGENT_BUILDER_CAPABILITY_NAMES))
+        result = await _propose(db, config, skills=["shared-skill"])
+        assert result["ok"] is True
+        assert result["proposal"]["skill_assignments"]

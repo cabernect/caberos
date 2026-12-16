@@ -365,6 +365,11 @@ async def apply_template_update_route(
     if not status["available"]:
         return {"id": agent_id, "changed": False}
     updated = apply_template_update(config, refresh_instructions=req.refresh_instructions)
+    # A custom-identity builder keeps instructions_stale=True forever, so the
+    # operator can click apply repeatedly — only write a version when the
+    # resulting configuration actually differs.
+    if updated.to_dict() == config.to_dict():
+        return {"id": agent_id, "changed": False}
     version = await save_agent(db, updated)
     return {"id": agent_id, "changed": True, "version": version.version_number}
 
