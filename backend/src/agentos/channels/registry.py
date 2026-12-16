@@ -4,6 +4,7 @@ On startup, all enabled ChannelConfig rows are loaded and instantiated.
 The registry is keyed by (platform, agent_id) for delivery lookups.
 """
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -35,8 +36,19 @@ def get_channel(platform: str, agent_id: str) -> Channel | None:
 
 
 def list_active_channels() -> list[dict[str, Any]]:
-    """List all active channels (for status reporting)."""
-    return [{"platform": p, "agent_id": a, "connected": True} for (p, a) in _active_channels]
+    """List instantiated channels with their real lifecycle projection."""
+    rows: list[dict[str, Any]] = []
+    for (platform, agent_id), channel in _active_channels.items():
+        status = channel.lifecycle_status()
+        rows.append(
+            {
+                "platform": platform,
+                "agent_id": agent_id,
+                "connected": bool(status["ready"]),
+                "lifecycle": status,
+            }
+        )
+    return rows
 
 
 async def load_all_channels() -> None:
@@ -79,9 +91,10 @@ async def _instantiate_channel(config: ChannelConfig) -> Channel | None:
             "Loaded channel: %s → agent %s (mode=%s)", config.platform, config.agent_id, config.mode
         )
 
-        # Start polling if the channel supports it and mode is "polling"
-        if config.mode == "polling" and hasattr(channel, "start_polling"):
-            await channel.start_polling()
+        # Lifecycle ownership starts asynchronously: readiness requires the
+        # platform handshake, and a slow token check must not block the API.
+        # Reload/shutdown cancels and awaits this task before replacement.
+        channel._lifecycle_task = asyncio.create_task(channel.start(config.mode))
 
         return channel
     except Exception:
@@ -94,12 +107,21 @@ async def _instantiate_channel(config: ChannelConfig) -> Channel | None:
         return None
 
 
+async def _release_channel(channel: Channel | None) -> None:
+    """Cancel startup and await listener ownership release."""
+    if channel is None:
+        return
+    stop = getattr(channel, "stop", None)
+    if stop is not None:
+        await stop()
+    elif hasattr(channel, "stop_polling"):
+        await channel.stop_polling()
+
+
 async def reload_channel(config: ChannelConfig) -> Channel | None:
-    """Reload a single channel (after config update)."""
-    # Stop the old channel (including polling tasks)
+    """Reload a single channel after awaiting the old owner's release."""
     old = _active_channels.pop((config.platform, config.agent_id), None)
-    if old and hasattr(old, "stop_polling"):
-        await old.stop_polling()
+    await _release_channel(old)
 
     if config.enabled:
         return await _instantiate_channel(config)
@@ -109,13 +131,11 @@ async def reload_channel(config: ChannelConfig) -> Channel | None:
 async def remove_channel(platform: str, agent_id: str) -> None:
     """Remove a channel from the active registry (after deletion)."""
     old = _active_channels.pop((platform, agent_id), None)
-    if old and hasattr(old, "stop_polling"):
-        await old.stop_polling()
+    await _release_channel(old)
 
 
 async def stop_all_channels() -> None:
-    """Stop all active channels (polling tasks, etc.) on shutdown."""
-    for (platform, agent_id), channel in list(_active_channels.items()):
-        if hasattr(channel, "stop_polling"):
-            await channel.stop_polling()
-        _active_channels.pop((platform, agent_id), None)
+    """Stop all active channels on shutdown, awaiting listener release."""
+    for key, channel in list(_active_channels.items()):
+        await _release_channel(channel)
+        _active_channels.pop(key, None)

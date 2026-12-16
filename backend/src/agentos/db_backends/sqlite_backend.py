@@ -297,6 +297,16 @@ class SQLiteBackend(DatabaseBackend):
             ("memory_entries", "corrected_by", "VARCHAR(36)"),
             ("memory_entries", "corrected_at", "DATETIME"),
             ("sessions", "learning_receipt", "TEXT"),
+            # v0.2.10/D03 channel provenance + reply-address metadata.
+            ("sessions", "channel_config_id", "VARCHAR(36)"),
+            ("sessions", "conversation_key", "VARCHAR(512)"),
+            ("sessions", "reply_address", "TEXT"),
+            ("runs", "channel_config_id", "VARCHAR(36)"),
+            ("runs", "actor_id", "VARCHAR(255)"),
+            ("runs", "event_id", "VARCHAR(255)"),
+            ("runs", "conversation_key", "VARCHAR(512)"),
+            ("runs", "reply_address", "TEXT"),
+            ("channel_outbound_files", "reply_address", "TEXT"),
         ]
         for table, column, col_type in patches:
             if not await self.column_exists(conn, table, column):

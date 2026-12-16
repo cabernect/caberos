@@ -61,11 +61,20 @@ async def _destination_for_session(
         return None, _err(f"{channel_name} channel is not configured or disabled")
     if not chat_may_decide(cfg.extra_config, chat_id):
         return None, _err("destination chat is not in the channel's allowed chats")
+    reply_address = None
+    if session is not None and session.reply_address:
+        try:
+            parsed = json.loads(session.reply_address)
+            if isinstance(parsed, dict):
+                reply_address = parsed
+        except (TypeError, ValueError):
+            reply_address = None
     return {
         "channel": channel_name,
         "chat_id": chat_id,
         "channel_config_id": cfg.id,
         "schedule_occurrence_id": None,
+        "reply_address": reply_address,
     }, None
 
 
@@ -101,6 +110,7 @@ async def _destination_for_schedule(
         "chat_id": chat_id,
         "channel_config_id": cfg.id,
         "schedule_occurrence_id": occ.id,
+        "reply_address": None,
     }, None
 
 
@@ -201,6 +211,7 @@ async def channel_send_file(args: dict[str, Any], workspace_path: str, **kwargs:
             filename=sanitize_filename(target.name),
             mime_type=mime_type,
             caption=caption,
+            reply_address=dest.get("reply_address"),
         )
         await db.commit()
 

@@ -37,6 +37,46 @@ LEASE_SECONDS = 300
 PER_CONVERSATION_BACKLOG = 100
 GLOBAL_UNLINKED_CAP = 1000
 TOMBSTONE_HOURS = 72
+PAYLOAD_MAX_CHARS = 8000
+
+
+def _bounded_json_value(value: Any, *, depth: int = 0) -> Any:
+    """Keep admission metadata small and structurally JSON-safe."""
+    if depth > 6:
+        return None
+    if isinstance(value, str):
+        return value[:1000]
+    if isinstance(value, dict):
+        return {
+            str(key)[:120]: _bounded_json_value(item, depth=depth + 1)
+            for key, item in list(value.items())[:32]
+        }
+    if isinstance(value, (list, tuple)):
+        return [_bounded_json_value(item, depth=depth + 1) for item in value[:16]]
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    return str(value)[:1000]
+
+
+def encode_payload(payload: dict[str, Any]) -> str:
+    """Encode a valid admission payload within the D05 8000-char ceiling.
+
+    Text is the compressible part; metadata and remote media references are
+    bounded but never truncated mid-JSON. Oversized pathological metadata is
+    rejected honestly rather than persisted as undecodable JSON.
+    """
+    candidate = dict(payload)
+    encoded = json.dumps(candidate, separators=(",", ":"))
+    while len(encoded) > PAYLOAD_MAX_CHARS and candidate.get("text"):
+        overflow = len(encoded) - PAYLOAD_MAX_CHARS
+        text = str(candidate.get("text") or "")
+        keep = max(0, len(text) - overflow - 16)
+        candidate["text"] = text[:keep]
+        encoded = json.dumps(candidate, separators=(",", ":"))
+    if len(encoded) > PAYLOAD_MAX_CHARS:
+        raise AdmissionOverload("admission metadata exceeds the payload ceiling")
+    return encoded
+
 
 # One drain task per conversation key — the FIFO lane.
 _drain_tasks: dict[str, asyncio.Task] = {}
@@ -88,7 +128,7 @@ async def admit(
             event_id=event_id,
             dedup_key=dedup_key,
             state="accepted",
-            payload_json=json.dumps(payload)[:8000],
+            payload_json=encode_payload(payload),
         )
         db.add(row)
         try:
@@ -208,6 +248,13 @@ async def wait_for_more(conversation_key: str, seconds: float = 2.0) -> None:
         await asyncio.wait_for(ev.wait(), timeout=seconds)
     except TimeoutError:
         pass
+    except RuntimeError as exc:
+        # Tests and embedded hosts may rotate loops while lane state is still
+        # cached. asyncio primitives are loop-bound; drop the stale primitive
+        # rather than letting a completed lane fail its clean-exit probe.
+        if "different event loop" not in str(exc):
+            raise
+        _wake.pop(conversation_key, None)
 
 
 async def recover_interrupted() -> int:
@@ -310,6 +357,11 @@ def _rehydrate_inbound(row: ChannelAdmission) -> Any:
         new_session=False,
         attachments=attachments or None,
         notice=payload.get("notice"),
+        channel_config_id=row.channel_config_id,
+        actor_id=row.actor_id,
+        conversation_key=row.conversation_key,
+        event_id=row.event_id,
+        reply_address=payload.get("reply_address"),
     )
 
 
@@ -320,14 +372,19 @@ def serialize_inbound_payload(inbound: Any) -> dict[str, Any]:
         "message_id": inbound.message_id,
         "text": (inbound.text or "")[:8000],
         "notice": inbound.notice,
+        "reply_address": _bounded_json_value(inbound.reply_address)
+        if inbound.reply_address
+        else None,
         "attachments": [
             {
                 "type": a.type,
                 "mime_type": a.mime_type,
-                "data": a.data,
+                # D05/D03: admissions persist remote references only. Bytes
+                # are materialized inside the bounded lane, after revalidation.
+                "data": "",
                 "filename": a.filename,
                 "base64_encoded": a.base64_encoded,
-                "remote": a.remote,
+                "remote": _bounded_json_value(a.remote) if a.remote else None,
             }
             for a in (inbound.attachments or [])
         ],
@@ -399,6 +456,13 @@ async def drain_conversation(conversation_key: str) -> None:
                 channel=row.platform,
                 trigger="user_message",
                 attachments=inbound.attachments or None,
+                provenance={
+                    "channel_config_id": row.channel_config_id,
+                    "actor_id": row.actor_id,
+                    "conversation_key": row.conversation_key,
+                    "event_id": row.event_id,
+                    "reply_address": inbound.reply_address,
+                },
             )
             run_id = result.get("run_id")
             session_id = result.get("session_id")
@@ -425,6 +489,7 @@ async def drain_conversation(conversation_key: str) -> None:
                     session_id=session_id or "",
                     chat_id=chat_id,
                     reply_to_message_id=inbound.message_id,
+                    reply_address=inbound.reply_address,
                 )
 
             # A download-failure notice on a captioned message still gets a

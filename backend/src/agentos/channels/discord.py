@@ -67,6 +67,10 @@ class DiscordChannel(Channel):
             self.bot_token if self.bot_token.startswith("Bot ") else f"Bot {self.bot_token}"
         )
 
+    async def handshake(self) -> dict[str, Any]:
+        result = await self._call_api("/users/@me")
+        return {"id": str(result.get("id", "")), "username": result.get("username")}
+
     async def receive(self, raw_payload: dict[str, Any]) -> InboundMessage | None:
         """Parse a Discord webhook payload into InboundMessage.
 
@@ -91,14 +95,23 @@ class DiscordChannel(Channel):
                 text = data.get("value") or data.get("name", "")
             if not text or not channel_id:
                 return None
+            event_id = str(raw_payload.get("id", ""))
+            user = (raw_payload.get("member") or {}).get("user") or raw_payload.get("user") or {}
             return InboundMessage(
                 channel=self.platform,
                 bot_id=self.agent_id,
                 external_user_id=channel_id,
                 text=text,
-                message_id=str(raw_payload.get("id", "")),
+                message_id=event_id,
                 session_id=None,
                 new_session=False,
+                **self._inbound_metadata(
+                    chat_id=str(channel_id),
+                    actor_id=str(user.get("id") or "") or None,
+                    event_id=event_id,
+                    reply_to_message_id=event_id,
+                    conversation_scope=str(raw_payload.get("guild_id") or "dm"),
+                ),
             )
 
         # Gateway-style message create event (if forwarded by a gateway adapter)
@@ -113,15 +126,23 @@ class DiscordChannel(Channel):
             attachments = self._stage_attachments(data.get("attachments") or [])
             if (not text and not attachments) or not channel_id:
                 return None
+            event_id = str(data.get("id", ""))
             return InboundMessage(
                 channel=self.platform,
                 bot_id=self.agent_id,
                 external_user_id=channel_id,
                 text=text or "[sent an attachment]",
-                message_id=str(data.get("id", "")),
+                message_id=event_id,
                 session_id=None,
                 new_session=False,
                 attachments=attachments or None,
+                **self._inbound_metadata(
+                    chat_id=str(channel_id),
+                    actor_id=str(author.get("id") or "") or None,
+                    event_id=event_id,
+                    reply_to_message_id=event_id,
+                    conversation_scope=str(data.get("guild_id") or "dm"),
+                ),
             )
 
         # Direct message payload (from webhook forwarding)
@@ -130,15 +151,23 @@ class DiscordChannel(Channel):
         author = raw_payload.get("author", {})
         attachments = self._stage_attachments(raw_payload.get("attachments") or [])
         if (content or attachments) and channel_id and not author.get("bot"):
+            event_id = str(raw_payload.get("id", ""))
             return InboundMessage(
                 channel=self.platform,
                 bot_id=self.agent_id,
                 external_user_id=channel_id,
                 text=content or "[sent an attachment]",
-                message_id=str(raw_payload.get("id", "")),
+                message_id=event_id,
                 session_id=None,
                 new_session=False,
                 attachments=attachments or None,
+                **self._inbound_metadata(
+                    chat_id=str(channel_id),
+                    actor_id=str(author.get("id") or "") or None,
+                    event_id=event_id,
+                    reply_to_message_id=event_id,
+                    conversation_scope=str(raw_payload.get("guild_id") or "dm"),
+                ),
             )
 
         return None

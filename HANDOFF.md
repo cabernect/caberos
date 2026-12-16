@@ -1,60 +1,152 @@
 # HANDOFF - v0.2.10 W2 channel foundation
 
-Branch: `feat/channels-w2` (rebased onto main after PR #132 merged).
+Branch: `feat/channels-w2` (base `6d35e31`; W2.1/W2.3/W2.4 work is still
+uncommitted in the working tree).
 Plan spec: `docs/plans/v0.2.10/02-channel-foundation.md`.
+Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`.
 Start a session with: "Continue v0.2.10 W2 on branch feat/channels-w2 -
 read HANDOFF.md first, use ponytail."
+Repo rule: **ask before committing or pushing**. Do not commit merely because
+the tree is green.
 
-## Done and committed
+## Done and committed before this pass
 
 - W0.3/W0.5 audits in `docs/plans/v0.2.10/00-contracts-fixtures.md` — concrete
-  baseline symbols (fire-and-forget crash windows, registry hardcoding
-  `connected: True`, racing `session_locks` acquisition) and the fixed
-  admission schema.
-- `backend/src/agentos/models/channel_admission.py` — `channel_admissions`
-  table per the W0.5 decisions (dedup_key unique, lease_owner/lease_expires_at,
-  states accepted/processing/run_linked/completed/failed/uncertain/
-  consumed_decision).
-- `backend/src/agentos/channels/admission.py` — the engine: `admit` (caps
-  100/conversation, 1000 global), `claim_next` (FIFO by created_at + lease),
-  `settle` (owner-checked), `drain_conversation` (the lane: revalidate access
-  -> materialize media -> start_run -> link -> await -> deliver -> terminal),
-  `recover_interrupted` + `prune_tombstones` (wired in `main.py` before
-  `load_all_channels`), lane lifecycle race closed (no pop-in-finally,
-  2s grace re-check).
-- Ingress rewired: `telegram.py:_process_update`, `zalo_bot.py` same shape,
-  `api/channels.py` webhook receiver now ACKs after the admission commit
-  instead of fire-and-forget. `Channel.channel_config_id` threaded through
-  the registry for connection identity.
-- 15 tests in `backend/tests/test_channel_admission.py`; channel tests green.
+  baseline symbols and the fixed admission schema.
+- `channel_admissions` table plus `channels/admission.py` engine: durable
+  bounded admission, dedup, owner/lease claims, terminal settling, per-conversation
+  FIFO drain, recovery and tombstone pruning.
+- Ingress rewired: Telegram polling, Zalo Bot polling and webhook receiver now
+  admit before heavy work; webhook ACK is after admission commit.
+- PR #132 / commit `8a8667c` is the durable-admission base. The present dirty
+  tree builds on it.
+
+## Done in the current uncommitted tree
+
+### W2.1 — normalized identity/reply metadata
+
+- `InboundMessage`, `Run`, `Session` and `channel_outbound_files` now carry
+  additive D03 metadata: `channel_config_id`, `actor_id`, `event_id`,
+  `conversation_key`, and bounded reply-address JSON where applicable.
+- SQLite/Postgres additive patches are in both DB backends and were smoke-checked
+  against the dev SQLite schema.
+- `runner.py`/`run_manager.py` thread a `provenance` dict into the pipeline.
+  The admission drain reconstructs it from the admission row plus payload.
+- Telegram extracts actor/update/message-thread/reply ids. Zalo Bot, Zalo OA
+  and Discord populate the normalized metadata they currently have. Legacy
+  Telegram/Zalo conversation keys intentionally remain
+  `platform:connection:chat_id`; thread data rides in reply-address metadata.
+- Pipeline session resolution first tries normalized `conversation_key`, then
+  preserves legacy Telegram/Zalo channel+chat reuse and backfills the new columns.
+  A keyed thread-native non-legacy conversation does not fall through to the
+  contact-wide session bucket.
+- Chat message history exposes the run provenance fields. Frontend types map
+  them but do not yet render them as user-facing labels.
+- Decision notifications prefer the run reply address, falling back to session
+  provenance. Telegram text/file delivery uses `message_thread_id` from
+  `OutboundMessage.reply_address`.
+- `channel_send_file` records the session reply address onto selected-file rows;
+  final run delivery sends files with the run's reply address.
+
+### W2.3 — ordering and decision bypass proof
+
+- `list_sessions` prefers live `running`/`awaiting_approval` rows over newer
+  `pending` rows, so queued work does not hide the active reconnect target.
+- New ordering tests prove a blocked first final delivery cannot be overtaken
+  by the second, while a blocked lane does not block an unrelated conversation.
+- New decision-bypass test proves a waiting run can be approved while ordinary
+  admissions are queued; no decision admission and no new run are created.
+
+### W2.4 — lifecycle foundation
+
+- `Channel` now owns explicit lifecycle state: disabled/connecting/ready/
+  reconnecting/error, redacted error, transition time, last-ready time and
+  public identity.
+- Ready requires adapter handshake before listener startup. Telegram, Zalo Bot,
+  Zalo OA and Discord implement handshakes. Polling loops mark transient poll
+  failures reconnecting and restore ready after a successful poll.
+- Registry startup creates lifecycle ownership asynchronously; reload/remove/
+  shutdown cancel and await the old owner before replacement.
+- `list_active_channels`, home projection and channel API no longer treat mere
+  instance presence as connected.
+- Channels UI renders Live/Connecting/Reconnecting/Connection error/Paused and
+  Connected counts based on `lifecycle.ready`.
+- `_redact_lifecycle_error` now walks a bounded exception cause chain because
+  real httpx transport wrappers can stringify to `""`; never leave a blank
+  operator-facing error.
+
+## Verification already green on this dirty tree
+
+- `cd backend && uv run ruff check src/ tests/` — pass.
+- `cd backend && uv run ruff format --check src/ tests/` — pass, 408 files.
+- `cd backend && uv run pytest -q` — **2309 passed, 4 skipped** in 237s.
+- `cd frontend && npm run lint` — pass, warnings only.
+- `cd frontend && npm run build` — pass.
+- Focused channel/chat selection — **125 passed**.
+- Migration columns were smoke-checked on the dev SQLite DB: sessions, runs and
+  channel_outbound_files all have the additive columns.
+
+## Browser/manual QA already performed
+
+Isolated synthetic QA only, never replacing the normal dev DB: backend
+`127.0.0.1:8091`, frontend `127.0.0.1:5174`, temp roots under
+`/tmp/caberos-w2qa`, local mock OpenAI-compatible server on `127.0.0.1:8092`.
+
+- Fake polling channel appeared as `Live · polling as @qabot · replies with QA
+  Agent`.
+- Disable toggle changed it to `Paused · polling · messages are not being read`;
+  re-enable returned Live.
+- Invalid-token Telegram appeared as `Connection error · polling — [Errno 54]
+  Connection reset by peer` after the blank-error fix.
+- Consecutive dashboard messages through the local mock model: first started
+  run was the active reconnect target, Stop was exposed in-flight, ordered
+  user/assistant messages persisted, and switching sessions preserved separate
+  histories.
+- Screenshots were temporary under `/tmp/caberos-w2qa/shots/`, not repo fixtures.
 
 ## Key decisions to not relitigate
 
-- Run linkage: serialized per-conversation execution makes adoption
-  unambiguous; crash between run start and link commit is the accepted tiny
-  window — recovery marks run_linked rows uncertain, never re-runs.
-- Decisions never enter admission — adapters resolve them pre-admission,
-  which IS the D05 bypass. What remains is thread-aware matching (W2.6).
-- Webhook ACKs after admission commit — platform retries dedup via the
-  dedup key; overload returns 503 before ACK (documented loss, not silent).
+- Run linkage crash window: serialized per-conversation execution makes
+  adoption unambiguous; crash between run start and link commit remains the
+  accepted tiny window. Recovery never re-runs linked rows.
+- Decisions never enter admission — adapters resolve them pre-admission, which
+  is the D05 bypass. Thread-aware matching is still W2.6.
+- Webhook ACK happens after admission commit. `admit_and_drain` awaits only the
+  commit, not the FIFO lane.
+- Admission payload cap is 8000 chars and must remain valid JSON. Text is the
+  compressible part; metadata/remote refs are structurally bounded. Media bytes
+  never persist in payload JSON.
+- Telegram/Zalo legacy conversation keys must not move in W2. Thread-native
+  Slack/Discord semantics land in W3/W4 on top of the normalized key/address.
+- One backend process is assumed by D06 for now.
 
 ## Next in order
 
-1. W2.3 tail: decision-bypass proof test (waiting run + queued ordinary
-   messages — resolve immediately, no duplicate decision/new run) and the
-   dashboard in-flight visibility check (pending runs must not hide the
-   active one — see spec).
-2. W2.4 lifecycle states — replace `connected: True` with real states;
-   ready requires handshake; reload awaits old ownership release.
-3. W2.1 thread/reply-address metadata — actor_id already captured in
-   admissions; thread model lands with D03 conversation_key extension
-   (adapters canonicalize; telegram keys must not change).
-4. W2.5-W2.9 per the spec tasks; verification per the exit criteria —
-   the fake adapter seam should reuse `tests/test_channel_admission.py`'s
-   `_FakeChannel` pattern.
+1. Inspect `git diff` before editing; this tree is large and uncommitted.
+2. Commit only after asking the operator. A coherent commit is the current
+   W2.1 + W2.3-proof + W2.4 slice plus docs/evidence.
+3. W2.5: platform-specific `gateway`/`socket` mode model/API/UI, token
+   presence/update/clear semantics, encrypted Slack app token storage,
+   secret-leak audit, verified identity before accepting events, duplicate
+   listener ownership detection. Check unfinished W0.6/W0.9 decisions first.
+4. W2.6: thread-aware deterministic decision matching and group-authority
+   disclosure; preserve deny/open/restricted behavior.
+5. W2.7: finish reply-address use for scheduler destinations and chat-picker
+   responses; do not put composite session keys in adapter chat IDs.
+6. W2.8/W2.9: cleanup/overload visibility, restart matrix, token rotation,
+   revoked access, duplicate same-bot configs and cross-agent/thread isolation.
 
 ## Gotchas
 
-- `admit_and_drain` awaits only the admission commit, not the lane.
-- Payload json caps at 8000 chars; never media bytes (remote refs only).
-- `_drain_tasks` entries linger per conversation key by design (race fix).
+- Do not mistake `Channel` instance presence for readiness; use
+  `lifecycle_status()["ready"]`.
+- Do not put secrets in lifecycle errors, generic `extra_config`, diagnostics
+  or audit payloads. Redaction currently replaces the exact bot token.
+- `legacy_route` in `Pipeline._resolve_session` is deliberately coupled to
+  keyed/non-keyed routing; changing it can merge or split user histories.
+- `channel_send_file` test fixtures often insert channels directly into
+  `_active_channels` in disabled initial lifecycle state; tighten readiness
+  checks only after updating those fixtures deliberately.
+- Earlier in the pass `tests/test_browser.py::test_download_lands_in_staging`
+  failed once with an empty staged file, then passed repeatedly in isolation;
+  the final full suite passed. Treat as browser-timing flake unless reproducible.

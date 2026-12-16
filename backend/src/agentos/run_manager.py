@@ -176,6 +176,7 @@ async def start_run(
     trigger: str = "user_message",
     channel: str = "dashboard_chat",
     external_user_id: str | None = None,
+    provenance: dict | None = None,
 ) -> dict[str, str]:
     """Start a run in a managed task. Returns {run_id, session_id}.
 
@@ -276,6 +277,7 @@ async def start_run(
                 trigger=trigger,
                 channel=channel,
                 external_user_id=external_user_id,
+                provenance=provenance,
             )
         except asyncio.CancelledError:
             rid = run_id_future.result() if run_id_future.done() else None

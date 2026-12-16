@@ -83,6 +83,13 @@ class TelegramChannel(Channel):
         self._poll_task: asyncio.Task | None = None
         self._last_update_id: int = 0
 
+    async def handshake(self) -> dict[str, Any]:
+        resp = await self._call_api("getMe")
+        if not resp.get("ok"):
+            raise RuntimeError(str(resp.get("description") or "Telegram handshake failed"))
+        result = resp.get("result") or {}
+        return {"id": str(result.get("id", "")), "username": result.get("username")}
+
     async def receive(self, raw_payload: dict[str, Any]) -> InboundMessage | None:
         """Parse a Telegram update into an InboundMessage.
 
@@ -100,6 +107,13 @@ class TelegramChannel(Channel):
         chat_id = str(chat.get("id", ""))
         message_id = str(msg.get("message_id", ""))
         caption = (msg.get("caption") or "").strip()
+        metadata = self._inbound_metadata(
+            chat_id=chat_id,
+            actor_id=str((msg.get("from") or {}).get("id") or "") or None,
+            event_id=str(raw_payload.get("update_id") or message_id),
+            thread_id=str(msg.get("message_thread_id") or "") or None,
+            reply_to_message_id=message_id,
+        )
 
         text = msg.get("text")
         if text is not None:
@@ -113,6 +127,7 @@ class TelegramChannel(Channel):
                 message_id=message_id,
                 session_id=None,
                 new_session=False,
+                **metadata,
             )
 
         # --- Media messages ---
@@ -144,6 +159,7 @@ class TelegramChannel(Channel):
                 session_id=None,
                 new_session=False,
                 notice=_UNSUPPORTED_NOTICE,
+                **metadata,
             )
 
         attachment = self._stage_media(msg, kind, caption)
@@ -158,6 +174,7 @@ class TelegramChannel(Channel):
             session_id=None,
             new_session=False,
             attachments=[attachment],
+            **metadata,
         )
 
     def _stage_media(self, msg: dict[str, Any], kind: str, caption: str) -> Attachment:
@@ -260,6 +277,8 @@ class TelegramChannel(Channel):
 
         last_message_id = None
         reply_to = outbound.reply_to_message_id
+        thread_id = (outbound.reply_address or {}).get("thread_id")
+        thread_kw = {"message_thread_id": thread_id} if thread_id else {}
         for chunk in chunks:
             try:
                 resp = await self._call_api(
@@ -269,6 +288,7 @@ class TelegramChannel(Channel):
                         "text": chunk,
                         "parse_mode": "Markdown",
                         "reply_to_message_id": reply_to,
+                        **thread_kw,
                     },
                 )
                 if not resp.get("ok"):
@@ -279,6 +299,7 @@ class TelegramChannel(Channel):
                             "chat_id": outbound.chat_id,
                             "text": chunk,
                             "reply_to_message_id": reply_to,
+                            **thread_kw,
                         },
                     )
                 if resp.get("ok"):
@@ -311,7 +332,7 @@ class TelegramChannel(Channel):
             reply_to = None  # only the first part threads the reply
 
         for f in outbound.files:
-            parts.append(await self._deliver_file(outbound.chat_id, f))
+            parts.append(await self._deliver_file(outbound.chat_id, f, thread_id=thread_id))
 
         ok = all(p.get("status") == "sent" for p in parts) if parts else True
         return {
@@ -321,7 +342,9 @@ class TelegramChannel(Channel):
             "parts": parts,
         }
 
-    async def _deliver_file(self, chat_id: str, f: OutboundFile) -> dict[str, Any]:
+    async def _deliver_file(
+        self, chat_id: str, f: OutboundFile, *, thread_id: str | None = None
+    ) -> dict[str, Any]:
         """Send one file — sendPhoto for small images, sendDocument otherwise."""
         is_photo = f.mime_type.startswith("image/") and len(f.data) <= PHOTO_SEND_MAX_BYTES
         method = "sendPhoto" if is_photo else "sendDocument"
@@ -331,7 +354,11 @@ class TelegramChannel(Channel):
         try:
             resp = await self._call_api_multipart(
                 method,
-                {"chat_id": chat_id, **({"caption": caption} if caption else {})},
+                {
+                    "chat_id": chat_id,
+                    **({"caption": caption} if caption else {}),
+                    **({"message_thread_id": thread_id} if thread_id else {}),
+                },
                 field,
                 filename,
                 f.mime_type,
@@ -448,10 +475,13 @@ class TelegramChannel(Channel):
                 )
 
                 if not resp.get("ok"):
+                    self._set_lifecycle("reconnecting", resp.get("description") or "poll failed")
                     log.error("Telegram getUpdates failed: %s", resp.get("description"))
                     await asyncio.sleep(5)  # Back off on error
                     continue
 
+                if self.lifecycle_state == "reconnecting":
+                    self._set_lifecycle("ready")
                 updates = resp.get("result", [])
                 for update in updates:
                     update_id = update.get("update_id", 0)
@@ -465,6 +495,7 @@ class TelegramChannel(Channel):
                 log.info("Telegram poll loop cancelled for agent %s", self.agent_id)
                 raise
             except Exception as e:
+                self._set_lifecycle("reconnecting", e)
                 log.error("Telegram poll loop error: %r", e)
                 await asyncio.sleep(5)  # Back off on unexpected error
 
@@ -524,7 +555,10 @@ class TelegramChannel(Channel):
             from .admission import AdmissionOverload, admit_and_drain, serialize_inbound_payload
 
             chat_id = inbound.external_user_id
-            conversation_key = f"telegram:{self.channel_config_id or self.agent_id}:{chat_id}"
+            conversation_key = (
+                inbound.conversation_key
+                or f"telegram:{self.channel_config_id or self.agent_id}:{chat_id}"
+            )
             dedup_key = (
                 f"telegram:{self.channel_config_id or self.agent_id}:{update.get('update_id', '')}"
             )
@@ -534,13 +568,14 @@ class TelegramChannel(Channel):
                     channel_config_id=self.channel_config_id,
                     agent_id=self.agent_id,
                     conversation_key=conversation_key,
-                    actor_id=str(
+                    actor_id=inbound.actor_id
+                    or str(
                         (
                             (update.get("message") or update.get("channel_post") or {}).get("from")
                             or {}
                         ).get("id", "")
                     ),
-                    event_id=str(update.get("update_id", "")),
+                    event_id=inbound.event_id or str(update.get("update_id", "")),
                     dedup_key=dedup_key,
                     payload=serialize_inbound_payload(inbound),
                 )

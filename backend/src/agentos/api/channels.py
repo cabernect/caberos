@@ -80,6 +80,8 @@ class ChannelOut(BaseModel):
     # these to offer file delivery only where it can actually work.
     supports_inbound_media: bool = False
     supports_outbound_files: bool = False
+    # D06 redacted lifecycle projection; never includes credentials.
+    lifecycle: dict[str, Any] | None = None
 
 
 class ChannelChatOut(BaseModel):
@@ -410,13 +412,16 @@ async def webhook_receiver(
     event_identity = str(
         raw_payload.get("update_id") or raw_payload.get("event_id") or inbound.message_id
     )
-    conversation_key = f"{platform}:{connection}:{chat_id}"
-    dedup_key = f"{platform}:{connection}:{event_identity}"
-    actor_id = str(
+    # Adapters own D03 canonicalization. The legacy-shaped fallback exists
+    # only for test/custom adapters that have not populated the fields yet.
+    conversation_key = inbound.conversation_key or f"{platform}:{connection}:{chat_id}"
+    actor_id = inbound.actor_id or str(
         (
             (raw_payload.get("message") or raw_payload.get("channel_post") or {}).get("from") or {}
         ).get("id", "")
     )
+    event_identity = inbound.event_id or event_identity
+    dedup_key = f"{platform}:{connection}:{event_identity}"
     try:
         await admit_and_drain(
             platform=platform,
@@ -443,6 +448,29 @@ def _config_to_out(config: ChannelConfig) -> ChannelOut:
     cls = _channel_classes.get(config.platform)
     # Build the webhook URL
     webhook_url = f"/api/channels/{config.platform}/webhook?agent_id={config.agent_id}"
+    channel = get_channel(config.platform, config.agent_id)
+    if channel is not None and config.enabled:
+        lifecycle = channel.lifecycle_status()
+    elif config.enabled:
+        # Enabled configuration without an owner is not merely disabled —
+        # instantiation/startup failed before the instance could carry state.
+        lifecycle = {
+            "state": "error",
+            "ready": False,
+            "error": "channel is enabled but not running",
+            "transition_at": None,
+            "last_ready_at": None,
+            "identity": {},
+        }
+    else:
+        lifecycle = {
+            "state": "disabled",
+            "ready": False,
+            "error": None,
+            "transition_at": None,
+            "last_ready_at": None,
+            "identity": {},
+        }
     return ChannelOut(
         id=config.id,
         platform=config.platform,
@@ -457,4 +485,5 @@ def _config_to_out(config: ChannelConfig) -> ChannelOut:
         allowed_chat_ids=extra.get("allowed_chat_ids") if extra else None,
         supports_inbound_media=bool(getattr(cls, "supports_inbound_media", False)),
         supports_outbound_files=bool(getattr(cls, "supports_outbound_files", False)),
+        lifecycle=lifecycle,
     )

@@ -12,8 +12,12 @@ this ABC — it uses SSE streaming instead of HTTP delivery). Each external
 platform is implementation #2, #3, etc.
 """
 
+import asyncio
+import contextlib
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 
@@ -49,6 +53,10 @@ class OutboundMessage:
     text: str
     chat_id: str  # platform-specific chat/channel ID to deliver to
     reply_to_message_id: str | None = None  # original message ID (for reply threading)
+    # v0.2.10/D03 normalized routing metadata. Legacy chat_id/reply_to remain
+    # projected from it for current adapters; thread-capable adapters consume
+    # the full dict. Never carries credentials.
+    reply_address: dict[str, Any] | None = None
     files: list[OutboundFile] = field(default_factory=list)
 
 
@@ -81,10 +89,170 @@ class Channel(ABC):
         # (possibly empty) = only these chat IDs reach the pipeline. Populated
         # by the registry from ChannelConfig.extra_config["allowed_chat_ids"].
         self.allowed_chat_ids: set[str] | None = None
+        # D06 lifecycle. The registry owns the start task; the adapter owns
+        # the platform handshake/listener hooks. Identity is public bot or
+        # workspace metadata only — never credentials.
+        self.lifecycle_state = "disabled"  # disabled | connecting | ready | reconnecting | error
+        self.lifecycle_error: str | None = None
+        self.lifecycle_transition_at: datetime | None = None
+        self.lifecycle_last_ready_at: datetime | None = None
+        self.lifecycle_identity: dict[str, Any] = {}
+        self._lifecycle_lock = asyncio.Lock()
+        self._lifecycle_task: asyncio.Task | None = None
+
+    def _redact_lifecycle_error(self, error: object) -> str:
+        # httpx transport failures often wrap useful OS errors in empty
+        # exception strings (ReadError/BrokenResourceError). Walk a small
+        # cause chain so the operator never sees a blank lifecycle error.
+        text = str(error)
+        cause = getattr(error, "__cause__", None) or getattr(error, "__context__", None)
+        for _ in range(4):
+            if text or cause is None:
+                break
+            text = str(cause)
+            cause = getattr(cause, "__cause__", None) or getattr(cause, "__context__", None)
+        if not text:
+            text = type(error).__name__
+        text = text[:500]
+        if self.bot_token:
+            text = text.replace(self.bot_token, "***")
+        return text[:300]
+
+    def _set_lifecycle(self, state: str, error: object | None = None) -> None:
+        now = datetime.now(UTC)
+        self.lifecycle_state = state
+        self.lifecycle_error = self._redact_lifecycle_error(error) if error else None
+        self.lifecycle_transition_at = now
+        if state == "ready":
+            self.lifecycle_last_ready_at = now
+
+    async def handshake(self) -> dict[str, Any]:
+        """Verify the platform identity for this connection.
+
+        Adapters override with the cheapest authenticated identity endpoint
+        (getMe, /users/@me, ...). The base implementation is for tests and
+        passive adapters that explicitly accept no verification.
+        """
+        return {}
+
+    async def _stop_listener(self) -> None:
+        stopper = getattr(self, "stop_polling", None)
+        if stopper is not None:
+            await stopper()
+
+    async def start(self, mode: str) -> None:
+        """Connect this channel's ingress lifecycle.
+
+        Ready is never object construction: the platform handshake must succeed
+        first, then the legacy polling transport is bridged in without rewriting
+        it. Webhook mode has no adapter-owned listener task after the handshake.
+        Failures are recorded on the instance instead of making registry presence
+        mean readiness.
+        """
+        async with self._lifecycle_lock:
+            if self.lifecycle_state in ("connecting", "ready"):
+                return
+            self._set_lifecycle("connecting")
+            try:
+                identity = await asyncio.wait_for(self.handshake(), timeout=10)
+                if mode == "polling":
+                    starter = getattr(self, "start_polling", None)
+                    if starter is None:
+                        raise RuntimeError("polling mode is not supported by this channel")
+                    await starter()
+                elif mode in ("gateway", "socket"):
+                    raise RuntimeError(f"{mode} mode is not implemented for this channel")
+                elif mode != "webhook":
+                    raise RuntimeError(f"unsupported channel mode: {mode}")
+                self.lifecycle_identity = dict(identity or {})
+                self._set_lifecycle("ready")
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    await self._stop_listener()
+                self._set_lifecycle("error", exc)
+                log = logging.getLogger(__name__)
+                log.warning(
+                    "%s channel for agent %s failed to connect: %s",
+                    self.platform,
+                    self.agent_id,
+                    self.lifecycle_error,
+                )
+
+    async def stop(self) -> None:
+        """Cancel startup/listener ownership and await its release."""
+        task = self._lifecycle_task
+        current = asyncio.current_task()
+        if task is not None and task is not current and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        async with self._lifecycle_lock:
+            with contextlib.suppress(Exception):
+                await self._stop_listener()
+            self._set_lifecycle("disabled")
+
+    def lifecycle_status(self) -> dict[str, Any]:
+        """Redacted operator-facing lifecycle projection."""
+        task = getattr(self, "_poll_task", None)
+        if self.lifecycle_state == "ready" and task is not None and task.done():
+            error: object = "listener stopped unexpectedly"
+            if not task.cancelled():
+                with contextlib.suppress(Exception):
+                    error = task.exception() or error
+            self._set_lifecycle("error", error)
+        return {
+            "state": self.lifecycle_state,
+            "ready": self.lifecycle_state == "ready",
+            "error": self.lifecycle_error,
+            "transition_at": self.lifecycle_transition_at.isoformat()
+            if self.lifecycle_transition_at
+            else None,
+            "last_ready_at": self.lifecycle_last_ready_at.isoformat()
+            if self.lifecycle_last_ready_at
+            else None,
+            "identity": dict(self.lifecycle_identity),
+        }
 
     def chat_allowed(self, chat_id: str) -> bool:
         """True when this chat may reach the agent under the allow-list."""
         return self.allowed_chat_ids is None or chat_id in self.allowed_chat_ids
+
+    def _inbound_metadata(
+        self,
+        *,
+        chat_id: str,
+        actor_id: str | None = None,
+        event_id: str | None = None,
+        thread_id: str | None = None,
+        reply_to_message_id: str | None = None,
+        conversation_scope: str | None = None,
+    ) -> dict[str, Any]:
+        """Build D03 normalized provenance for one inbound platform event.
+
+        The default conversation key intentionally remains the legacy
+        ``platform:connection:chat`` shape — Telegram/Zalo keys must not move
+        under existing rows. Adapters for scoped platforms pass
+        ``conversation_scope`` (for Discord: guild id or ``dm``); native
+        thread ids join only the reply address here. Thread-native platforms
+        canonicalize them in their own override when they land (W3/W4).
+        """
+        connection = self.channel_config_id or self.agent_id
+        parts = [self.platform, connection]
+        if conversation_scope:
+            parts.append(str(conversation_scope))
+        parts.append(str(chat_id))
+        reply_address: dict[str, Any] = {"chat_id": str(chat_id)}
+        if thread_id:
+            reply_address["thread_id"] = str(thread_id)
+        if reply_to_message_id:
+            reply_address["reply_to_message_id"] = str(reply_to_message_id)
+        return {
+            "channel_config_id": self.channel_config_id,
+            "actor_id": str(actor_id) if actor_id else None,
+            "conversation_key": ":".join(parts),
+            "event_id": str(event_id) if event_id else None,
+            "reply_address": reply_address,
+        }
 
     @abstractmethod
     async def receive(self, raw_payload: dict[str, Any]) -> Any:

@@ -15,6 +15,7 @@ from agentos.channels.admission import (
     admit_and_drain,
     claim_next,
     drain_conversation,
+    encode_payload,
     prune_tombstones,
     recover_interrupted,
     serialize_inbound_payload,
@@ -220,6 +221,91 @@ class TestDrain:
         states = await _states(db)
         assert states[0][0] == "uncertain"
 
+    async def test_slow_first_delivery_cannot_be_overtaken_by_second(self, db, monkeypatch):
+        """D05/W2.3: final-result dispatch is a per-conversation barrier.
+
+        The first reply is deliberately blocked inside delivery. The second
+        run may already be admitted behind it, but its delivery must not
+        start until the first terminal receipt is written.
+        """
+        from agentos.channels import registry
+
+        fake = _FakeChannel()
+        monkeypatch.setitem(registry._active_channels, ("telegram", "agent-1"), fake)
+
+        async def fake_start_run(**kwargs):
+            return {"run_id": f"run-{kwargs['text']}", "session_id": "s-1"}
+
+        monkeypatch.setattr("agentos.run_manager.start_run", fake_start_run)
+        monkeypatch.setattr("agentos.run_manager.get_run", lambda rid: None)
+        first_delivery_started = asyncio.Event()
+        release_first = asyncio.Event()
+        deliveries: list[str] = []
+
+        async def slow_deliver(*args, **kwargs):
+            run_id = kwargs["run_id"]
+            deliveries.append(run_id)
+            if run_id == "run-one":
+                first_delivery_started.set()
+                await release_first.wait()
+            return {"success": True}
+
+        monkeypatch.setattr("agentos.channel_outbound.deliver_run_reply", slow_deliver)
+        await admit(**_kwargs(dedup="one", text="one"))
+        await admit(**_kwargs(dedup="two", text="two"))
+
+        task = asyncio.create_task(drain_conversation("conv-1"))
+        await asyncio.wait_for(first_delivery_started.wait(), timeout=1)
+        await asyncio.sleep(0.05)
+
+        assert deliveries == ["run-one"]
+        states = await _states(db)
+        assert [state for state, _ in states] == ["run_linked", "accepted"]
+
+        release_first.set()
+        await asyncio.wait_for(task, timeout=2)
+
+        assert deliveries == ["run-one", "run-two"]
+        assert [state for state, _ in await _states(db)] == ["completed", "completed"]
+
+    async def test_blocked_lane_does_not_block_unrelated_conversation(self, db, monkeypatch):
+        """D05/W2.3: the FIFO barrier is scoped to one conversation key."""
+        from agentos.channels import registry
+
+        fake = _FakeChannel()
+        monkeypatch.setitem(registry._active_channels, ("telegram", "agent-1"), fake)
+        monkeypatch.setattr("agentos.run_manager.get_run", lambda rid: None)
+        blocked_started = asyncio.Event()
+        release_blocked = asyncio.Event()
+
+        # Make lane identity visible in the fake run ids/sessions.
+        async def fake_start_run(**kwargs):
+            lane = kwargs["provenance"]["conversation_key"]
+            return {"run_id": f"run-{lane}", "session_id": lane}
+
+        monkeypatch.setattr("agentos.run_manager.start_run", fake_start_run)
+
+        async def deliver(*args, **kwargs):
+            if kwargs["session_id"] == "lane-a":
+                blocked_started.set()
+                await release_blocked.wait()
+            return {"success": True}
+
+        monkeypatch.setattr("agentos.channel_outbound.deliver_run_reply", deliver)
+        await admit(**_kwargs(key="lane-a", dedup="a"))
+        await admit(**_kwargs(key="lane-b", dedup="b"))
+
+        task_a = asyncio.create_task(drain_conversation("lane-a"))
+        await asyncio.wait_for(blocked_started.wait(), timeout=1)
+        await asyncio.wait_for(drain_conversation("lane-b"), timeout=2)
+
+        assert (await _states(db, "lane-b"))[0][0] == "completed"
+        assert (await _states(db, "lane-a"))[0][0] == "run_linked"
+
+        release_blocked.set()
+        await asyncio.wait_for(task_a, timeout=2)
+        assert (await _states(db, "lane-a"))[0][0] == "completed"
+
     async def test_admit_and_drain_end_to_end(self, db, monkeypatch):
         from agentos.channels import registry
 
@@ -260,13 +346,91 @@ class TestPayload:
                 Attachment(
                     type="image",
                     mime_type="image/jpeg",
-                    data="",
+                    data="bytes-must-not-be-persisted",
                     filename="p.jpg",
                     remote={"file_id": "tg-file", "declared_size": 100},
                 )
             ],
         )
         payload = serialize_inbound_payload(inbound)
-        assert len(payload["text"]) == 8000
+        assert len(payload["text"]) == 8000  # serializer input bound
         assert payload["attachments"][0]["remote"]["file_id"] == "tg-file"
         assert payload["attachments"][0]["data"] == ""
+        encoded = encode_payload(payload)
+        assert len(encoded) <= 8000
+        assert json.loads(encoded)["text"]  # valid JSON, never a truncated string
+
+
+async def test_telegram_receive_populates_d03_metadata_without_moving_legacy_key():
+    from agentos.channels.telegram import TelegramChannel
+
+    channel = TelegramChannel(bot_token="tok", agent_id="agent-1")
+    channel.channel_config_id = "cfg-1"
+    inbound = await channel.receive(
+        {
+            "update_id": 991,
+            "message": {
+                "message_id": 77,
+                "message_thread_id": 555,
+                "from": {"id": 1234},
+                "chat": {"id": 42},
+                "text": "hello thread",
+            },
+        }
+    )
+
+    assert inbound is not None
+    assert inbound.channel_config_id == "cfg-1"
+    assert inbound.actor_id == "1234"
+    assert inbound.event_id == "991"
+    # Telegram keeps the pre-D03 conversation route exactly; thread metadata
+    # rides the reply address rather than splitting the legacy session key.
+    assert inbound.conversation_key == "telegram:cfg-1:42"
+    assert inbound.reply_address == {
+        "chat_id": "42",
+        "thread_id": "555",
+        "reply_to_message_id": "77",
+    }
+
+
+async def test_drain_carries_d03_provenance_into_run_and_delivery(db, monkeypatch):
+    from agentos.channels import registry
+    from agentos.pipeline import InboundMessage
+
+    fake = _FakeChannel()
+    monkeypatch.setitem(registry._active_channels, ("telegram", "agent-1"), fake)
+    starts: list[dict] = []
+
+    async def fake_start_run(**kwargs):
+        starts.append(kwargs)
+        return {"run_id": "run-d03", "session_id": "s-d03"}
+
+    monkeypatch.setattr("agentos.run_manager.start_run", fake_start_run)
+    monkeypatch.setattr("agentos.run_manager.get_run", lambda rid: None)
+    deliver = AsyncMock(return_value={"success": True})
+    monkeypatch.setattr("agentos.channel_outbound.deliver_run_reply", deliver)
+
+    reply_address = {"chat_id": "chat-1", "thread_id": "topic-9", "reply_to_message_id": "m-1"}
+    inbound = InboundMessage(
+        channel="telegram",
+        bot_id="agent-1",
+        external_user_id="chat-1",
+        text="hello",
+        message_id="m-1",
+        session_id=None,
+        new_session=False,
+        reply_address=reply_address,
+    )
+    kwargs = _kwargs()
+    kwargs["payload"] = serialize_inbound_payload(inbound)
+    await admit(**kwargs)
+    await drain_conversation("conv-1")
+
+    assert starts[0]["provenance"] == {
+        "channel_config_id": "cfg-1",
+        "actor_id": "actor-1",
+        "conversation_key": "conv-1",
+        "event_id": "evt-1",
+        "reply_address": reply_address,
+    }
+    assert deliver.await_args.kwargs["reply_address"] == reply_address

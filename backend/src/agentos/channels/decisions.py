@@ -196,6 +196,7 @@ async def _deliver_reply(*, platform: str, agent_id: str, inbound: Any, text: st
                     text=text,
                     chat_id=inbound.external_user_id,
                     reply_to_message_id=inbound.message_id,
+                    reply_address=getattr(inbound, "reply_address", None),
                 )
             )
     except Exception:
@@ -395,11 +396,28 @@ async def notify_pending_decision(*, run_id: str, request_id: str, kind: str) ->
             channel = get_channel(session.channel, session.agent_id)
             if channel is None:
                 return
+
+            def parse_reply_address(raw: str | None) -> dict | None:
+                if not raw:
+                    return None
+                try:
+                    parsed = json.loads(raw)
+                except (TypeError, ValueError):
+                    return None
+                return parsed if isinstance(parsed, dict) else None
+
+            # The run's own inbound address wins: session provenance is the
+            # latest canonical fallback, but a prompt belongs to the message
+            # that created this run.
+            reply_address = parse_reply_address(run.reply_address) or parse_reply_address(
+                session.reply_address
+            )
             await channel.deliver(
                 OutboundMessage(
                     session_id=session.id,
                     text=text,
-                    chat_id=session.external_user_id,
+                    chat_id=str((reply_address or {}).get("chat_id") or session.external_user_id),
+                    reply_address=reply_address,
                 )
             )
     except Exception:

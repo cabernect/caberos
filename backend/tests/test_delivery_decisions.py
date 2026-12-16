@@ -16,6 +16,8 @@ import pytest_asyncio
 from sqlalchemy import select
 
 from agentos import scheduler as svc
+from agentos.channels import admission as admission_module
+from agentos.channels.admission import admit, claim_next
 from agentos.channels.base import Channel, OutboundMessage
 from agentos.channels.decisions import (
     chat_may_decide,
@@ -26,8 +28,10 @@ from agentos.channels.decisions import (
     try_channel_decision,
 )
 from agentos.channels.registry import _active_channels
+from agentos.channels.telegram import TelegramChannel
 from agentos.models.agent import Agent
 from agentos.models.approval import ApprovalRequest
+from agentos.models.channel_admission import ChannelAdmission
 from agentos.models.channel_config import ChannelConfig
 from agentos.models.contact import Contact
 from agentos.models.elicitation import ElicitationRequest
@@ -506,6 +510,79 @@ async def test_decision_approve_resolves_pending(db, env):
 
 
 @pytest.mark.asyncio
+async def test_decision_bypasses_queued_admissions_without_new_run(db, env, monkeypatch):
+    """D05: a waiting run remains resolvable while ordinary work is queued.
+
+    The first ordinary admission is already leased (the lane is busy), a
+    second is accepted behind it, and the deterministic decision still
+    resolves immediately without entering admission or creating another run.
+    """
+    run, _session = await _seed_run(db, session_channel=PLATFORM)
+    run.status = "awaiting_approval"
+    approval = ApprovalRequest(
+        id=str(uuid.uuid4()),
+        run_id=run.id,
+        call_id="call-bypass",
+        capability_name="terminal",
+        args="{}",
+        status="pending",
+    )
+    db.add(approval)
+    await db.commit()
+    approval_registry.register(approval.id, session_id="s1", capability="terminal", args={})
+
+    key = f"{PLATFORM}:chan-1:{CHAT}"
+    for i in range(2):
+        row, duplicate = await admit(
+            platform=PLATFORM,
+            channel_config_id="chan-1",
+            agent_id=AGENT_ID,
+            conversation_key=key,
+            actor_id="actor-1",
+            event_id=f"ordinary-{i}",
+            dedup_key=f"ordinary-{i}",
+            payload={"chat_id": CHAT, "message_id": f"m-{i}", "text": "ordinary"},
+        )
+        assert row is not None and duplicate is False
+    claimed = await claim_next(key)
+    assert claimed is not None and claimed.state == "processing"
+
+    admission_calls = []
+
+    def forbidden_admit_and_drain(**kwargs):
+        admission_calls.append(kwargs)
+        return asyncio.create_task(asyncio.sleep(0))
+
+    monkeypatch.setattr(admission_module, "admit_and_drain", forbidden_admit_and_drain)
+
+    channel = TelegramChannel("token", AGENT_ID)
+    channel.channel_config_id = "chan-1"
+    ref = decision_ref(approval.id)
+    before_runs = len((await db.execute(select(Run))).scalars().all())
+
+    await channel._process_update(
+        {
+            "update_id": 999,
+            "message": {
+                "message_id": 999,
+                "chat": {"id": CHAT},
+                "from": {"id": 111},
+                "text": f"approve {ref}",
+            },
+        }
+    )
+
+    await db.refresh(approval)
+    assert approval.status == "approved"
+    assert env.delivered and "approved" in env.delivered[0].text
+    assert admission_calls == []
+    assert len((await db.execute(select(Run))).scalars().all()) == before_runs
+    states = [row.state for row in (await db.execute(select(ChannelAdmission))).scalars().all()]
+    assert states == ["processing", "accepted"]
+    approval_registry.cleanup(approval.id)
+
+
+@pytest.mark.asyncio
 async def test_decision_reject_pending(db, env):
     await _seed_run(db)
     approval = ApprovalRequest(
@@ -628,6 +705,36 @@ async def test_notify_pending_decision_posts_to_linked_chat(db, env):
     text = env.delivered[0].text
     assert f"approve {decision_ref(approval.id)}" in text
     assert "terminal" in text
+
+
+@pytest.mark.asyncio
+async def test_notify_pending_decision_uses_session_reply_address(db, env):
+    from agentos.channels.decisions import notify_pending_decision
+
+    await _seed_run(db, session_channel=PLATFORM)
+    session = await db.get(Session, "s1")
+    session.reply_address = json.dumps(
+        {"chat_id": CHAT, "thread_id": "topic-7", "reply_to_message_id": "m-9"}
+    )
+    approval = ApprovalRequest(
+        id=str(uuid.uuid4()),
+        run_id="r1",
+        call_id="call-thread",
+        capability_name="terminal",
+        args="{}",
+        status="pending",
+    )
+    db.add(approval)
+    await db.commit()
+
+    await notify_pending_decision(run_id="r1", request_id=approval.id, kind="approval")
+
+    assert env.delivered[0].chat_id == CHAT
+    assert env.delivered[0].reply_address == {
+        "chat_id": CHAT,
+        "thread_id": "topic-7",
+        "reply_to_message_id": "m-9",
+    }
 
 
 @pytest.mark.asyncio

@@ -653,6 +653,11 @@ export interface Message {
   run_status?: string;
   trigger?: string;
   is_test?: boolean;
+  channel_config_id?: string | null;
+  actor_id?: string | null;
+  event_id?: string | null;
+  conversation_key?: string | null;
+  reply_address?: Record<string, unknown> | null;
   tokens_in?: number;
   tokens_out?: number;
   cost?: number;
@@ -993,6 +998,15 @@ export interface McpCatalogEntry {
   installable?: boolean;
 }
 
+export interface ChannelLifecycle {
+  state: "disabled" | "connecting" | "ready" | "reconnecting" | "error";
+  ready: boolean;
+  error?: string | null;
+  transition_at?: string | null;
+  last_ready_at?: string | null;
+  identity?: Record<string, unknown>;
+}
+
 export interface ChannelInfo {
   id: string;
   platform: string;
@@ -1011,6 +1025,7 @@ export interface ChannelInfo {
   /** W6 audited adapter capabilities — offer media UI only where supported. */
   supports_inbound_media?: boolean;
   supports_outbound_files?: boolean;
+  lifecycle?: ChannelLifecycle | null;
 }
 
 export interface ChannelChat {

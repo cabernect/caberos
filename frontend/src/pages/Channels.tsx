@@ -7,7 +7,7 @@ import { INTRO_BY_KEY } from "@/components/guidance/tourStops";
 import { PageHeader } from "@/components/ui/page-header";
 import { FilterPills } from "@/components/ui/filter-pills";
 import { EmptyState } from "@/components/ui/empty-state";
-import { StatusWord } from "@/components/ui/status-word";
+import { StatusWord, type StatusKind } from "@/components/ui/status-word";
 import { Button } from "@/components/ui/button";
 import { Toggle } from "@/components/ui/toggle";
 import { Select } from "@/components/ui/select";
@@ -31,6 +31,39 @@ const PLATFORMS: PlatformMeta[] = [
   { value: "zalo_oa", label: "Zalo OA", letter: "Z", tileBg: "#e0f2ea", tileFg: "#2c8a5f", subtitle: "Webhook", hint: "Register OA at oa.zalo.me, create an App, OAuth login to get access_token" },
   { value: "zalo_bot", label: "Zalo Bot", letter: "Z", tileBg: "#e3efff", tileFg: "#2f6bd8", subtitle: "Bot token", hint: "Search 'Zalo Bot Manager' in Zalo app, create a bot, paste the bot token" },
 ];
+
+function readiness(ch: ChannelInfo, agentLabel: string): { status: StatusKind; label: string } {
+  if (!ch.enabled) {
+    return {
+      status: "paused",
+      label: `Paused · ${ch.mode} · messages are not being read`,
+    };
+  }
+  const lifecycle = ch.lifecycle;
+  const identity = typeof lifecycle?.identity?.username === "string" ? ` as @${lifecycle.identity.username}` : "";
+  if (lifecycle?.ready) {
+    return {
+      status: "success",
+      label: `Live · ${ch.mode}${identity} · replies with ${agentLabel}`,
+    };
+  }
+  if (lifecycle?.state === "reconnecting") {
+    return {
+      status: "running",
+      label: `Reconnecting · ${ch.mode}${lifecycle.error ? ` — ${lifecycle.error}` : ""}`,
+    };
+  }
+  if (lifecycle?.state === "error") {
+    return {
+      status: "failed",
+      label: `Connection error · ${ch.mode}${lifecycle.error ? ` — ${lifecycle.error}` : ""}`,
+    };
+  }
+  return {
+    status: "running",
+    label: `Connecting · ${ch.mode} · verifying the bot before going live`,
+  };
+}
 
 function platformInfo(p: string): PlatformMeta {
   return PLATFORMS.find((x) => x.value === p) ?? {
@@ -303,7 +336,7 @@ export function Channels() {
             <FilterPills
               pills={[
                 { key: "all", label: "All", count: channels.length },
-                { key: "connected", label: "Connected", count: channels.filter((c) => c.enabled).length },
+                { key: "connected", label: "Connected", count: channels.filter((c) => c.lifecycle?.ready).length },
                 { key: "paused", label: "Paused", count: channels.filter((c) => !c.enabled).length },
               ]}
               active={channelFilter}
@@ -334,7 +367,7 @@ export function Channels() {
             {(() => {
               const q = search.trim().toLowerCase();
               const visible = channels.filter((ch) => {
-                if (channelFilter === "connected" && !ch.enabled) return false;
+                if (channelFilter === "connected" && !ch.lifecycle?.ready) return false;
                 if (channelFilter === "paused" && ch.enabled) return false;
                 if (q) {
                   const info = platformInfo(ch.platform);
@@ -363,6 +396,7 @@ export function Channels() {
                   const info = platformInfo(ch.platform);
                   const restricted = ch.allowed_chat_ids !== null;
                   const emptyList = restricted && ch.allowed_chat_ids!.length === 0;
+                  const state = readiness(ch, agentName(ch.agent_id));
                   return (
                     <div
                       key={ch.id}
@@ -380,14 +414,7 @@ export function Channels() {
                             <p className="text-[14px] font-semibold text-ink">
                               {info.label}
                             </p>
-                            <StatusWord
-                              status={ch.enabled ? "success" : "paused"}
-                              label={
-                                ch.enabled
-                                  ? `Live · ${ch.mode} · replies with ${agentName(ch.agent_id)}`
-                                  : `Paused · ${ch.mode} · messages are not being read`
-                              }
-                            />
+                            <StatusWord status={state.status} label={state.label} />
                           </div>
                         </div>
                         <div className="relative flex items-center gap-2">

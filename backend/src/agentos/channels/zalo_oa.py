@@ -103,6 +103,19 @@ class ZaloOAChannel(Channel):
         # bot_token = access_token from Zalo OA OAuth
         self._access_token = bot_token
 
+    async def handshake(self) -> dict[str, Any]:
+        headers = {"access_token": self._access_token}
+        async with httpx.AsyncClient(timeout=30, verify=SSL_CERT_PATH) as client:
+            resp = await client.get("https://openapi.zalo.me/v2.0/oa/getoa", headers=headers)
+            body = resp.json()
+        if body.get("error") not in (0, None):
+            raise RuntimeError(str(body.get("message") or "Zalo OA handshake failed"))
+        data = body.get("data") or {}
+        return {
+            "id": str(data.get("oaid") or data.get("oa_id") or ""),
+            "username": data.get("name"),
+        }
+
     async def receive(self, raw_payload: dict[str, Any]) -> InboundMessage | None:
         """Parse a Zalo OA webhook payload into InboundMessage.
 
@@ -135,6 +148,12 @@ class ZaloOAChannel(Channel):
                 new_session=False,
                 attachments=attachments,
                 notice=notice,
+                **self._inbound_metadata(
+                    chat_id=str(user_id),
+                    actor_id=str(user_id),
+                    event_id=str(msg_id),
+                    reply_to_message_id=str(msg_id),
+                ),
             )
 
         if event_name == "user_send_text":

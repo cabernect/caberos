@@ -1,8 +1,10 @@
 # W2 - Shared Channel Admission, Identity And Lifecycle
 
 Status: in progress on `feat/channels-w2` (on main; PR #132 merged).
-Depends on W0; D03-D06. Owns A06-A10. Mid-implementation state lives in
-`HANDOFF.md` at the repo root, not here.
+W2.1, W2.3 and W2.4 are implemented and verified in the current uncommitted
+working tree; W2.5-W2.9 remain open. Depends on W0; D03-D06. Owns A06-A10.
+Mid-implementation state lives in `HANDOFF.md` at the repo root, not here.
+Progress evidence: `test_result/2026-12-16-w2.1-w2.4-progress.md`.
 
 ## Outcome
 
@@ -12,7 +14,7 @@ This is not a generalized message broker or another execution engine.
 
 ## Tasks
 
-- [ ] W2.1 Add normalized connection/actor/conversation/event/reply-address
+- [x] W2.1 Add normalized connection/actor/conversation/event/reply-address
   metadata. Carry it through run admission, persisted session provenance,
   decision prompts, chat history and selected-file delivery. Preserve legacy
   Telegram/Zalo keys and routes; add only necessary additive DB patches.
@@ -20,14 +22,14 @@ This is not a generalized message broker or another execution engine.
   Persist before supported Slack event ACK, atomically link to a run and
   recover accepted-but-unlinked work. Use owner-bound claims/leases so a
   cancelled loser cannot settle another worker's admission or delivery.
-- [ ] W2.3 Serialize ordinary run execution and final-result dispatch per conversation,
+- [x] W2.3 Serialize ordinary run execution and final-result dispatch per conversation,
   independent of adapter callback scheduling. Exercise a slow first reply/file,
   a fast second run, queued latest messages and duplicate replays. Pending runs
   must not cause the dashboard to attach only to the newest run and hide the
   currently active one. Keep unrelated conversations concurrent.
   Exempt decision/Stop handling and in-run approval/question prompts from
   these barriers as specified in D05; a waiting run must remain resolvable.
-- [ ] W2.4 Add explicit start/stop/status lifecycle for streaming adapters;
+- [x] W2.4 Add explicit start/stop/status lifecycle for streaming adapters;
   bridge existing polling adapters without rewriting their transports.
   Registry reload must await old ownership release, settle workers correctly
   and never report ready solely because an instance exists.
