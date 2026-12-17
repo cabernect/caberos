@@ -1,8 +1,7 @@
 # HANDOFF - v0.2.10 W2 channel foundation
 
-Branch: `feat/channels-w2`. W2.1/W2.3-W2.7 are implemented and committed
-through `df4d699`. W2.8 is implemented and fully verified in the
-current uncommitted tree; W2.9 is next.
+Branch: `feat/channels-w2`. W2.1/W2.3-W2.8 are implemented and committed
+through `4b490db`; W2.9 is next.
 Plan spec: `docs/plans/v0.2.10/02-channel-foundation.md`.
 Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.5-progress.md`,
@@ -318,7 +317,7 @@ and a final clean navigation had zero console errors. Temporary screenshot:
 ## Next in order
 
 1. Inspect `git status`/`git diff` before editing; new work builds on the
-   committed W2.7 HEAD and must still ask before any commit or push.
+   committed W2.8 HEAD and must still ask before any commit or push.
 2. W2.9: old polling/webhook paths, shutdown, token rotation, revoked access,
    duplicate same-bot configs and cross-agent/thread isolation. Check unfinished
    W0.6/W0.9 fixture/planning gates before relying on Slack/Discord transport
