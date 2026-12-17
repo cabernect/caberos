@@ -919,7 +919,12 @@ async def _authorized_channel(row: ChannelAdmission, chat_id: str) -> Any | None
         return None
     allowed = extra.get("allowed_chat_ids") if isinstance(extra, dict) else None
     if allowed is not None:
-        if not isinstance(allowed, list) or chat_id not in {str(item) for item in allowed}:
+        if not isinstance(allowed, list):
+            return None
+        verifier = getattr(channel, "chat_allowed_verified", None)
+        if verifier is None:
+            return None
+        if not await verifier(chat_id, {str(item) for item in allowed}):
             return None
     return channel
 

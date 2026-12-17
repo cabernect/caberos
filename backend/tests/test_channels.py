@@ -651,13 +651,26 @@ class TestChannelAPI:
                 "allowed_chat_ids": None,
                 "agent_id": "agent-1",
                 "bot_token": "token",
+                "mode": "webhook",
+                "enabled": False,
+            },
+        )
+        assert resp.status_code == 422
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "discord",
+                "allowed_chat_ids": None,
+                "agent_id": "agent-1",
+                "bot_token": "token",
                 "mode": "gateway",
                 "enabled": False,
             },
         )
         assert resp.status_code == 200
         assert resp.json()["mode"] == "gateway"
-        assert resp.json()["supported_modes"] == ["webhook", "gateway"]
+        assert resp.json()["supported_modes"] == ["gateway"]
 
     def test_slack_app_token_is_present_only_and_socket_requires_it_when_enabled(
         self, client, db_session

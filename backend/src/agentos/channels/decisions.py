@@ -300,8 +300,18 @@ async def try_channel_decision(
     verb, ref, rest = match.group(1).lower(), match.group(2), match.group(3).strip()
     async with async_session_factory() as db:
         cfg = await _load_channel_config(db, platform, agent_id)
-        if cfg is None or not cfg.enabled or not chat_may_decide(cfg.extra_config, chat_id):
+        if cfg is None or not cfg.enabled:
             return "This chat cannot send decisions on this channel."
+        valid, allowed = _allow_list(cfg.extra_config)
+        if not valid:
+            return "This chat cannot send decisions on this channel."
+        if allowed is not None and chat_id not in allowed:
+            from .registry import get_channel
+
+            channel = get_channel(platform, agent_id)
+            verifier = getattr(channel, "chat_allowed_verified", None) if channel else None
+            if verifier is None or not await verifier(chat_id, allowed):
+                return "This chat cannot send decisions on this channel."
         if verb == "answer" and not rest:
             return "Usage: answer <ref> <your answer>"
         if verb in ("approve", "reject") and rest:
@@ -568,8 +578,17 @@ async def notify_pending_decision(*, run_id: str, request_id: str, kind: str) ->
             cfg = await _load_channel_config(db, session.channel, session.agent_id)
             if cfg is None or not cfg.enabled:
                 return
-            if not chat_may_decide(cfg.extra_config, session.external_user_id):
+            channel = get_channel(session.channel, session.agent_id)
+            if channel is None:
                 return
+            valid, allowed = _allow_list(cfg.extra_config)
+            if not valid:
+                return
+            chat_id = session.external_user_id
+            if allowed is not None and chat_id not in allowed:
+                verifier = getattr(channel, "chat_allowed_verified", None)
+                if verifier is None or not await verifier(chat_id, allowed):
+                    return
 
             if kind == "approval":
                 from ..models.approval import ApprovalRequest
@@ -585,10 +604,6 @@ async def notify_pending_decision(*, run_id: str, request_id: str, kind: str) ->
                 if elicitation is None or elicitation.status != "pending":
                     return
                 text = format_elicitation_prompt(elicitation)
-
-            channel = get_channel(session.channel, session.agent_id)
-            if channel is None:
-                return
 
             def parse_reply_address(raw: str | None) -> dict | None:
                 if not raw:

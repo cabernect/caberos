@@ -14,7 +14,7 @@ A channel changes transport, not authority. The same agent capabilities, memory 
 | Platform | Inbound mode | Media in | Media out | Output | Limit | Typing indicator |
 | --- | --- | --- | --- | --- | --- | --- |
 | Telegram | Polling or webhook | Photos, documents | Photos, documents | Markdown | 4,096 characters per message | Yes |
-| Discord | Webhook | Attachments | Files up to 25 MiB each | Markdown | 2,000 characters per message | No |
+| Discord | Gateway | Attachments | Files up to 25 MiB each | Markdown | 2,000 characters per message | No |
 | Zalo OA | Webhook | Images, files | Images ≤1 MB, PDF/DOC/DOCX/CSV ≤5 MB | Plain text | No hard limit configured for customer-service messages | No |
 | Zalo Bot Platform | Polling or webhook | Photos, files | Photos, files | Markdown | 2,000 characters per message | Yes |
 
@@ -116,12 +116,11 @@ On schedules, files are only delivered when the schedule's result destination se
 ## Discord
 
 1. Create an application and bot in the Discord developer portal.
-2. Enable the message-content intent required by the intended workflow.
-3. Add the bot to the target server or configure direct-message access.
-4. Add a Discord channel in CaberOS and use webhook mode.
-5. Configure the displayed callback in the platform settings.
+2. Enable **Message Content Intent** for normal guild-channel text, then invite the bot with permission to view the target channel, send messages and attach files. Discord exempts bot-authored messages, DMs with the app, mentions of the app and some replies from that intent, but CaberOS requests it because this slice supports ordinary guild-channel text.
+3. Add a Discord channel in CaberOS and use **Gateway** mode. Gateway runs from the local backend; no public callback URL is required.
+4. Explicitly choose open access or allowed channel/chat IDs. A native thread may be allowed by its own ID or by its verified parent channel ID.
 
-Discord polling through the current dashboard is not supported because it would require a gateway WebSocket connection. Replies are split at 2,000 characters. The adapter handles supported message-create, direct-message, and slash-command payloads — but regular chat messages only reach CaberOS if a gateway adapter forwards them, which is not implemented yet; today Discord works through slash commands or externally forwarded payloads.
+Gateway mode receives normal human messages and attachments in allowed guild channels, one-to-one DMs and authorized native threads. It drops bot/webhook-authored messages, edits, deletes and unsupported system events. Replies preserve the source channel/thread destination and message reference, split at 2,000 characters, suppress mention parsing so generated text cannot mass-ping, and honor Discord rate-limit responses with bounded safe retries. Legacy Discord webhook/interactions configurations are shown as unsupported migration states; slash-command registration and public Interactions Endpoint support are not part of this slice.
 
 **Media.** Message attachments (images and files) are downloaded from Discord's CDN only after the chat passes the allow-list, then stored like dashboard uploads. Selected files go back through Discord's multipart message upload — each file becomes its own message, and images render inline. Discord caps uploads at 25 MiB per file on unboosted servers; larger selections fail visibly per file.
 
@@ -185,7 +184,7 @@ Reply "approve a1b2c3d4" or "reject a1b2c3d4".
 
 Questions work the same way with `answer <ref> <your answer>`. The commands are parsed deterministically — the model never interprets whether a message counts as consent. Resolution uses the same lifecycle as the dashboard: whichever valid response arrives first wins, a second response reports the recorded outcome, and an expired or already-decided request cannot be revived. Channel approvals cannot create session-wide grants.
 
-This works on any channel that can receive text messages — Telegram, Zalo Bot (polling), and Discord/Zalo OA (webhook). Channels that only send notifications cannot accept decisions.
+This works on any channel that can receive text messages — Telegram, Zalo Bot (polling), Discord (Gateway), and Zalo OA (webhook). Channels that only send notifications cannot accept decisions.
 
 To find a chat ID, message the bot `chatid` (or `/chatid`, `myid`) — it replies with that chat's ID, even if the chat is not on the allow-list yet. The ID is only echoed back to the sender, so it is safe to use for onboarding.
 
@@ -233,9 +232,9 @@ Check the bot token, destination chat ID, platform permissions, TLS/network acce
 
 For polling, confirm the gateway remains running and no competing webhook is registered. For webhook mode, verify the public URL, HTTPS certificate, agent ID query parameter, and secret header.
 
-### Discord polling does not work
+### Discord Gateway does not connect
 
-Use webhook mode. The current Discord adapter does not implement gateway-WebSocket polling.
+Confirm the bot token, Message Content Intent, server/channel permissions and network access. Revoked tokens and disallowed intents appear as channel connection errors; transient socket/heartbeat failures enter reconnecting state with bounded backoff. Legacy webhook mode cannot receive normal Discord messages — switch the same channel config to Gateway instead.
 
 ### Zalo OA polling does not work
 
