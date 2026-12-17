@@ -7,7 +7,7 @@ import { INTRO_BY_KEY } from "@/components/guidance/tourStops";
 import { PageHeader } from "@/components/ui/page-header";
 import { FilterPills } from "@/components/ui/filter-pills";
 import { EmptyState } from "@/components/ui/empty-state";
-import { StatusWord } from "@/components/ui/status-word";
+import { StatusWord, type StatusKind } from "@/components/ui/status-word";
 import { Button } from "@/components/ui/button";
 import { Toggle } from "@/components/ui/toggle";
 import { Select } from "@/components/ui/select";
@@ -30,7 +30,92 @@ const PLATFORMS: PlatformMeta[] = [
   { value: "discord", label: "Discord", letter: "D", tileBg: "#ece7fb", tileFg: "#6a5acd", subtitle: "Bot token", hint: "Create a bot at discord.com/developers/applications, enable Message Content Intent, add bot to your server" },
   { value: "zalo_oa", label: "Zalo OA", letter: "Z", tileBg: "#e0f2ea", tileFg: "#2c8a5f", subtitle: "Webhook", hint: "Register OA at oa.zalo.me, create an App, OAuth login to get access_token" },
   { value: "zalo_bot", label: "Zalo Bot", letter: "Z", tileBg: "#e3efff", tileFg: "#2f6bd8", subtitle: "Bot token", hint: "Search 'Zalo Bot Manager' in Zalo app, create a bot, paste the bot token" },
+  { value: "slack", label: "Slack", letter: "S", tileBg: "#f0e4f7", tileFg: "#7b3794", subtitle: "Socket Mode", hint: "Create a Slack app with Socket Mode enabled, install it to one workspace, paste the bot and app-level tokens" },
 ];
+
+const PLATFORM_MODES: Record<string, string[]> = {
+  telegram: ["polling", "webhook"],
+  discord: ["webhook", "gateway"],
+  zalo_oa: ["webhook"],
+  zalo_bot: ["polling", "webhook"],
+  slack: ["socket"],
+};
+
+const MODE_LABELS: Record<string, string> = {
+  polling: "Polling",
+  webhook: "Webhook",
+  gateway: "Gateway",
+  socket: "Socket Mode",
+};
+
+function modesFor(platform: string, supported?: string[]): string[] {
+  return supported?.length ? supported : PLATFORM_MODES[platform] ?? ["polling", "webhook"];
+}
+
+function requiresExplicitAccess(platform: string): boolean {
+  return platform === "discord" || platform === "slack";
+}
+
+function defaultModeFor(platform: string): string {
+  return modesFor(platform)[0];
+}
+
+function modeOptionsFor(platform: string, supported: string[] | undefined, current?: string): string[] {
+  const base = modesFor(platform, supported);
+  return current && !base.includes(current) ? [...base, current] : base;
+}
+
+function modeNote(platform: string, mode: string, supported?: string[]): string {
+  if (!modesFor(platform, supported).includes(mode)) {
+    return `Legacy ${MODE_LABELS[mode] ?? mode} mode is not supported for this platform. It is shown honestly, not converted; choose a supported mode to reconnect.`;
+  }
+  if (mode === "gateway") {
+    return "Discord Gateway is validated as a platform mode, but the streaming listener lands in W3. The channel will show an honest connection error until then.";
+  }
+  if (mode === "socket") {
+    return "Socket Mode uses both the Slack bot token and app-level token. The listener lands in W4; until then identity is verified but no Slack messages are accepted.";
+  }
+  if (mode === "webhook") {
+    return "Platform pushes updates to your public URL. Lower latency, but needs ngrok/cloudflare tunnel or a public server.";
+  }
+  if (platform === "zalo_oa") {
+    return "Zalo OA requires webhook mode (no polling API). Use webhook mode.";
+  }
+  return "Bot polls the platform for updates. Works from localhost — no public URL needed.";
+}
+
+function readiness(ch: ChannelInfo, agentLabel: string): { status: StatusKind; label: string } {
+  if (!ch.enabled) {
+    return {
+      status: "paused",
+      label: `Paused · ${ch.mode} · messages are not being read`,
+    };
+  }
+  const lifecycle = ch.lifecycle;
+  const identity = typeof lifecycle?.identity?.username === "string" ? ` as @${lifecycle.identity.username}` : "";
+  if (lifecycle?.ready) {
+    return {
+      status: "success",
+      label: `Live · ${ch.mode}${identity} · replies with ${agentLabel}`,
+    };
+  }
+  if (lifecycle?.state === "reconnecting") {
+    return {
+      status: "running",
+      label: `Reconnecting · ${ch.mode}${lifecycle.error ? ` — ${lifecycle.error}` : ""}`,
+    };
+  }
+  if (lifecycle?.state === "error") {
+    return {
+      status: "failed",
+      label: `Connection error · ${ch.mode}${lifecycle.error ? ` — ${lifecycle.error}` : ""}`,
+    };
+  }
+  return {
+    status: "running",
+    label: `Connecting · ${ch.mode} · verifying the bot before going live`,
+  };
+}
 
 function platformInfo(p: string): PlatformMeta {
   return PLATFORMS.find((x) => x.value === p) ?? {
@@ -81,16 +166,23 @@ export function Channels() {
   const [platform, setPlatform] = useState("telegram");
   const [agentId, setAgentId] = useState("");
   const [botToken, setBotToken] = useState("");
+  const [appToken, setAppToken] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
-  const [mode, setMode] = useState<"polling" | "webhook">("polling");
+  const [mode, setMode] = useState<string>("polling");
+  const [accessChoice, setAccessChoice] = useState<"" | "open" | "restricted">("");
+  const [accessChatIds, setAccessChatIds] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
 
   // Edit state
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editToken, setEditToken] = useState("");
+  const [editAppToken, setEditAppToken] = useState("");
   const [editSecret, setEditSecret] = useState("");
-  const [editMode, setEditMode] = useState<"polling" | "webhook">("polling");
+  const [clearEditToken, setClearEditToken] = useState(false);
+  const [clearEditAppToken, setClearEditAppToken] = useState(false);
+  const [clearEditSecret, setClearEditSecret] = useState(false);
+  const [editMode, setEditMode] = useState<string>("polling");
   const [editSaving, setEditSaving] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [editError, setEditError] = useState("");
@@ -128,6 +220,17 @@ export function Channels() {
     navigate(NAV_ROUTES[page]);
   };
 
+  const openAdd = (nextPlatform?: string) => {
+    if (nextPlatform) {
+      setPlatform(nextPlatform);
+      setMode(defaultModeFor(nextPlatform));
+    }
+    setAccessChoice("");
+    setAccessChatIds("");
+    setError("");
+    setShowAdd(true);
+  };
+
   const handleAdd = async () => {
     setError("");
     if (!agentId) {
@@ -138,19 +241,41 @@ export function Channels() {
       setError("Bot token is required");
       return;
     }
+    if (platform === "slack" && !appToken.trim()) {
+      setError("Slack socket mode requires the app-level token");
+      return;
+    }
+    const explicitAccess = requiresExplicitAccess(platform);
+    if (explicitAccess && !accessChoice) {
+      setError("Choose who may message this agent");
+      return;
+    }
+    const parsedChatIds = accessChatIds
+      .split(/[\s,]+/)
+      .map((id) => id.trim())
+      .filter(Boolean);
     setSaving(true);
     try {
       await api.createChannel({
         platform,
         agent_id: agentId,
         bot_token: botToken.trim(),
+        app_token: appToken.trim() || undefined,
         webhook_secret: webhookSecret.trim() || undefined,
         mode,
+        allowed_chat_ids: explicitAccess
+          ? accessChoice === "open"
+            ? null
+            : parsedChatIds
+          : undefined,
       });
       setShowAdd(false);
       setBotToken("");
+      setAppToken("");
       setWebhookSecret("");
-      setMode("polling");
+      setMode(defaultModeFor(platform));
+      setAccessChoice("");
+      setAccessChatIds("");
       fetchData();
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Failed to add channel");
@@ -178,8 +303,12 @@ export function Channels() {
   const startEdit = (ch: ChannelInfo) => {
     setEditingId(ch.id);
     setEditToken("");
+    setEditAppToken("");
     setEditSecret("");
-    setEditMode(ch.mode as "polling" | "webhook");
+    setClearEditToken(false);
+    setClearEditAppToken(false);
+    setClearEditSecret(false);
+    setEditMode(ch.mode);
     setEditError("");
   };
 
@@ -187,10 +316,23 @@ export function Channels() {
     setEditSaving(true);
     setEditError("");
     try {
-      const updates: { bot_token?: string; webhook_secret?: string; mode?: string } = {};
-      if (editToken.trim()) updates.bot_token = editToken.trim();
-      if (editSecret.trim()) updates.webhook_secret = editSecret.trim();
-      if (editMode) updates.mode = editMode;
+      const updates: {
+        bot_token?: string;
+        app_token?: string;
+        remove_bot_token?: boolean;
+        remove_app_token?: boolean;
+        webhook_secret?: string;
+        remove_webhook_secret?: boolean;
+        mode?: string;
+      } = {};
+      if (clearEditToken) updates.remove_bot_token = true;
+      else if (editToken.trim()) updates.bot_token = editToken.trim();
+      if (clearEditAppToken) updates.remove_app_token = true;
+      else if (editAppToken.trim()) updates.app_token = editAppToken.trim();
+      if (clearEditSecret) updates.remove_webhook_secret = true;
+      else if (editSecret.trim()) updates.webhook_secret = editSecret.trim();
+      const current = channels.find((c) => c.id === id);
+      if (editMode && editMode !== current?.mode) updates.mode = editMode;
       await api.updateChannel(id, updates);
       setEditingId(null);
       fetchData();
@@ -287,7 +429,7 @@ export function Channels() {
           title="Channels"
           subtitle="Chat with your agents from the apps you already use."
           actions={
-            <Button onClick={() => setShowAdd(true)}>
+            <Button onClick={() => openAdd()}>
               <Plus />Add channel
             </Button>
           }
@@ -303,7 +445,7 @@ export function Channels() {
             <FilterPills
               pills={[
                 { key: "all", label: "All", count: channels.length },
-                { key: "connected", label: "Connected", count: channels.filter((c) => c.enabled).length },
+                { key: "connected", label: "Connected", count: channels.filter((c) => c.lifecycle?.ready).length },
                 { key: "paused", label: "Paused", count: channels.filter((c) => !c.enabled).length },
               ]}
               active={channelFilter}
@@ -334,7 +476,7 @@ export function Channels() {
             {(() => {
               const q = search.trim().toLowerCase();
               const visible = channels.filter((ch) => {
-                if (channelFilter === "connected" && !ch.enabled) return false;
+                if (channelFilter === "connected" && !ch.lifecycle?.ready) return false;
                 if (channelFilter === "paused" && ch.enabled) return false;
                 if (q) {
                   const info = platformInfo(ch.platform);
@@ -363,6 +505,7 @@ export function Channels() {
                   const info = platformInfo(ch.platform);
                   const restricted = ch.allowed_chat_ids !== null;
                   const emptyList = restricted && ch.allowed_chat_ids!.length === 0;
+                  const state = readiness(ch, agentName(ch.agent_id));
                   return (
                     <div
                       key={ch.id}
@@ -380,14 +523,7 @@ export function Channels() {
                             <p className="text-[14px] font-semibold text-ink">
                               {info.label}
                             </p>
-                            <StatusWord
-                              status={ch.enabled ? "success" : "paused"}
-                              label={
-                                ch.enabled
-                                  ? `Live · ${ch.mode} · replies with ${agentName(ch.agent_id)}`
-                                  : `Paused · ${ch.mode} · messages are not being read`
-                              }
-                            />
+                            <StatusWord status={state.status} label={state.label} />
                           </div>
                         </div>
                         <div className="relative flex items-center gap-2">
@@ -540,8 +676,10 @@ export function Channels() {
                           Chats allowed to message this bot can also reply{" "}
                           <code>approve &lt;ref&gt;</code>, <code>reject &lt;ref&gt;</code> or{" "}
                           <code>answer &lt;ref&gt; …</code> to pending approval and
-                          question prompts — no dashboard needed. On an open
-                          channel, anyone who finds the bot can decide.
+                          question prompts in that same conversation or thread — no
+                          dashboard needed. On an open group channel, anyone who finds
+                          the bot can decide there; actor identity is recorded, but
+                          there are no per-person roles.
                         </p>
                       )}
                       {ch.approval_policy === "auto_approve" && (
@@ -607,10 +745,7 @@ export function Channels() {
                       </div>
                       <Button
                         variant="secondary"
-                        onClick={() => {
-                          setPlatform(p.value);
-                          setShowAdd(true);
-                        }}
+                        onClick={() => openAdd(p.value)}
                       >
                         <Plus />Connect
                       </Button>
@@ -629,8 +764,16 @@ export function Channels() {
           channel={channels.find((c) => c.id === editingId)!}
           token={editToken}
           setToken={setEditToken}
+          appToken={editAppToken}
+          setAppToken={setEditAppToken}
           secret={editSecret}
           setSecret={setEditSecret}
+          clearToken={clearEditToken}
+          setClearToken={setClearEditToken}
+          clearAppToken={clearEditAppToken}
+          setClearAppToken={setClearEditAppToken}
+          clearSecret={clearEditSecret}
+          setClearSecret={setClearEditSecret}
           mode={editMode}
           setMode={setEditMode}
           saving={editSaving}
@@ -649,8 +792,14 @@ export function Channels() {
           agents={agents}
           botToken={botToken}
           setBotToken={setBotToken}
+          appToken={appToken}
+          setAppToken={setAppToken}
           webhookSecret={webhookSecret}
           setWebhookSecret={setWebhookSecret}
+          accessChoice={accessChoice}
+          setAccessChoice={setAccessChoice}
+          accessChatIds={accessChatIds}
+          setAccessChatIds={setAccessChatIds}
           mode={mode}
           setMode={setMode}
           saving={saving}
@@ -670,8 +819,16 @@ function EditChannelModal({
   channel,
   token,
   setToken,
+  appToken,
+  setAppToken,
   secret,
   setSecret,
+  clearToken,
+  setClearToken,
+  clearAppToken,
+  setClearAppToken,
+  clearSecret,
+  setClearSecret,
   mode,
   setMode,
   saving,
@@ -682,10 +839,18 @@ function EditChannelModal({
   channel: ChannelInfo;
   token: string;
   setToken: (v: string) => void;
+  appToken: string;
+  setAppToken: (v: string) => void;
   secret: string;
   setSecret: (v: string) => void;
-  mode: "polling" | "webhook";
-  setMode: (v: "polling" | "webhook") => void;
+  clearToken: boolean;
+  setClearToken: (v: boolean) => void;
+  clearAppToken: boolean;
+  setClearAppToken: (v: boolean) => void;
+  clearSecret: boolean;
+  setClearSecret: (v: boolean) => void;
+  mode: string;
+  setMode: (v: string) => void;
   saving: boolean;
   error: string;
   onClose: () => void;
@@ -736,10 +901,37 @@ function EditChannelModal({
                 type="password"
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
+                disabled={clearToken}
                 placeholder={channel.has_token ? "•••••••• (leave blank to keep current)" : "Paste the bot token"}
-                className="w-full rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+                className="w-full rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none disabled:opacity-50"
               />
+              {channel.has_token && (
+                <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[12px] text-ink-muted">
+                  <input type="checkbox" checked={clearToken} onChange={(e) => setClearToken(e.target.checked)} />
+                  Remove stored bot token
+                </label>
+              )}
             </div>
+
+            {(channel.platform === "slack" || channel.has_app_token) && (
+              <div>
+                <label className="mb-1 block text-[12px] text-ink-muted">Slack App-Level Token</label>
+                <input
+                  type="password"
+                  value={appToken}
+                  onChange={(e) => setAppToken(e.target.value)}
+                  disabled={clearAppToken}
+                  placeholder={channel.has_app_token ? "•••••••• (leave blank to keep current)" : "xapp-…"}
+                  className="w-full rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none disabled:opacity-50"
+                />
+                {channel.has_app_token && (
+                  <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[12px] text-ink-muted">
+                    <input type="checkbox" checked={clearAppToken} onChange={(e) => setClearAppToken(e.target.checked)} />
+                    Remove stored app token
+                  </label>
+                )}
+              </div>
+            )}
 
             <div>
               <label className="mb-1 block text-[12px] text-ink-muted">Webhook Secret</label>
@@ -747,37 +939,39 @@ function EditChannelModal({
                 type="password"
                 value={secret}
                 onChange={(e) => setSecret(e.target.value)}
+                disabled={clearSecret}
                 placeholder={
                   channel.has_webhook_secret
                     ? "•••••••• (leave blank to keep current)"
                     : "Secret token for webhook validation"
                 }
-                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none disabled:opacity-50"
               />
+              {channel.has_webhook_secret && (
+                <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[12px] text-ink-muted">
+                  <input type="checkbox" checked={clearSecret} onChange={(e) => setClearSecret(e.target.checked)} />
+                  Remove stored webhook secret
+                </label>
+              )}
             </div>
 
             <div>
               <label className="mb-1 block text-[12px] text-ink-muted">Mode</label>
-              <div className="flex gap-4">
-                {(["polling", "webhook"] as const).map((m) => (
+              <div className="flex flex-wrap gap-4">
+                {modeOptionsFor(channel.platform, channel.supported_modes, channel.mode).map((m) => (
                   <label key={m} className="flex cursor-pointer items-center gap-1.5 text-[13px] text-ink">
                     <input
                       type="radio"
                       checked={mode === m}
                       onChange={() => setMode(m)}
                     />
-                    {m === "polling" ? "Polling" : "Webhook"}
+                    {MODE_LABELS[m] ?? m}
+                    {!modesFor(channel.platform, channel.supported_modes).includes(m) ? " (legacy)" : ""}
                   </label>
                 ))}
               </div>
               <p className="mt-1.5 text-[11px] text-ink-faint">
-                {mode === "polling"
-                  ? channel.platform === "discord"
-                    ? "Note: Discord polling requires gateway WebSocket (not yet supported). Use webhook mode for Discord."
-                    : channel.platform === "zalo_oa"
-                    ? "Note: Zalo OA requires webhook mode (no polling API). Use webhook mode."
-                    : "Bot polls the platform for updates. Works from localhost — no public URL needed."
-                  : "Platform pushes updates to your public URL. Lower latency, but needs ngrok/cloudflare tunnel or a public server."}
+                {modeNote(channel.platform, mode, channel.supported_modes)}
               </p>
               {mode === "webhook" && channel.webhook_url && (
                 <div className="mt-2">
@@ -818,8 +1012,14 @@ function AddChannelModal({
   agents,
   botToken,
   setBotToken,
+  appToken,
+  setAppToken,
   webhookSecret,
   setWebhookSecret,
+  accessChoice,
+  setAccessChoice,
+  accessChatIds,
+  setAccessChatIds,
   mode,
   setMode,
   saving,
@@ -834,10 +1034,16 @@ function AddChannelModal({
   agents: Agent[];
   botToken: string;
   setBotToken: (v: string) => void;
+  appToken: string;
+  setAppToken: (v: string) => void;
   webhookSecret: string;
   setWebhookSecret: (v: string) => void;
-  mode: "polling" | "webhook";
-  setMode: (v: "polling" | "webhook") => void;
+  accessChoice: "" | "open" | "restricted";
+  setAccessChoice: (v: "" | "open" | "restricted") => void;
+  accessChatIds: string;
+  setAccessChatIds: (v: string) => void;
+  mode: string;
+  setMode: (v: string) => void;
   saving: boolean;
   error: string;
   onClose: () => void;
@@ -881,7 +1087,10 @@ function AddChannelModal({
                   <button
                     key={p.value}
                     type="button"
-                    onClick={() => setPlatform(p.value)}
+                    onClick={() => {
+                      setPlatform(p.value);
+                      setMode(defaultModeFor(p.value));
+                    }}
                     className={`flex cursor-pointer items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left transition ${
                       platform === p.value
                         ? "border-accent bg-accent-tint"
@@ -914,17 +1123,30 @@ function AddChannelModal({
                 type="password"
                 value={botToken}
                 onChange={(e) => setBotToken(e.target.value)}
-                placeholder="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+                placeholder={platform === "slack" ? "xoxb-…" : "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"}
                 className="w-full rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
               />
             </div>
+
+            {platform === "slack" && (
+              <div>
+                <label className="mb-1 block text-[12px] text-ink-muted">Slack App-Level Token</label>
+                <input
+                  type="password"
+                  value={appToken}
+                  onChange={(e) => setAppToken(e.target.value)}
+                  placeholder="xapp-…"
+                  className="w-full rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+                />
+              </div>
+            )}
 
             <div>
               <label className="mb-1 block text-[12px] text-ink-muted">
                 Webhook Secret (optional)
               </label>
               <input
-                type="text"
+                type="password"
                 value={webhookSecret}
                 onChange={(e) => setWebhookSecret(e.target.value)}
                 placeholder="Secret token for webhook validation"
@@ -932,28 +1154,69 @@ function AddChannelModal({
               />
             </div>
 
+            {requiresExplicitAccess(platform) && (
+              <div>
+                <label className="mb-1 block text-[12px] text-ink-muted">Who may message this agent?</label>
+                <div className="space-y-2">
+                  <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line bg-surface px-3 py-2">
+                    <input
+                      type="radio"
+                      className="mt-0.5"
+                      checked={accessChoice === "open"}
+                      onChange={() => setAccessChoice("open")}
+                    />
+                    <span>
+                      <span className="block text-[13px] font-medium text-ink">Open access</span>
+                      <span className="block text-[11px] text-ink-faint">Anyone who finds the bot may message it.</span>
+                    </span>
+                  </label>
+                  <label className="flex cursor-pointer items-start gap-2 rounded-lg border border-line bg-surface px-3 py-2">
+                    <input
+                      type="radio"
+                      className="mt-0.5"
+                      checked={accessChoice === "restricted"}
+                      onChange={() => setAccessChoice("restricted")}
+                    />
+                    <span>
+                      <span className="block text-[13px] font-medium text-ink">Allowed chat IDs only</span>
+                      <span className="block text-[11px] text-ink-faint">Only the channel/chat IDs you choose may reach the agent.</span>
+                    </span>
+                  </label>
+                </div>
+                {accessChoice === "restricted" && (
+                  <input
+                    type="text"
+                    value={accessChatIds}
+                    onChange={(e) => setAccessChatIds(e.target.value)}
+                    placeholder="Comma-separated IDs — empty blocks all chats"
+                    className="mt-2 w-full rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+                  />
+                )}
+                <p className="mt-2 text-[11px] leading-relaxed text-ink-faint">
+                  In group channels, participants in an allowed conversation can approve,
+                  reject or answer actions for that same conversation. Actor identities are
+                  recorded, but CaberOS does not add per-person roles. Choose open access
+                  only when that authority is acceptable.
+                </p>
+              </div>
+            )}
+
             <div>
               <label className="mb-1 block text-[12px] text-ink-muted">Mode</label>
-              <div className="flex gap-4">
-                {(["polling", "webhook"] as const).map((m) => (
+              <div className="flex flex-wrap gap-4">
+                {modesFor(platform).map((m) => (
                   <label key={m} className="flex cursor-pointer items-center gap-1.5 text-[13px] text-ink">
                     <input
                       type="radio"
                       checked={mode === m}
                       onChange={() => setMode(m)}
                     />
-                    {m === "polling" ? "Polling" : "Webhook"}
+                    {MODE_LABELS[m] ?? m}
                   </label>
                 ))}
               </div>
               <p className="mt-1.5 text-[11px] text-ink-faint">
-                {mode === "polling"
-                  ? platform === "discord"
-                    ? "Note: Discord polling requires gateway WebSocket (not yet supported). Use webhook mode for Discord."
-                    : platform === "zalo_oa"
-                    ? "Note: Zalo OA requires webhook mode (no polling API). Use webhook mode."
-                    : "Bot polls the platform for updates. Works from localhost — no public URL needed."
-                  : "Platform pushes updates to your public URL. Lower latency, but needs ngrok/cloudflare tunnel or a public server."}
+                {modeNote(platform, mode)}
               </p>
             </div>
 

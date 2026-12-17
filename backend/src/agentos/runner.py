@@ -204,6 +204,7 @@ async def run_agent(
     channel: str = "dashboard_chat",
     external_user_id: str | None = None,
     schedule_context: dict[str, Any] | None = None,
+    provenance: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run a single agent turn. The universal entry point.
 
@@ -257,6 +258,11 @@ async def run_agent(
             attachments=attachments,
             skill=skill,
             schedule_context=schedule_context,
+            channel_config_id=(provenance or {}).get("channel_config_id"),
+            actor_id=(provenance or {}).get("actor_id"),
+            conversation_key=(provenance or {}).get("conversation_key"),
+            event_id=(provenance or {}).get("event_id"),
+            reply_address=(provenance or {}).get("reply_address"),
         )
 
         # Select the model: scripted demo or real LiteLLM

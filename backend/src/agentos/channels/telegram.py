@@ -83,6 +83,13 @@ class TelegramChannel(Channel):
         self._poll_task: asyncio.Task | None = None
         self._last_update_id: int = 0
 
+    async def handshake(self) -> dict[str, Any]:
+        resp = await self._call_api("getMe")
+        if not resp.get("ok"):
+            raise RuntimeError(str(resp.get("description") or "Telegram handshake failed"))
+        result = resp.get("result") or {}
+        return {"id": str(result.get("id", "")), "username": result.get("username")}
+
     async def receive(self, raw_payload: dict[str, Any]) -> InboundMessage | None:
         """Parse a Telegram update into an InboundMessage.
 
@@ -100,6 +107,13 @@ class TelegramChannel(Channel):
         chat_id = str(chat.get("id", ""))
         message_id = str(msg.get("message_id", ""))
         caption = (msg.get("caption") or "").strip()
+        metadata = self._inbound_metadata(
+            chat_id=chat_id,
+            actor_id=str((msg.get("from") or {}).get("id") or "") or None,
+            event_id=str(raw_payload.get("update_id") or message_id),
+            thread_id=str(msg.get("message_thread_id") or "") or None,
+            reply_to_message_id=message_id,
+        )
 
         text = msg.get("text")
         if text is not None:
@@ -113,6 +127,7 @@ class TelegramChannel(Channel):
                 message_id=message_id,
                 session_id=None,
                 new_session=False,
+                **metadata,
             )
 
         # --- Media messages ---
@@ -144,6 +159,7 @@ class TelegramChannel(Channel):
                 session_id=None,
                 new_session=False,
                 notice=_UNSUPPORTED_NOTICE,
+                **metadata,
             )
 
         attachment = self._stage_media(msg, kind, caption)
@@ -158,6 +174,7 @@ class TelegramChannel(Channel):
             session_id=None,
             new_session=False,
             attachments=[attachment],
+            **metadata,
         )
 
     def _stage_media(self, msg: dict[str, Any], kind: str, caption: str) -> Attachment:
@@ -216,8 +233,12 @@ class TelegramChannel(Channel):
                 kept.append(att)
             except MediaError as exc:
                 failures.append(f"{att.filename}: {exc}")
-            except Exception:
-                log.exception("Telegram: media download failed for %s", att.filename)
+            except Exception as exc:
+                log.error(
+                    "Telegram: media download failed for %s — %s",
+                    att.filename,
+                    self._redact_exception(exc),
+                )
                 failures.append(f"{att.filename}: download failed")
         inbound.attachments = kept
         if failures:
@@ -260,6 +281,8 @@ class TelegramChannel(Channel):
 
         last_message_id = None
         reply_to = outbound.reply_to_message_id
+        thread_id = (outbound.reply_address or {}).get("thread_id")
+        thread_kw = {"message_thread_id": thread_id} if thread_id else {}
         for chunk in chunks:
             try:
                 resp = await self._call_api(
@@ -269,6 +292,7 @@ class TelegramChannel(Channel):
                         "text": chunk,
                         "parse_mode": "Markdown",
                         "reply_to_message_id": reply_to,
+                        **thread_kw,
                     },
                 )
                 if not resp.get("ok"):
@@ -279,6 +303,7 @@ class TelegramChannel(Channel):
                             "chat_id": outbound.chat_id,
                             "text": chunk,
                             "reply_to_message_id": reply_to,
+                            **thread_kw,
                         },
                     )
                 if resp.get("ok"):
@@ -289,21 +314,23 @@ class TelegramChannel(Channel):
                         {
                             "kind": "text",
                             "status": "failed",
-                            "error": str(resp.get("description") or "send rejected")[:300],
+                            "error": self._redact_text(resp.get("description") or "send rejected")[
+                                :300
+                            ],
                         }
                     )
                     return {
                         "success": False,
-                        "error": str(resp.get("description") or "send rejected"),
+                        "error": self._redact_text(resp.get("description") or "send rejected"),
                         "message_id": last_message_id,
                         "parts": parts,
                     }
             except Exception as e:
-                log.error("Telegram deliver failed: %r", e)
+                log.error("Telegram deliver failed: %s", self._redact_exception(e))
                 parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
                 return {
                     "success": False,
-                    "error": str(e),
+                    "error": self._redact_exception(e),
                     "message_id": last_message_id,
                     "parts": parts,
                     "uncertain": True,
@@ -311,7 +338,7 @@ class TelegramChannel(Channel):
             reply_to = None  # only the first part threads the reply
 
         for f in outbound.files:
-            parts.append(await self._deliver_file(outbound.chat_id, f))
+            parts.append(await self._deliver_file(outbound.chat_id, f, thread_id=thread_id))
 
         ok = all(p.get("status") == "sent" for p in parts) if parts else True
         return {
@@ -321,7 +348,9 @@ class TelegramChannel(Channel):
             "parts": parts,
         }
 
-    async def _deliver_file(self, chat_id: str, f: OutboundFile) -> dict[str, Any]:
+    async def _deliver_file(
+        self, chat_id: str, f: OutboundFile, *, thread_id: str | None = None
+    ) -> dict[str, Any]:
         """Send one file — sendPhoto for small images, sendDocument otherwise."""
         is_photo = f.mime_type.startswith("image/") and len(f.data) <= PHOTO_SEND_MAX_BYTES
         method = "sendPhoto" if is_photo else "sendDocument"
@@ -331,14 +360,18 @@ class TelegramChannel(Channel):
         try:
             resp = await self._call_api_multipart(
                 method,
-                {"chat_id": chat_id, **({"caption": caption} if caption else {})},
+                {
+                    "chat_id": chat_id,
+                    **({"caption": caption} if caption else {}),
+                    **({"message_thread_id": thread_id} if thread_id else {}),
+                },
                 field,
                 filename,
                 f.mime_type,
                 f.data,
             )
         except Exception as e:
-            log.error("Telegram file send failed (%s): %r", filename, e)
+            log.error("Telegram file send failed (%s): %s", filename, self._redact_exception(e))
             return {
                 "kind": "file",
                 "file_id": f.id,
@@ -359,7 +392,7 @@ class TelegramChannel(Channel):
             "file_id": f.id,
             "filename": filename,
             "status": "failed",
-            "error": str(resp.get("description") or "send rejected")[:300],
+            "error": self._redact_text(resp.get("description") or "send rejected")[:300],
         }
 
     async def send_typing(self, chat_id: str) -> None:
@@ -448,10 +481,16 @@ class TelegramChannel(Channel):
                 )
 
                 if not resp.get("ok"):
-                    log.error("Telegram getUpdates failed: %s", resp.get("description"))
+                    self._set_lifecycle("reconnecting", resp.get("description") or "poll failed")
+                    log.error(
+                        "Telegram getUpdates failed: %s",
+                        self._redact_text(resp.get("description") or ""),
+                    )
                     await asyncio.sleep(5)  # Back off on error
                     continue
 
+                if self.lifecycle_state == "reconnecting":
+                    self._set_lifecycle("ready")
                 updates = resp.get("result", [])
                 for update in updates:
                     update_id = update.get("update_id", 0)
@@ -465,7 +504,8 @@ class TelegramChannel(Channel):
                 log.info("Telegram poll loop cancelled for agent %s", self.agent_id)
                 raise
             except Exception as e:
-                log.error("Telegram poll loop error: %r", e)
+                self._set_lifecycle("reconnecting", e)
+                log.error("Telegram poll loop error: %s", self._redact_exception(e))
                 await asyncio.sleep(5)  # Back off on unexpected error
 
     async def _process_update(self, update: dict[str, Any]) -> None:
@@ -517,69 +557,49 @@ class TelegramChannel(Channel):
                 )
                 return
 
-            # Download deferred media bytes now that access is confirmed.
-            await self.materialize_attachments(inbound)
-            # Every staged file failed and there was no real caption — the
-            # notice IS the reply; don't run the agent on a bare placeholder.
-            notice_only = (
-                inbound.notice
-                and not inbound.attachments
-                and inbound.text.strip() in ("", "[sent an attachment]")
+            # Durable admission (v0.2.10 W2/D05): commit before heavy work,
+            # drain FIFO per conversation. Media download, the run and reply
+            # delivery all happen inside the lane — this task returns fast,
+            # so nothing here dies untracked with a restart.
+            from .admission import AdmissionOverload, admit_and_drain, serialize_inbound_payload
+
+            chat_id = inbound.external_user_id
+            conversation_key = (
+                inbound.conversation_key
+                or f"telegram:{self.channel_config_id or self.agent_id}:{chat_id}"
             )
-            if notice_only:
+            dedup_key = (
+                f"telegram:{self.channel_config_id or self.agent_id}:{update.get('update_id', '')}"
+            )
+            try:
+                await admit_and_drain(
+                    platform="telegram",
+                    channel_config_id=self.channel_config_id,
+                    agent_id=self.agent_id,
+                    conversation_key=conversation_key,
+                    actor_id=inbound.actor_id
+                    or str(
+                        (
+                            (update.get("message") or update.get("channel_post") or {}).get("from")
+                            or {}
+                        ).get("id", "")
+                    ),
+                    event_id=inbound.event_id or str(update.get("update_id", "")),
+                    dedup_key=dedup_key,
+                    payload=serialize_inbound_payload(inbound, self._secret_values()),
+                )
+            except AdmissionOverload as exc:
+                log.error("Telegram: admission refused — %s", self._redact_exception(exc))
                 await self.deliver(
                     OutboundMessage(
                         session_id="",
-                        text=inbound.notice or "",
-                        chat_id=inbound.external_user_id,
-                    )
-                )
-                return
-
-            # Send typing indicator
-            await self.send_typing(inbound.external_user_id)
-
-            # Run the agent via the run manager so events are buffered
-            # and the dashboard can stream channel runs via SSE.
-            from ..channel_outbound import deliver_run_reply
-            from ..run_manager import get_run, start_run
-
-            result = await start_run(
-                agent_id=self.agent_id,
-                text=inbound.text,
-                user_id=inbound.external_user_id,
-                channel="telegram",
-                trigger="user_message",
-                attachments=inbound.attachments or None,
-            )
-
-            # Wait for the run to complete so we can deliver the reply
-            run_id = result.get("run_id")
-            if run_id:
-                ctx = get_run(run_id)
-                if ctx:
-                    await ctx.task
-                await deliver_run_reply(
-                    self,
-                    run_id=run_id,
-                    session_id=result["session_id"],
-                    chat_id=inbound.external_user_id,
-                    reply_to_message_id=inbound.message_id,
-                )
-
-            # A download-failure notice on a captioned message still gets a
-            # visible reply after the agent's answer.
-            if inbound.notice:
-                await self.deliver(
-                    OutboundMessage(
-                        session_id="",
-                        text=inbound.notice,
-                        chat_id=inbound.external_user_id,
+                        text="I'm overloaded right now — please try again in a little while.",
+                        chat_id=chat_id,
                     )
                 )
 
-        except Exception:
-            log.error("Telegram: failed to process update", exc_info=True)
+        except Exception as exc:
+            log.error("Telegram: failed to process update\n%s", self._redact_exception_trace(exc))
 
     def format_text(self, text: str) -> str:
         """Pass through markdown — Telegram supports it natively."""

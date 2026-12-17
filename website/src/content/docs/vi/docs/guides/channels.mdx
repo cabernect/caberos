@@ -38,11 +38,12 @@ Không expose agent chưa test và có quyền quá rộng qua public bot.
 3. Chọn platform.
 4. Bind một agent enabled.
 5. Nhập bot token.
-6. Chọn polling hoặc webhook nếu hỗ trợ.
-7. Webhook mode cần webhook secret.
-8. Save.
-9. Nhập platform chat ID và gửi test message.
-10. Gửi text thật và inspect run.
+6. Với Discord hoặc Slack, chọn rõ open access hoặc danh sách chat ID được phép. Trong group channel, người tham gia conversation được phép có thể gửi decision command hợp lệ ở đó.
+7. Chọn polling hoặc webhook nếu hỗ trợ.
+8. Webhook mode cần webhook secret.
+9. Save.
+10. Nhập platform chat ID và gửi test message.
+11. Gửi text thật và inspect run.
 
 Bot token được mã hóa. API chỉ báo token có tồn tại. Một platform-agent combination chỉ có một config.
 
@@ -57,6 +58,22 @@ https://your-host/api/channels/{platform}/webhook?agent_id={agent_id}
 ```
 
 Webhook route không dùng operator session; hãy cấu hình secret và không expose toàn gateway ra Internet. Dùng reverse proxy hoặc tunnel hẹp và network control phù hợp.
+
+## Giới hạn delivery, restart và mất sự kiện
+
+Với inbound work được hỗ trợ, CaberOS commit một admission record có giới hạn trước khi tải media hoặc khởi động agent. Retry của platform và subscription trùng nhau được gom về cùng dedup key. Work đã accept được xử lý theo thứ tự accept nội bộ trong từng conversation; các conversation không liên quan có thể chạy đồng thời.
+
+Admission được giới hạn rõ: tối đa 100 message chưa xử lý mỗi conversation và 1.000 admission accepted/processing chưa link run trên toàn gateway. Khi đầy, CaberOS từ chối admission mới trước khi ACK webhook hoặc trước khi bắt đầu xử lý polling. Adapter polling có thể gửi reply báo quá tải nếu platform cho phép, còn operator nhận warning notification đã dedupe. Tombstone của admission terminal được giữ 72 giờ để hấp thụ retry của platform, sau đó được prune lúc startup và tối đa một lần mỗi giờ khi traffic còn tiếp tục.
+
+Recovery sau restart luôn bảo thủ:
+
+- admission đã accept hoặc bị gián đoạn nhưng chưa link run sẽ resume qua lane bình thường;
+- nếu run row đã được tạo nhưng commit link admission chưa hoàn tất, recovery bind đúng run của event đó và hoàn tất nó mà không tạo run khác — delivery không thể đã bắt đầu trước commit link còn thiếu;
+- admission đã link nhưng chưa bước vào reply delivery sẽ resume delivery outcome của run hiện có khi run đã completed, không tạo run khác;
+- admission đã bước vào reply delivery trước restart chuyển thành `uncertain`; CaberOS không replay linked agent run và không tự động gửi lại reply có thể đã được platform nhận;
+- failure terminal và outcome uncertain tạo notification mà operator nhìn thấy, thay vì chỉ biến mất trong log.
+
+Đây không phải guarantee exactly-once. Nếu platform không bao giờ deliver event tới CaberOS — ví dụ máy đang tắt, polling không quan sát được event, platform không retry webhook bị từ chối, hoặc platform mất event khi outage — CaberOS không thể khôi phục event đó. Deduplication bền giúp tránh duplicate local run trong retention window; nó không guarantee delivery của external platform hay replay toàn bộ lịch sử platform không mất dữ liệu.
 
 ## Telegram
 
@@ -82,7 +99,7 @@ Tạo application/bot trong Discord developer portal, bật message-content inte
 
 ## Zalo OA
 
-Tạo/chọn Zalo Official Account, lấy access token, thêm **Zalo OA** channel ở webhook mode, cấu hình HTTPS webhook và secret rồi gửi customer-service text. Zalo OA không có polling API; output là plain text.
+Tạo/chọn Zalo Official Account, lấy access token, thêm **Zalo OA** channel ở webhook mode, cấu hình HTTPS webhook và OA secret rồi gửi customer-service text. Zalo OA không có polling API; output là plain text. Webhook route chấp nhận `X-ZEvent-Signature` của platform, được tính bằng OA secret key trên raw JSON body nguyên vẹn; static secret header/query vẫn được chấp nhận cho cấu hình manual/reverse-proxy hiện có.
 
 **Media.** Event `user_send_image`/`user_send_file` tạo attachment từ payload message; download bị giới hạn trong Zalo CDN host và file có checksum được verify. File gửi đi bị giới hạn hơn nhiều so với platform khác: upload API của Zalo OA chỉ nhận ảnh (JPG/PNG) tới 1 MB và file PDF/DOC/DOCX/CSV tới 5 MB — loại khác fail rõ ràng theo từng file.
 
@@ -108,7 +125,7 @@ Policy thiếu/không rõ fail closed thành deny. Policy chỉ ảnh hưởng c
 
 ## Decision replies
 
-Channel cũng có thể trả lời approval và câu hỏi làm rõ đang chờ trực tiếp, không cần mở dashboard. Ai được phép nhắn bot thì được phép quyết định — quyền decision đi theo cùng policy allowed-senders với chat. Trên channel mở, bất kỳ ai tìm thấy bot đều có thể approve; trên channel giới hạn, chỉ các chat trong allow-list mới quyết định được.
+Channel cũng có thể trả lời approval và câu hỏi làm rõ đang chờ trực tiếp, không cần mở dashboard. Quyền decision đi theo cùng policy allowed-senders với chat, và command phải thuộc đúng conversation hoặc thread sở hữu decision đang chờ. Trên channel mở, bất kỳ ai tìm thấy bot đều có thể approve trong conversation đó; trên channel giới hạn, chỉ các chat trong allow-list mới quyết định được. Với group channel, đây là lựa chọn truy cập cần cân nhắc: mọi người tham gia ở đó có thể approve hoặc reject action cho conversation chung. Actor identity được ghi lại, nhưng CaberOS không thêm role decision theo từng người.
 
 Khi một run thuộc session của channel cần quyết định, CaberOS sẽ gửi prompt tới chat đó:
 
@@ -149,4 +166,4 @@ Nút **Test** nhận chat ID và gửi fixed test message qua adapter. Nó kiể
 
 ## Troubleshooting
 
-Outbound fail: kiểm tra token, chat ID, permission, TLS/network và channel enabled. Outbound được nhưng inbound không: kiểm tra gateway, competing webhook, public URL, HTTPS, agent ID và secret. Discord/Zalo OA polling không chạy vì các adapter hiện dùng webhook. Webhook 401 nghĩa secret không match. Message bị bỏ qua nếu payload không phải text hỗ trợ. Agent không dùng tool thì inspect syscall; channel không thêm capability. Reply dài bị chia là hành vi bình thường.
+Outbound fail: kiểm tra token, chat ID, permission, TLS/network và channel enabled. Outbound được nhưng inbound không: kiểm tra gateway, competing webhook, public URL, HTTPS, agent ID và secret. Discord/Zalo OA polling không chạy vì các adapter hiện dùng webhook. Webhook 401 nghĩa secret không match hoặc `X-ZEvent-Signature` của Zalo OA không đúng trên raw request body nguyên vẹn. Message bị bỏ qua nếu payload không phải text hỗ trợ. Agent không dùng tool thì inspect syscall; channel không thêm capability. Reply dài bị chia là hành vi bình thường.

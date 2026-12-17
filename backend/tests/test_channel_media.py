@@ -429,6 +429,31 @@ def test_channel_send_file_is_opt_in_only():
     )
 
 
+@pytest.mark.asyncio
+async def test_telegram_delivery_carries_thread_reply_address():
+    channel = TelegramChannel(bot_token="tok", agent_id=AGENT_ID)
+    calls = []
+
+    async def fake_call(method, payload=None):
+        calls.append((method, payload or {}))
+        return {"ok": True, "result": {"message_id": 88}}
+
+    channel._call_api = fake_call
+    result = await channel.deliver(
+        OutboundMessage(
+            session_id="s1",
+            text="hello",
+            chat_id=CHAT,
+            reply_to_message_id="m-1",
+            reply_address={"chat_id": CHAT, "thread_id": "topic-7"},
+        )
+    )
+
+    assert result["success"] is True
+    assert calls[0][1]["message_thread_id"] == "topic-7"
+    assert calls[0][1]["reply_to_message_id"] == "m-1"
+
+
 # --- channel_send_file tool -----------------------------------------------------
 
 
@@ -439,6 +464,11 @@ async def test_send_file_happy_path_snapshots_bytes(db, env, tmp_path, outbound_
     (ws / "report.txt").write_bytes(b"quarterly numbers")
     config = _agent_config(caps=["channel_send_file"])
 
+    session = await db.get(Session, "s1")
+    session.reply_address = json.dumps(
+        {"chat_id": CHAT, "thread_id": "topic-7", "reply_to_message_id": "m-9"}
+    )
+    await db.commit()
     result = await channel_tools.channel_send_file(
         {"path": "report.txt", "caption": "Q3"},
         str(ws),
@@ -453,10 +483,94 @@ async def test_send_file_happy_path_snapshots_bytes(db, env, tmp_path, outbound_
     assert row.session_id == "s1"
     assert row.filename == "report.txt"
     assert row.status == "pending"
+    assert json.loads(row.reply_address) == {
+        "chat_id": CHAT,
+        "thread_id": "topic-7",
+        "reply_to_message_id": "m-9",
+    }
     # Snapshot bytes are pinned on disk and hash-verified.
     snap = outbound_root / row.id
     assert snap.read_bytes() == b"quarterly numbers"
     assert row.sha256
+
+
+@pytest.mark.asyncio
+async def test_send_file_row_prefers_the_runs_own_reply_address(db, env, tmp_path, outbound_root):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "report.txt").write_bytes(b"numbers")
+    session = await db.get(Session, "s1")
+    session.reply_address = json.dumps({"chat_id": CHAT, "thread_id": "newer-topic"})
+    run = await db.get(Run, "r1")
+    run.reply_address = json.dumps({"chat_id": CHAT, "thread_id": "owning-topic"})
+    await db.commit()
+
+    result = await channel_tools.channel_send_file(
+        {"path": "report.txt"},
+        str(ws),
+        **_kwargs(db, _agent_config(caps=["channel_send_file"]), ws),
+    )
+    assert result["ok"] is True
+    row = await db.get(ChannelOutboundFile, result["file_id"])
+    assert json.loads(row.reply_address)["thread_id"] == "owning-topic"
+
+
+@pytest.mark.asyncio
+async def test_selected_file_delivery_uses_the_run_reply_address(db, env, tmp_path, outbound_root):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "report.txt").write_bytes(b"quarterly numbers")
+    session = await db.get(Session, "s1")
+    session.reply_address = json.dumps({"chat_id": CHAT, "thread_id": "topic-7"})
+    db.add(
+        Message(
+            id="m-assistant-d03",
+            run_id="r1",
+            role="assistant",
+            content="Here is the report",
+            seq=1,
+        )
+    )
+    await db.commit()
+    config = _agent_config(caps=["channel_send_file"])
+    selected = await channel_tools.channel_send_file(
+        {"path": "report.txt"}, str(ws), **_kwargs(db, config, ws)
+    )
+    assert selected["ok"] is True
+
+    class CaptureChannel:
+        bot_token = "tok"
+
+        def __init__(self):
+            self.outbound = None
+
+        async def deliver(self, outbound):
+            self.outbound = outbound
+            return {
+                "success": True,
+                "parts": [
+                    {"kind": "text", "status": "sent"},
+                    *[{"kind": "file", "file_id": f.id, "status": "sent"} for f in outbound.files],
+                ],
+            }
+
+    capture = CaptureChannel()
+    reply_address = {"chat_id": CHAT, "thread_id": "topic-7", "reply_to_message_id": "m-9"}
+    result = await outbound_svc.deliver_run_reply(
+        capture,
+        run_id="r1",
+        session_id="s1",
+        chat_id=CHAT,
+        reply_to_message_id="m-9",
+        reply_address=reply_address,
+    )
+
+    assert result["success"] is True
+    assert capture.outbound.reply_address == reply_address
+    assert len(capture.outbound.files) == 1
+    row = await db.get(ChannelOutboundFile, selected["file_id"])
+    assert row.status == "sent"
+    assert json.loads(row.reply_address)["thread_id"] == "topic-7"
 
 
 @pytest.mark.asyncio
@@ -543,11 +657,13 @@ async def test_send_file_rejects_oversize(db, env, tmp_path, outbound_root, monk
 # --- schedule file_policy --------------------------------------------------------
 
 
-async def _seed_schedule(db, *, file_policy=None, platform="telegram"):
+async def _seed_schedule(db, *, file_policy=None, platform="telegram", reply_address=None):
     sched = Schedule(agent_id=AGENT_ID, name="s", enabled=True)
     db.add(sched)
     await db.flush()
     dest = {"channel_config_id": "chan-1", "chat_id": CHAT}
+    if reply_address:
+        dest["reply_address"] = reply_address
     if file_policy:
         dest["file_policy"] = file_policy
     cfg = svc.build_revision_config(
@@ -698,6 +814,35 @@ async def test_send_file_in_schedule_with_file_policy(db, env, tmp_path, outboun
     assert row.schedule_occurrence_id == "occ-1"
     assert row.channel == "telegram"
     assert row.chat_id == CHAT
+
+
+@pytest.mark.asyncio
+async def test_send_file_in_schedule_carries_explicit_thread_reply_address(
+    db, env, tmp_path, outbound_root
+):
+    await _seed_schedule(
+        db,
+        file_policy="selected",
+        reply_address={"chat_id": CHAT, "thread_id": "topic-scheduled"},
+    )
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "brief.pdf").write_bytes(b"%PDF-1.4 fake")
+    result = await channel_tools.channel_send_file(
+        {"path": "brief.pdf"},
+        str(ws),
+        **_kwargs(
+            db,
+            _agent_config(caps=["channel_send_file"]),
+            ws,
+            session_id=None,
+            session_channel=None,
+            schedule_context={"occurrence_id": "occ-1"},
+        ),
+    )
+    assert result["ok"] is True
+    row = await db.get(ChannelOutboundFile, result["file_id"])
+    assert json.loads(row.reply_address) == {"chat_id": CHAT, "thread_id": "topic-scheduled"}
 
 
 @pytest.mark.asyncio

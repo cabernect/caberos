@@ -736,7 +736,7 @@ async def test_download_lands_in_staging(tmp_path):
     )
     (srv / "data.csv").write_text("a,b\n1,2\n")
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(srv))
-    httpd = http.server.HTTPServer(("127.0.0.1", 0), handler)
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{httpd.server_port}/index.html"
 
@@ -746,8 +746,11 @@ async def test_download_lands_in_staging(tmp_path):
         obs = await session.open(url)
         link = next(e for e in obs.elements if e.role == "link")
         await session.act("click", link.ref)
-        await asyncio.sleep(1.0)  # download events arrive async
-        await session.observe()  # drains the event queue
+        for _ in range(50):
+            await session.observe()  # drains the event queue
+            if (staging / "report.csv").exists() and session.downloads:
+                break
+            await asyncio.sleep(0.1)
         assert (staging / "report.csv").read_text() == "a,b\n1,2\n"
         assert session.downloads[0]["filename"] == "report.csv"
     finally:

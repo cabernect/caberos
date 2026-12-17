@@ -19,7 +19,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import String, and_, cast, func, select, tuple_
+from sqlalchemy import String, and_, case, cast, func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import require_operator
@@ -48,6 +48,16 @@ def _iso_utc(dt: datetime | None) -> str:
         # Naive datetime — SQLite stores UTC, so append Z
         return dt.isoformat() + "Z"
     return dt.isoformat()
+
+
+def _json_object(raw: str | None) -> dict[str, Any] | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 class ModelOverride(BaseModel):
@@ -541,7 +551,13 @@ async def list_sessions(
                 Run.trigger != "reflection",
                 Run.status.in_(("pending", "running", "awaiting_approval")),
             )
-            .order_by(Run.started_at.desc())
+            # A queued pending row must not hide the run currently executing
+            # (or waiting on a decision). FIFO lanes also make the oldest
+            # active row the live one when legacy rows overlap.
+            .order_by(
+                case((Run.status == "pending", 1), else_=0),
+                Run.started_at.asc(),
+            )
             .limit(1)
         )
         active_run = active_result.scalar_one_or_none()
@@ -957,6 +973,11 @@ async def get_session_messages(
                 "run_status": run.status,
                 "trigger": run.trigger,
                 "is_test": run.is_test,
+                "channel_config_id": run.channel_config_id,
+                "actor_id": run.actor_id,
+                "event_id": run.event_id,
+                "conversation_key": run.conversation_key,
+                "reply_address": _json_object(run.reply_address),
                 "tokens_in": run.tokens_in,
                 "tokens_out": run.tokens_out,
                 "cost": run.cost,

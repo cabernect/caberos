@@ -58,6 +58,11 @@ class Session(Base, IdMixin):
     # Used to keep channel sessions persistent — one session per channel+chat.
     channel: Mapped[str | None] = mapped_column(String(50), nullable=True)
     external_user_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # v0.2.10 D03 normalized channel provenance — additive; legacy rows and
+    # legacy Telegram/Zalo routing keys remain authoritative for upgrade.
+    channel_config_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    conversation_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    reply_address: Mapped[str | None] = mapped_column(Text, nullable=True)  # bounded JSON
     # Close-time learning receipt (v0.2.8/W3): bounded JSON outcome of the
     # last learning attempt — {status, saved, core_updated, clarifications,
     # rejected} or {status: "failed", stage}. NULL on open/legacy sessions.

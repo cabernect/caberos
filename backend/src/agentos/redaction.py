@@ -16,6 +16,7 @@ Read-boundary contract:
 
 import json
 import re
+import traceback
 from urllib.parse import urlsplit, urlunsplit
 
 # Patterns for common secret formats. Each is (name, regex, group_to_redact).
@@ -65,6 +66,27 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern, int]] = [
         re.compile(r"(AKIA[A-Z0-9]{16})"),
         1,
     ),
+    # Slack bot/app-level tokens (xoxb/xoxp/xoxa/xoxr/xoxs/xapp).
+    (
+        "Slack token",
+        re.compile(r"(x(?:ox[abpors]|app)-[A-Za-z0-9-]{10,})"),
+        1,
+    ),
+    # Telegram and Zalo Bot tokens both use a bot-id:secret shape and are
+    # embedded in Bot API URL paths, so URL sanitizing needs this even when
+    # the string is not labeled ``token=``.
+    (
+        "Bot API token",
+        re.compile(r"(\d{4,}:[A-Za-z0-9_-]{20,}\b)"),
+        1,
+    ),
+    # Discord bot tokens are three dot-separated high-entropy segments. The
+    # same shape covers JWTs; fail closed rather than echoing either.
+    (
+        "Discord/JWT token",
+        re.compile(r"(\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{20,}\b)"),
+        1,
+    ),
 ]
 
 
@@ -81,6 +103,78 @@ def redact_secrets(content: str) -> tuple[str, list[str]]:
                 lambda m: m.group(group).replace(m.group(group), "[REDACTED]"), content
             )
     return content, redactions
+
+
+def redact_with_secrets(content: object, secrets=()) -> str:
+    """Regex-redact text, then exact-redact instance-specific secret values.
+
+    Channel tokens are often arbitrary operator-provided strings. Regexes
+    cover canonical platform shapes; exact replacement covers the values a
+    live adapter is holding. Redaction always happens before any truncation.
+    """
+    text = str(content)
+    for secret in secrets:
+        if not secret:
+            continue
+        secret_text = str(secret)
+        if len(secret_text) >= 8:
+            text = text.replace(secret_text, "***")
+        else:
+            # Exact redaction of a very short value must not corrupt ordinary
+            # prose (a test/dev token like "t" inside "too"). Still redact it
+            # when it appears as a distinct token-shaped value.
+            text = re.sub(
+                rf"(?<![A-Za-z0-9_-]){re.escape(secret_text)}(?![A-Za-z0-9_-])",
+                "***",
+                text,
+            )
+    text, _ = redact_secrets(text)
+    return text
+
+
+def redact_json_with_secrets(value, secrets=(), *, depth: int = 0):
+    """Recursively exact/regex-redact instance secrets in JSON-shaped data.
+
+    Exact equality is redacted even for a short test/development token; broad
+    substring replacement still requires a realistic length so a one-character
+    secret cannot corrupt ordinary prose. This is for live-instance boundary
+    projections (event snapshots, verified identity) before generic bounding.
+    """
+    values = tuple(str(secret) for secret in secrets if secret)
+    long_values = values
+    if depth > 8:
+        return None
+    if isinstance(value, str):
+        if value in values:
+            return "***"
+        return redact_with_secrets(value, long_values)
+    if isinstance(value, dict):
+        out = {}
+        for key, item in value.items():
+            key_text = str(key)
+            if key_text in values:
+                key_text = "***"
+            else:
+                key_text = redact_with_secrets(key_text, long_values)
+            out[key_text] = redact_json_with_secrets(item, values, depth=depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [redact_json_with_secrets(item, values, depth=depth + 1) for item in value]
+    return value
+
+
+def exception_text(error: BaseException, secrets=(), *, include_traceback: bool = False) -> str:
+    """Return secret-redacted exception text, optionally with traceback.
+
+    ``traceback.format_exception`` is rendered to a string first so the final
+    exception line can be scrubbed; logging ``exc_info=True`` would bypass
+    that scrub and can echo credential-bearing URLs from httpx exceptions.
+    """
+    if include_traceback:
+        text = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    else:
+        text = str(error) or type(error).__name__
+    return redact_with_secrets(text, secrets)
 
 
 def redact_text(content: str | None, max_chars: int | None = None) -> tuple[str | None, bool, bool]:

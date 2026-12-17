@@ -67,6 +67,10 @@ class DiscordChannel(Channel):
             self.bot_token if self.bot_token.startswith("Bot ") else f"Bot {self.bot_token}"
         )
 
+    async def handshake(self) -> dict[str, Any]:
+        result = await self._call_api("/users/@me")
+        return {"id": str(result.get("id", "")), "username": result.get("username")}
+
     async def receive(self, raw_payload: dict[str, Any]) -> InboundMessage | None:
         """Parse a Discord webhook payload into InboundMessage.
 
@@ -91,14 +95,23 @@ class DiscordChannel(Channel):
                 text = data.get("value") or data.get("name", "")
             if not text or not channel_id:
                 return None
+            event_id = str(raw_payload.get("id", ""))
+            user = (raw_payload.get("member") or {}).get("user") or raw_payload.get("user") or {}
             return InboundMessage(
                 channel=self.platform,
                 bot_id=self.agent_id,
                 external_user_id=channel_id,
                 text=text,
-                message_id=str(raw_payload.get("id", "")),
+                message_id=event_id,
                 session_id=None,
                 new_session=False,
+                **self._inbound_metadata(
+                    chat_id=str(channel_id),
+                    actor_id=str(user.get("id") or "") or None,
+                    event_id=event_id,
+                    reply_to_message_id=event_id,
+                    conversation_scope=str(raw_payload.get("guild_id") or "dm"),
+                ),
             )
 
         # Gateway-style message create event (if forwarded by a gateway adapter)
@@ -113,15 +126,23 @@ class DiscordChannel(Channel):
             attachments = self._stage_attachments(data.get("attachments") or [])
             if (not text and not attachments) or not channel_id:
                 return None
+            event_id = str(data.get("id", ""))
             return InboundMessage(
                 channel=self.platform,
                 bot_id=self.agent_id,
                 external_user_id=channel_id,
                 text=text or "[sent an attachment]",
-                message_id=str(data.get("id", "")),
+                message_id=event_id,
                 session_id=None,
                 new_session=False,
                 attachments=attachments or None,
+                **self._inbound_metadata(
+                    chat_id=str(channel_id),
+                    actor_id=str(author.get("id") or "") or None,
+                    event_id=event_id,
+                    reply_to_message_id=event_id,
+                    conversation_scope=str(data.get("guild_id") or "dm"),
+                ),
             )
 
         # Direct message payload (from webhook forwarding)
@@ -130,15 +151,23 @@ class DiscordChannel(Channel):
         author = raw_payload.get("author", {})
         attachments = self._stage_attachments(raw_payload.get("attachments") or [])
         if (content or attachments) and channel_id and not author.get("bot"):
+            event_id = str(raw_payload.get("id", ""))
             return InboundMessage(
                 channel=self.platform,
                 bot_id=self.agent_id,
                 external_user_id=channel_id,
                 text=content or "[sent an attachment]",
-                message_id=str(raw_payload.get("id", "")),
+                message_id=event_id,
                 session_id=None,
                 new_session=False,
                 attachments=attachments or None,
+                **self._inbound_metadata(
+                    chat_id=str(channel_id),
+                    actor_id=str(author.get("id") or "") or None,
+                    event_id=event_id,
+                    reply_to_message_id=event_id,
+                    conversation_scope=str(raw_payload.get("guild_id") or "dm"),
+                ),
             )
 
         return None
@@ -201,8 +230,12 @@ class DiscordChannel(Channel):
                 kept.append(att)
             except MediaError as exc:
                 failures.append(f"{att.filename}: {exc}")
-            except Exception:
-                log.exception("Discord: attachment download failed for %s", att.filename)
+            except Exception as exc:
+                log.error(
+                    "Discord: attachment download failed for %s — %s",
+                    att.filename,
+                    self._redact_exception(exc),
+                )
                 failures.append(f"{att.filename}: download failed")
         inbound.attachments = kept
         if failures:
@@ -228,11 +261,11 @@ class DiscordChannel(Channel):
                 last_message_id = resp.get("id")
                 parts.append({"kind": "text", "status": "sent", "message_id": last_message_id})
             except Exception as e:
-                log.error("Discord deliver failed: %r", e)
+                log.error("Discord deliver failed: %s", self._redact_exception(e))
                 parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
                 return {
                     "success": False,
-                    "error": str(e),
+                    "error": self._redact_exception(e),
                     "message_id": last_message_id,
                     "parts": parts,
                     "uncertain": True,
@@ -270,7 +303,7 @@ class DiscordChannel(Channel):
                 f.data,
             )
         except Exception as e:
-            log.error("Discord file send failed (%s): %r", filename, e)
+            log.error("Discord file send failed (%s): %s", filename, self._redact_exception(e))
             return {
                 "kind": "file",
                 "file_id": f.id,

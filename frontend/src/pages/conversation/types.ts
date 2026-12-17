@@ -10,6 +10,11 @@ export interface ChatMessage {
   run_status?: string;
   trigger?: string;
   is_test?: boolean;
+  channel_config_id?: string | null;
+  actor_id?: string | null;
+  event_id?: string | null;
+  conversation_key?: string | null;
+  reply_address?: Record<string, unknown> | null;
   tokens_in?: number;
   tokens_out?: number;
   cost?: number;
@@ -27,6 +32,11 @@ export const mapApiMessage = (m: Message): ChatMessage => ({
   run_status: m.run_status,
   trigger: m.trigger,
   is_test: m.is_test,
+  channel_config_id: m.channel_config_id,
+  actor_id: m.actor_id,
+  event_id: m.event_id,
+  conversation_key: m.conversation_key,
+  reply_address: m.reply_address,
   tokens_in: m.tokens_in,
   tokens_out: m.tokens_out,
   cost: m.cost,

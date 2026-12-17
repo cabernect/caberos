@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import settings
 from .models.channel_outbound import ChannelOutboundFile
+from .redaction import exception_text
 
 if TYPE_CHECKING:
     from .channels.base import OutboundFile
@@ -53,6 +54,7 @@ async def register_snapshot(
     filename: str,
     mime_type: str,
     caption: str | None,
+    reply_address: dict[str, Any] | None = None,
 ) -> ChannelOutboundFile:
     """Persist immutable snapshot bytes + the selection row.
 
@@ -95,6 +97,7 @@ async def register_snapshot(
         size=len(data),
         sha256=hashlib.sha256(data).hexdigest(),
         caption=caption,
+        reply_address=json.dumps(reply_address) if reply_address else None,
         status="pending",
         created_at=datetime.now(UTC),
     )
@@ -235,6 +238,7 @@ async def deliver_run_reply(
     session_id: str,
     chat_id: str,
     reply_to_message_id: str | None = None,
+    reply_address: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Deliver a completed run's final answer plus its selected files.
 
@@ -247,19 +251,31 @@ async def deliver_run_reply(
     async with async_session_factory() as db:
         answer, files, rows, file_errors = await collect_reply_payload(db, run_id=run_id)
         if not answer and not files:
-            return {"success": False, "error": "nothing to deliver", "skipped": True}
+            await db.commit()
+            file_error = "; ".join(str(error) for error in file_errors.values())
+            result = {
+                "success": False,
+                "error": file_error or "nothing to deliver",
+                "skipped": not file_errors,
+            }
+            if file_errors:
+                result["file_errors"] = file_errors
+            return result
+        address = dict(reply_address or {})
         outbound = OutboundMessage(
             session_id=session_id,
             text=answer or "",
-            chat_id=chat_id,
+            chat_id=str(address.get("chat_id") or chat_id),
             reply_to_message_id=reply_to_message_id,
+            reply_address=address or None,
             files=files,
         )
         try:
             result = await channel.deliver(outbound)
         except Exception as exc:
             # Ambiguous acceptance — mark uncertain, never claim sent/failed.
-            safe = str(exc).replace(getattr(channel, "bot_token", "\x00"), "***")[:300]
+            redacter = getattr(channel, "_redact_exception", None)
+            safe = (redacter(exc) if redacter else exception_text(exc))[:300]
             await mark_uncertain(db, rows, f"{type(exc).__name__}: {safe}")
             await db.commit()
             return {"success": False, "error": f"{type(exc).__name__}: {safe}", "uncertain": True}

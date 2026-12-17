@@ -1,6 +1,6 @@
 """Tests for dashboard chat recovery metadata."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -79,6 +79,61 @@ async def test_list_sessions_exposes_active_run_for_reconnect(db):
             "summary": None,
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_prefers_live_run_over_newer_pending(db):
+    """Queued pending work must not hide the currently active run (W2.3)."""
+    agent_id = "chat-pending-agent"
+    session_id = "chat-pending-session"
+    now = datetime.now(UTC)
+
+    db.add(Agent(id=agent_id, name="Pending Agent"))
+    db.add(
+        Contact(
+            id="chat-pending-contact",
+            channel="dashboard_chat",
+            bot_id=agent_id,
+            external_user_id="operator-1",
+        )
+    )
+    db.add(
+        Session(
+            id=session_id,
+            agent_id=agent_id,
+            contact_id="chat-pending-contact",
+            status="active",
+            last_activity_at=now,
+        )
+    )
+    db.add_all(
+        [
+            Run(
+                id="live-run",
+                session_id=session_id,
+                contact_id="chat-pending-contact",
+                agent_id=agent_id,
+                status="awaiting_approval",
+                trigger="user_message",
+                started_at=now,
+            ),
+            Run(
+                id="queued-run",
+                session_id=session_id,
+                contact_id="chat-pending-contact",
+                agent_id=agent_id,
+                status="pending",
+                trigger="user_message",
+                started_at=now + timedelta(microseconds=1),
+            ),
+        ]
+    )
+    await db.commit()
+
+    sessions = await list_sessions(agent_id, operator=SimpleNamespace(id="op"), db=db)
+
+    assert sessions[0]["active_run_id"] == "live-run"
+    assert sessions[0]["active_run_status"] == "awaiting_approval"
 
 
 @pytest.mark.asyncio
@@ -278,3 +333,66 @@ async def test_session_messages_limit_returns_newest(db):
     )
     assert [m["content"] for m in oldest["messages"]] == ["q0", "a0"]
     assert oldest["has_more"] is False
+
+
+@pytest.mark.asyncio
+async def test_session_messages_expose_channel_provenance(db):
+    agent_id = "chat-prov-agent"
+    db.add(Agent(id=agent_id, name="Provenance Agent"))
+    db.add(
+        Contact(
+            id="chat-prov-contact",
+            channel="telegram",
+            bot_id=agent_id,
+            external_user_id="chat-42",
+        )
+    )
+    db.add(
+        Session(
+            id="chat-prov-session",
+            agent_id=agent_id,
+            contact_id="chat-prov-contact",
+            channel="telegram",
+            external_user_id="chat-42",
+        )
+    )
+    db.add(
+        Run(
+            id="chat-prov-run",
+            session_id="chat-prov-session",
+            contact_id="chat-prov-contact",
+            agent_id=agent_id,
+            status="completed",
+            trigger="user_message",
+            started_at=datetime.now(UTC),
+            channel_config_id="cfg-1",
+            actor_id="user-99",
+            event_id="evt-99",
+            conversation_key="telegram:cfg-1:chat-42",
+            reply_address='{"chat_id":"chat-42","thread_id":"topic-7"}',
+        )
+    )
+    db.add(
+        Message(
+            id="chat-prov-message",
+            run_id="chat-prov-run",
+            role="user",
+            content="hello",
+            seq=0,
+        )
+    )
+    await db.commit()
+
+    result = await get_session_messages(
+        agent_id,
+        "chat-prov-session",
+        operator=SimpleNamespace(id="operator-1"),
+        db=db,
+    )
+
+    row = result["messages"][0]
+    assert row["channel_config_id"] == "cfg-1"
+    assert row["actor_id"] == "user-99"
+    assert row["event_id"] == "evt-99"
+    assert row["conversation_key"] == "telegram:cfg-1:chat-42"
+    assert row["reply_address"] == {"chat_id": "chat-42", "thread_id": "topic-7"}

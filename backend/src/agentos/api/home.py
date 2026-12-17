@@ -166,7 +166,9 @@ async def get_home(
     ).scalar_one()
 
     channel_configs = (await db.execute(select(ChannelConfig))).scalars().all()
-    active_channels = {(c["platform"], c["agent_id"]) for c in list_active_channels()}
+    active_channels = {
+        (c["platform"], c["agent_id"]) for c in list_active_channels() if c.get("connected")
+    }
 
     vault_documents = (await db.execute(select(func.count()).select_from(Document))).scalar_one()
 

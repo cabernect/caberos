@@ -40,11 +40,12 @@ Do not expose an untested broadly privileged agent through a public bot.
 3. Choose the platform.
 4. Bind one enabled agent.
 5. Enter the bot token.
-6. Choose polling or webhook where supported.
-7. For webhook mode, set a webhook secret.
-8. Save the channel.
-9. Enter a platform chat ID and send the built-in test message.
-10. Send a real inbound text message and inspect its run.
+6. For Discord or Slack, explicitly choose open access or an allowed-chat-ID list. In group channels, participants in an allowed conversation can issue valid decision commands there.
+7. Choose polling or webhook where supported.
+8. For webhook mode, set a webhook secret.
+9. Save the channel.
+10. Enter a platform chat ID and send the built-in test message.
+11. Send a real inbound text message and inspect its run.
 
 CaberOS permits one configuration for the same platform and agent combination. Use a different agent or remove the existing configuration before creating another identical binding.
 
@@ -70,9 +71,25 @@ The configured channel card shows a URL in this form:
 https://your-host/api/channels/{platform}/webhook?agent_id={agent_id}
 ```
 
-The webhook route itself is unauthenticated because external platforms cannot use the CaberOS operator session. Configure a webhook secret so CaberOS can authenticate inbound requests through the platform header or query parameter.
+The webhook route itself is unauthenticated because external platforms cannot use the CaberOS operator session. Configure a webhook secret so CaberOS can authenticate inbound requests through the platform signature, a supported secret header, or a secret query parameter.
 
 Do not expose the rest of the local gateway directly to the internet. Put a narrowly configured reverse proxy or tunnel in front of the webhook route and apply network controls appropriate to your deployment.
+
+## Delivery, restart, and loss boundaries
+
+For supported inbound work, CaberOS commits a bounded admission record before downloading media or starting the agent. Platform retries and overlapping subscriptions collapse onto the same deduplication key. Accepted work then drains in local acceptance order per conversation; unrelated conversations may proceed concurrently.
+
+Admission is deliberately bounded: at most 100 unprocessed messages per conversation and 1,000 accepted/processing unlinked admissions across the gateway. When a cap is full, CaberOS refuses the new admission before acknowledging a webhook or starting polling work. Polling adapters can send a short overload reply where the platform permits it, and the operator receives a deduplicated warning notification. Terminal admission tombstones are retained for 72 hours to absorb platform retries, then pruned at startup and at most once per hour while traffic continues.
+
+Restart recovery is conservative:
+
+- accepted or interrupted-but-unlinked admissions resume through the normal lane;
+- if a run row was created but the admission-link commit did not finish, recovery binds that exact event's run and finishes it without starting another run — delivery could not have begun before the missing link commit;
+- an admission already linked but not yet in reply delivery resumes delivery of that existing run outcome when the run completed, without starting another run;
+- an admission that had entered reply delivery before the restart becomes `uncertain`; CaberOS does not replay its linked agent run and does not automatically resend the possibly-delivered reply;
+- terminal failures and uncertain outcomes create operator-visible notifications instead of disappearing into logs.
+
+This is not an exactly-once guarantee. If the platform never delivers an event to CaberOS — for example the machine is off, polling never observes it, the platform does not retry a refused webhook, or the platform loses it during an outage — CaberOS cannot recover that event. Durable deduplication prevents duplicate local runs within the retention window; it does not guarantee external platform delivery or lossless platform history replay.
 
 ## Telegram
 
@@ -116,7 +133,7 @@ Discord polling through the current dashboard is not supported because it would 
 4. Configure an HTTPS webhook and secret in the OA settings.
 5. Send a supported customer-service text message.
 
-Zalo OA has no polling API in the current integration. The current public webhook route checks the configured secret supplied through a supported secret header or query parameter. Replies are delivered as plain customer-service text, so Markdown is stripped.
+Zalo OA has no polling API in the current integration. The public webhook route accepts Zalo's `X-ZEvent-Signature`, computed with the configured OA secret key over the exact raw JSON body; a matching static secret header or query parameter also remains accepted for documented manual/reverse-proxy setups. Replies are delivered as plain customer-service text, so Markdown is stripped.
 
 **Media.** `user_send_image`/`user_send_file` events stage attachments from the message payload; downloads are restricted to Zalo CDN hosts and files carrying a checksum are verified against it. Outbound files are much more limited than other platforms: Zalo OA's upload API accepts images (JPG/PNG) up to 1 MB and PDF/DOC/DOCX/CSV files up to 5 MB only — anything else fails visibly per file.
 
@@ -156,7 +173,7 @@ Use `deny` for new channels. Move to `operator` only if someone reliably monitor
 
 ## Decision replies
 
-A channel can also answer pending approvals and clarifying questions directly, without opening the dashboard. Whoever may message the bot may decide — decision authority follows the same allowed-senders policy as chat. On an open channel that means anyone who finds the bot can approve; on a restricted channel only the chats in the allow-list can.
+A channel can also answer pending approvals and clarifying questions directly, without opening the dashboard. Decision authority follows the same allowed-senders policy as chat, and the command must belong to the same conversation or thread that owns the pending decision. On an open channel that means anyone who finds the bot can approve in that conversation; on a restricted channel only the chats in the allow-list can. In a group channel this is an explicit access decision: every participant there may be able to approve or reject actions for that shared conversation. Actor identity is recorded, but CaberOS does not add per-person decision roles.
 
 When a run on that channel's session needs a decision, CaberOS posts a prompt to that chat:
 
@@ -226,7 +243,7 @@ Use webhook mode. Zalo OA is webhook-only in CaberOS.
 
 ### Webhook returns 401
 
-The configured secret and supplied `X-Webhook-Secret`, `X-Bot-Api-Secret-Token`, or `webhook_secret` query parameter do not match.
+The configured secret and supplied `X-Webhook-Secret`, `X-Bot-Api-Secret-Token`, or `webhook_secret` query parameter do not match. For Zalo OA, an invalid or missing `X-ZEvent-Signature` can also cause 401; the signature must be calculated over the exact raw request body, not a re-serialized JSON object.
 
 ### Message is ignored
 

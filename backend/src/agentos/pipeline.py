@@ -410,6 +410,15 @@ class InboundMessage:
     # e.g. "this platform can't receive photos yet". Channels deliver it
     # themselves after the access check; the pipeline never sees it.
     notice: str | None = None
+    # v0.2.10/D03 normalized channel provenance. These are additive and do
+    # not replace the legacy external_user_id route keys used by Telegram/Zalo.
+    channel_config_id: str | None = None
+    actor_id: str | None = None
+    conversation_key: str | None = None
+    event_id: str | None = None
+    # Bounded adapter-owned JSON: {chat_id, thread_id?, reply_to_message_id?,
+    # ...platform routing fields}. Never credentials or media bytes.
+    reply_address: dict[str, Any] | None = None
 
 
 # Ensure capabilities are registered
@@ -460,6 +469,9 @@ class Pipeline:
             message.new_session,
             channel=message.channel if is_channel else None,
             external_user_id=message.external_user_id if is_channel else None,
+            channel_config_id=message.channel_config_id,
+            conversation_key=message.conversation_key,
+            reply_address=message.reply_address,
         )
 
         # Commit contact/session upserts before idle-session closing — its
@@ -508,6 +520,13 @@ class Pipeline:
                 message_id=message.message_id,
                 is_test=is_test or message.is_test,
                 error=str(e),
+                channel_config_id=message.channel_config_id,
+                actor_id=message.actor_id,
+                event_id=message.event_id,
+                conversation_key=message.conversation_key,
+                reply_address=(
+                    json.dumps(message.reply_address) if message.reply_address else None
+                ),
             )
             self.db.add(run)
             await self.db.commit()
@@ -539,6 +558,11 @@ class Pipeline:
             trigger=trigger,
             message_id=message.message_id,
             is_test=is_test or message.is_test,
+            channel_config_id=message.channel_config_id,
+            actor_id=message.actor_id,
+            event_id=message.event_id,
+            conversation_key=message.conversation_key,
+            reply_address=(json.dumps(message.reply_address) if message.reply_address else None),
         )
         self.db.add(run)
         await self.db.flush()
@@ -943,6 +967,9 @@ class Pipeline:
         new_session: bool = False,
         channel: str | None = None,
         external_user_id: str | None = None,
+        channel_config_id: str | None = None,
+        conversation_key: str | None = None,
+        reply_address: dict[str, Any] | None = None,
     ) -> Session:
         """Step 5: Resume the live session or open one.
 
@@ -978,31 +1005,65 @@ class Pipeline:
                 return session
             # Fall through to auto-resume if session not found
 
-        # For external channels: find the session for this channel+chat
-        # (regardless of status — even closed sessions are reused so the
-        # conversation history stays in one place).
+        # For external channels: find the session for this conversation.
+        # New rows can match the normalized D03 conversation key. Legacy
+        # Telegram/Zalo rows predate it, so those platforms retain the
+        # channel+chat fallback byte-for-byte; thread-bearing conversations
+        # never use that fallback because it would merge distinct threads.
+        legacy_channel_route = channel in {"telegram", "zalo_bot", "zalo_oa", "discord"}
+        keyed_channel_route = bool(channel and external_user_id and conversation_key)
         if channel and external_user_id:
-            result = await self.db.execute(
-                select(Session)
-                .where(
-                    Session.agent_id == agent_id,
-                    Session.channel == channel,
-                    Session.external_user_id == external_user_id,
-                )
-                .order_by(Session.last_activity_at.desc())
-            )
-            session = result.scalars().first()
-            if session is not None:
-                # Reopen if it was closed
+            reply_json = json.dumps(reply_address) if reply_address else None
+
+            def reuse(session: Session) -> Session:
                 if session.status != "active":
                     session.status = "active"
                     session.closed = False
-                    session.last_activity_at = datetime.now(UTC)
-                    await self.db.flush()
+                session.last_activity_at = datetime.now(UTC)
+                if channel_config_id and not session.channel_config_id:
+                    session.channel_config_id = channel_config_id
+                if conversation_key and not session.conversation_key:
+                    session.conversation_key = conversation_key
+                if reply_json:
+                    session.reply_address = reply_json
                 return session
 
-        # Skip auto-resume if new_session is requested
-        if not new_session:
+            if conversation_key:
+                result = await self.db.execute(
+                    select(Session).where(
+                        Session.agent_id == agent_id,
+                        Session.channel == channel,
+                        Session.conversation_key == conversation_key,
+                    )
+                )
+                session = result.scalars().first()
+                if session is not None:
+                    reuse(session)
+                    await self.db.flush()
+                    return session
+
+            legacy_route = legacy_channel_route or not (reply_address or {}).get("thread_id")
+            if legacy_route:
+                result = await self.db.execute(
+                    select(Session)
+                    .where(
+                        Session.agent_id == agent_id,
+                        Session.channel == channel,
+                        Session.external_user_id == external_user_id,
+                    )
+                    .order_by(Session.last_activity_at.desc())
+                )
+                session = result.scalars().first()
+                if session is not None:
+                    reuse(session)
+                    await self.db.flush()
+                    return session
+
+        # Skip auto-resume if requested — and never use the contact-wide
+        # fallback for a keyed non-legacy channel conversation: on a
+        # thread-native platform that would merge distinct threads before
+        # their first keyed session exists.
+        if not new_session and not (keyed_channel_route and not legacy_channel_route):
             result = await self.db.execute(
                 select(Session)
                 .where(
@@ -1028,6 +1089,9 @@ class Pipeline:
             status="active",
             channel=channel,
             external_user_id=external_user_id,
+            channel_config_id=channel_config_id,
+            conversation_key=conversation_key,
+            reply_address=json.dumps(reply_address) if reply_address else None,
             workspace_path=str(
                 WorkspaceManager().resolve_agent_root(agent_id, cfg.workspace if cfg else "")
             ),

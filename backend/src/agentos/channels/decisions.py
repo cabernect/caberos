@@ -27,7 +27,17 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..redaction import exception_text
+
 log = logging.getLogger(__name__)
+
+
+def _exception_trace_for_channel(channel: Any, exc: BaseException) -> str:
+    redacter = getattr(channel, "_redact_exception_trace", None)
+    if redacter is not None:
+        return redacter(exc)
+    return exception_text(exc, include_traceback=True)
+
 
 _COMMAND_RE = re.compile(r"^(approve|reject|answer)\s+([0-9a-fA-F-]{4,64})\b(.*)$", re.DOTALL)
 # Self-discovery: "chatid" / "/chatid" / "myid" → reply with this chat's ID.
@@ -37,6 +47,19 @@ _COMMAND_RE = re.compile(r"^(approve|reject|answer)\s+([0-9a-fA-F-]{4,64})\b(.*)
 _ID_COMMAND_RE = re.compile(r"^/?(chatid|myid)\s*$", re.IGNORECASE)
 
 
+def _allow_list(extra_config: str | None) -> tuple[bool, set[str] | None]:
+    try:
+        extra = json.loads(extra_config or "{}")
+    except (TypeError, ValueError):
+        return False, None
+    allowed = extra.get("allowed_chat_ids")
+    if allowed is None:
+        return True, None
+    if not isinstance(allowed, list):
+        return False, None
+    return True, {str(c) for c in allowed}
+
+
 def chat_may_decide(extra_config: str | None, chat_id: str) -> bool:
     """Decision authority = the channel's inbound access policy.
 
@@ -44,16 +67,116 @@ def chat_may_decide(extra_config: str | None, chat_id: str) -> bool:
     can message the bot can also decide. A list (even empty) restricts both
     messaging and decisions to those chats.
     """
+    valid, allowed = _allow_list(extra_config)
+    if not valid:
+        return False
+    return allowed is None or chat_id in allowed
+
+
+def schedule_chat_may_deliver(platform: str, extra_config: str | None, chat_id: str) -> bool:
+    valid, allowed = _allow_list(extra_config)
+    if not valid:
+        return False
+    if platform == "slack":
+        return allowed is not None and chat_id in allowed
+    return allowed is None or chat_id in allowed
+
+
+def _parse_reply_address(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not raw:
+        return {}
     try:
-        extra = json.loads(extra_config or "{}")
+        parsed = json.loads(raw)
     except (TypeError, ValueError):
-        return False
-    allowed = extra.get("allowed_chat_ids")
-    if allowed is None:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _thread_id(reply_address: Any) -> str:
+    return str(_parse_reply_address(reply_address).get("thread_id") or "")
+
+
+def _decision_scope_matches(
+    *,
+    run: Any,
+    session: Any,
+    platform: str,
+    chat_id: str,
+    conversation_key: str | None,
+    reply_address: dict[str, Any] | None,
+) -> bool:
+    """True when a decision command belongs to the run's conversation.
+
+    Older direct service callers may omit scope entirely; production adapters
+    pass D03 metadata, and then missing run provenance falls back only to the
+    legacy same-platform/same-chat route. Thread metadata is exact whenever
+    either side carries it — a root message cannot resolve a thread prompt.
+    """
+    if conversation_key is None and reply_address is None:
         return True
-    if not isinstance(allowed, list):
+    if run is None:
         return False
-    return chat_id in {str(c) for c in allowed}
+
+    if conversation_key:
+        if run.conversation_key:
+            if str(run.conversation_key) != str(conversation_key):
+                return False
+        elif (
+            session is None
+            or session.channel != platform
+            or str(session.external_user_id or "") != str(chat_id)
+            or (session.conversation_key and str(session.conversation_key) != str(conversation_key))
+        ):
+            return False
+    elif run.conversation_key:
+        return False
+    elif (
+        session is None
+        or session.channel != platform
+        or str(session.external_user_id or "") != str(chat_id)
+    ):
+        return False
+
+    incoming_thread = _thread_id(reply_address)
+    run_reply = _parse_reply_address(getattr(run, "reply_address", None))
+    run_thread = str(run_reply.get("thread_id") or "")
+    if not run_reply:
+        run_thread = _thread_id(getattr(session, "reply_address", None))
+    if incoming_thread or run_thread:
+        return incoming_thread == run_thread
+    return True
+
+
+async def _rows_in_decision_scope(
+    db: AsyncSession,
+    rows: list[Any],
+    *,
+    platform: str,
+    chat_id: str,
+    conversation_key: str | None,
+    reply_address: dict[str, Any] | None,
+) -> list[Any]:
+    if conversation_key is None and reply_address is None:
+        return rows
+    from ..models.run import Run
+    from ..models.session import Session
+
+    scoped = []
+    for row in rows:
+        run = await db.get(Run, row.run_id)
+        session = await db.get(Session, run.session_id) if run is not None else None
+        if _decision_scope_matches(
+            run=run,
+            session=session,
+            platform=platform,
+            chat_id=chat_id,
+            conversation_key=conversation_key,
+            reply_address=reply_address,
+        ):
+            scoped.append(row)
+    return scoped
 
 
 def decision_ref(request_id: str) -> str:
@@ -153,7 +276,14 @@ async def _load_channel_config(db: AsyncSession, platform: str, agent_id: str) -
 
 
 async def try_channel_decision(
-    *, platform: str, agent_id: str, chat_id: str, text: str
+    *,
+    platform: str,
+    agent_id: str,
+    chat_id: str,
+    text: str,
+    conversation_key: str | None = None,
+    reply_address: dict[str, Any] | None = None,
+    actor_id: str | None = None,
 ) -> str | None:
     """Handle a channel message as a decision command.
 
@@ -177,13 +307,35 @@ async def try_channel_decision(
         if verb in ("approve", "reject") and rest:
             return f"Usage: {verb} <ref>"
 
-        actor = f"{platform}:{chat_id}"[:36]
+        actor_subject = str(actor_id or chat_id)
+        actor = f"{platform}:{actor_subject}"[:36]
         if verb in ("approve", "reject"):
-            return await _resolve_approval(db, agent_id, ref, verb, actor)
-        return await _resolve_elicitation(db, agent_id, ref, rest, actor)
+            return await _resolve_approval(
+                db,
+                agent_id,
+                ref,
+                verb,
+                actor,
+                platform=platform,
+                chat_id=chat_id,
+                conversation_key=conversation_key,
+                reply_address=reply_address,
+            )
+        return await _resolve_elicitation(
+            db,
+            agent_id,
+            ref,
+            rest,
+            actor,
+            platform=platform,
+            chat_id=chat_id,
+            conversation_key=conversation_key,
+            reply_address=reply_address,
+        )
 
 
 async def _deliver_reply(*, platform: str, agent_id: str, inbound: Any, text: str) -> None:
+    channel = None
     try:
         from .base import OutboundMessage
         from .registry import get_channel
@@ -196,10 +348,14 @@ async def _deliver_reply(*, platform: str, agent_id: str, inbound: Any, text: st
                     text=text,
                     chat_id=inbound.external_user_id,
                     reply_to_message_id=inbound.message_id,
+                    reply_address=getattr(inbound, "reply_address", None),
                 )
             )
-    except Exception:
-        log.debug("Channel decision reply delivery failed", exc_info=True)
+    except Exception as exc:
+        log.debug(
+            "Channel decision reply delivery failed\n%s",
+            _exception_trace_for_channel(channel, exc),
+        )
 
 
 async def maybe_reply_chat_id(*, platform: str, agent_id: str, inbound: Any) -> bool:
@@ -236,6 +392,9 @@ async def maybe_handle_decision(*, platform: str, agent_id: str, inbound: Any) -
             agent_id=agent_id,
             chat_id=inbound.external_user_id,
             text=text,
+            conversation_key=getattr(inbound, "conversation_key", None),
+            reply_address=getattr(inbound, "reply_address", None),
+            actor_id=getattr(inbound, "actor_id", None),
         )
     if reply is None:
         return False
@@ -244,7 +403,16 @@ async def maybe_handle_decision(*, platform: str, agent_id: str, inbound: Any) -
 
 
 async def _resolve_approval(
-    db: AsyncSession, agent_id: str, ref: str, verb: str, actor: str
+    db: AsyncSession,
+    agent_id: str,
+    ref: str,
+    verb: str,
+    actor: str,
+    *,
+    platform: str,
+    chat_id: str,
+    conversation_key: str | None,
+    reply_address: dict[str, Any] | None,
 ) -> str:
     from ..models.approval import ApprovalRequest
     from ..models.run import Run
@@ -263,6 +431,14 @@ async def _resolve_approval(
         )
         .scalars()
         .all()
+    )
+    rows = await _rows_in_decision_scope(
+        db,
+        list(rows),
+        platform=platform,
+        chat_id=chat_id,
+        conversation_key=conversation_key,
+        reply_address=reply_address,
     )
     if not rows:
         return f"No approval matching '{ref}'."
@@ -295,7 +471,16 @@ async def _resolve_approval(
 
 
 async def _resolve_elicitation(
-    db: AsyncSession, agent_id: str, ref: str, answer: str, actor: str
+    db: AsyncSession,
+    agent_id: str,
+    ref: str,
+    answer: str,
+    actor: str,
+    *,
+    platform: str,
+    chat_id: str,
+    conversation_key: str | None,
+    reply_address: dict[str, Any] | None,
 ) -> str:
     from ..models.elicitation import ElicitationRequest
     from ..models.run import Run
@@ -314,6 +499,14 @@ async def _resolve_elicitation(
         )
         .scalars()
         .all()
+    )
+    rows = await _rows_in_decision_scope(
+        db,
+        list(rows),
+        platform=platform,
+        chat_id=chat_id,
+        conversation_key=conversation_key,
+        reply_address=reply_address,
     )
     if not rows:
         return f"No question matching '{ref}'."
@@ -352,6 +545,7 @@ async def _resolve_elicitation(
 async def notify_pending_decision(*, run_id: str, request_id: str, kind: str) -> None:
     """Best-effort: post a pending approval/question to the session's channel
     chat when that chat is linked for decisions. Never raises."""
+    channel = None
     try:
         from ..channels.base import OutboundMessage
         from ..channels.registry import get_channel
@@ -395,12 +589,34 @@ async def notify_pending_decision(*, run_id: str, request_id: str, kind: str) ->
             channel = get_channel(session.channel, session.agent_id)
             if channel is None:
                 return
+
+            def parse_reply_address(raw: str | None) -> dict | None:
+                if not raw:
+                    return None
+                try:
+                    parsed = json.loads(raw)
+                except (TypeError, ValueError):
+                    return None
+                return parsed if isinstance(parsed, dict) else None
+
+            # The run's own inbound address wins: session provenance is the
+            # latest canonical fallback, but a prompt belongs to the message
+            # that created this run.
+            reply_address = parse_reply_address(run.reply_address) or parse_reply_address(
+                session.reply_address
+            )
             await channel.deliver(
                 OutboundMessage(
                     session_id=session.id,
                     text=text,
-                    chat_id=session.external_user_id,
+                    chat_id=str((reply_address or {}).get("chat_id") or session.external_user_id),
+                    reply_address=reply_address,
                 )
             )
-    except Exception:
-        log.debug("Channel decision notify failed for %s %s", kind, request_id, exc_info=True)
+    except Exception as exc:
+        log.debug(
+            "Channel decision notify failed for %s %s\n%s",
+            kind,
+            request_id,
+            _exception_trace_for_channel(channel, exc),
+        )

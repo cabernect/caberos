@@ -74,8 +74,9 @@ class ScheduleConfigRequest(BaseModel):
     plan_revision_id: str | None = None
     model_override: dict[str, str] | None = None
     skill: str | None = None
-    # Optional channel result delivery: {"channel_config_id", "chat_id"}.
-    # None keeps results local (dashboard + notification only).
+    # Optional channel result delivery: {"channel_config_id", "chat_id",
+    # optional bounded "reply_address" thread routing}. None keeps results
+    # local (dashboard + notification only).
     result_destination: dict | None = None
 
 

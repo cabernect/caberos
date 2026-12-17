@@ -586,10 +586,24 @@ async def lifespan(app: FastAPI):
     # background — channel startup involves network calls (webhook deletion,
     # API polls) that should not block the API from becoming available.
     from .channels import load_all_channels
+    from .channels.admission import (
+        LEASE_SWEEP_SECONDS,
+        adopt_orphaned_links,
+        prune_tombstones,
+        recover_interrupted,
+        resume_accepted_lanes,
+        resume_expired_lease_lanes,
+    )
 
     async def _load_channels():
         try:
+            # Recovery before ingress: stranded admissions reset/adopted so
+            # the first drained lanes see a clean state machine.
+            await recover_interrupted()
+            await prune_tombstones()
+            await adopt_orphaned_links()
             await load_all_channels()
+            await resume_accepted_lanes()
         except Exception:
             logging.getLogger("agentos.main").exception(
                 "Channel loading failed — some channels may be unavailable"
@@ -599,6 +613,20 @@ async def lifespan(app: FastAPI):
     channel_task.add_done_callback(
         lambda t: t.exception() if not t.cancelled() and t.exception() else None
     )
+
+    async def _admission_lease_maintenance():
+        while True:
+            await asyncio.sleep(LEASE_SWEEP_SECONDS)
+            try:
+                await resume_expired_lease_lanes()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logging.getLogger("agentos.main").exception(
+                    "Channel admission lease maintenance failed"
+                )
+
+    admission_lease_task = asyncio.create_task(_admission_lease_maintenance())
 
     # W11 catalog worker — polls the auto-refresh toggle (60s tick), never
     # blocks on network. Schedules configured-provider discovery in the
@@ -649,7 +677,8 @@ async def lifespan(app: FastAPI):
     # Shutdown: stop the scheduler
     await scheduler_service.stop_scheduler()
 
-    # Shutdown: cancel the sweeper
+    # Shutdown: cancel admission lease maintenance and the session sweeper
+    admission_lease_task.cancel()
     if _sweeper_task:
         _sweeper_task.cancel()
 

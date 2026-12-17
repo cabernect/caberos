@@ -37,6 +37,12 @@ class Run(Base, IdMixin):
     # Execution provenance — the workspace root this run actually used
     # (copied from the session pin at start). NULL on legacy rows.
     workspace_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # v0.2.10 D03 inbound channel provenance. NULL for dashboard/legacy rows.
+    channel_config_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    actor_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    event_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    conversation_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    reply_address: Mapped[str | None] = mapped_column(Text, nullable=True)  # bounded JSON
 
 
 class Message(Base, IdMixin):
