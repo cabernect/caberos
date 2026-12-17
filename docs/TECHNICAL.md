@@ -153,8 +153,8 @@ pruned.
 
 One drain lane per `conversation_key` claims accepted rows in acceptance order
 with a 300-second owner lease, revalidates the admission's exact owning
-`ChannelConfig`, enabled state, registry ownership and current chat allow-list,
-then materializes media inside the lane, starts the run, and commits
+`ChannelConfig`, enabled state, registry ownership and current platform-verified
+chat access, then materializes media inside the lane, starts the run, and commits
 `run_linked` with the same owner before awaiting that run. A deleted or
 replaced connection never inherits old queued work because the recorded
 `channel_config_id` must still match the live config and registry object. After
@@ -171,8 +171,8 @@ non-`completed` linked run makes the admission `failed` rather than silently
 counting "nothing to deliver" as success. Selected-file snapshot failures and
 failed/uncertain file parts count toward the admission outcome even when the
 text part was accepted or no deliverable payload remains. Definitive delivery
-rejection is `failed`; transport/receipt ambiguity is `uncertain`. Neither state is retried
-automatically. Terminal failed/uncertain admissions emit redacted operator
+rejection is `failed`; transport/receipt ambiguity is `uncertain`. Neither state
+is retried automatically. Terminal failed/uncertain admissions emit redacted operator
 notifications, normally in the same commit as the terminal admission state;
 notification failure never rolls the state back into a retry.
 
@@ -190,6 +190,35 @@ preserving acceptance order across old linked results and newer queued work.
 This is a local durability/order boundary, not exactly-once external delivery:
 events the platform never delivered are outside the replay guarantee.
 
+### Discord Gateway (v0.2.10/W3)
+
+Discord normal-message ingress is Gateway-only. The adapter discovers
+`/gateway/bot`, connects with the minimum guild-message/direct-message/
+message-content intents, tracks sequence numbers, heartbeats/ACKs, READY and
+resume state, resumes after server reconnects where possible, clears invalid
+non-resumable sessions, and treats revoked tokens/sharding/intent close codes
+as actionable fatal lifecycle errors. Discord exempts app-authored messages,
+DMs with the app, app mentions and some replies from Message Content intent;
+CaberOS still requests the intent because ordinary guild-channel text is in
+scope. Backoff is capped and jittered; Discord 429 responses receive at most
+one explicit `Retry-After`-bounded retry because the request was definitely
+rejected. Legacy webhook/interactions configs are
+not silently reported connected: they show an unsupported migration error.
+
+Real `op=0/t=MESSAGE_CREATE` dispatches are the supported input shape. The
+adapter drops own/bot/webhook-authored messages, non-default/non-user-reply
+message types, edits/deletes and other events before access checks. Restricted
+thread access is fail-closed and uses the immutable parent returned by
+`GET /channels/{thread_id}`; a claimed parent in event data is never trusted.
+That same verifier is used at ingress, decision resolution and admission
+revalidation before deferred CDN download or dispatch. Discord conversation
+identity remains platform + connection + guild/DM scope + actual channel or
+thread id, so threads are isolated without moving legacy Telegram/Zalo keys.
+Outbound text/file payloads suppress all mention parsing, preserve the source
+message reference on the first part and post files to the actual thread/channel
+destination. HTTP 4xx send failures are definitive failed parts; network or
+ambiguous transport failures remain uncertain.
+
 ### Channel decision replies (v0.2.8)
 
 `channels/decisions.py` intercepts inbound text on every adapter path
@@ -199,9 +228,9 @@ model dispatch: `approve|reject|answer <ref>` commands resolve pending
 `resolve_approval`/`resolve_elicitation` pending-only updates, waiter
 registries and `retry_locked_transaction` as the dashboard API — first valid
 response wins across surfaces. Authority follows the channel's inbound
-access policy (`chat_may_decide` mirrors `chat_allowed`): an open channel
-decides for anyone who can message the bot, a restricted channel only for
-allow-listed chats. Channel approvals pass `remember=False` so they cannot
+access policy: an open channel decides for anyone who can message the bot,
+a restricted channel only for allow-listed chats or platform-verified covered
+threads. Channel approvals pass `remember=False` so they cannot
 mint session grants. Refs are the first 8 chars of the request id.
 `maybe_reply_chat_id` answers `chatid`/`myid` before the allow-list check —
 it only echoes the sender's own ID, so unlisted chats can self-discover the

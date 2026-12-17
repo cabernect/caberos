@@ -1293,6 +1293,34 @@ async def test_notify_pending_decision_uses_session_reply_address(db, env):
 
 
 @pytest.mark.asyncio
+async def test_notify_pending_decision_uses_platform_thread_verifier(db, env, monkeypatch):
+    from agentos.channels.decisions import notify_pending_decision
+
+    cfg = await db.get(ChannelConfig, "chan-1")
+    cfg.extra_config = json.dumps({"allowed_chat_ids": ["parent-1"]})
+    await _seed_run(db, session_channel=PLATFORM)
+
+    async def verifier(chat_id, allowed):
+        return chat_id == CHAT and "parent-1" in allowed
+
+    monkeypatch.setattr(env, "chat_allowed_verified", verifier)
+    approval = ApprovalRequest(
+        id=str(uuid.uuid4()),
+        run_id="r1",
+        call_id="call-thread-verified",
+        capability_name="terminal",
+        args="{}",
+        status="pending",
+    )
+    db.add(approval)
+    await db.commit()
+
+    await notify_pending_decision(run_id="r1", request_id=approval.id, kind="approval")
+
+    assert len(env.delivered) == 1
+
+
+@pytest.mark.asyncio
 async def test_notify_pending_decision_skips_undecidable_chat(db, env):
     from agentos.channels.decisions import notify_pending_decision
 

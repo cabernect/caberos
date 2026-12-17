@@ -1,6 +1,9 @@
 # W3 - Discord Gateway
 
-Status: planned. Depends on W2; D03-D06. Owns A11-A13.
+Status: in progress on `feat/channels-w2`. W3.1-W3.6 are implemented in the
+uncommitted working tree; W3.7 live operator-authorized validation remains open.
+Depends on W2; D03-D06. Owns A11-A13.
+Progress evidence: `test_result/2026-12-17-w3-progress.md`.
 
 ## Supported First Slice
 
@@ -11,27 +14,27 @@ slash-command registration or Interactions Endpoint support is required.
 
 ## Tasks
 
-- [ ] W3.1 Implement the selected async Gateway client: discovery/connection,
+- [x] W3.1 Implement the selected async Gateway client: discovery/connection,
   HELLO, heartbeat/ACK health, IDENTIFY, READY, sequence tracking, RESUME,
   reconnect and INVALID_SESSION handling. Respect session-start/rate limits
   with capped backoff/jitter; avoid identify storms. Prefer SDK handling where
   audited; no sharding or multiple backend processes in the first slice.
-- [ ] W3.2 Validate bot identity and required intents/permissions. Request only
+- [x] W3.2 Validate bot identity and required intents/permissions. Request only
   needed intents; guild-wide normal text may require Message Content intent,
   while DM/mention exceptions must be documented accurately. Surface revoked
   tokens, disallowed intents and inaccessible channels as actionable errors.
-- [ ] W3.3 Normalize actual Gateway dispatch payloads through W2. Current
+- [x] W3.3 Normalize actual Gateway dispatch payloads through W2. Current
   parser fixtures use a Gateway-style `type=0` shape, while real dispatches
   use opcode/event fields; prove real event decoding, not only old fixtures.
   Drop own/bot/webhook-authored messages, edits/deletes and unsupported events.
-- [ ] W3.4 Apply allow-list and thread-parent checks before deferred CDN
+- [x] W3.4 Apply allow-list and thread-parent checks before deferred CDN
   downloads, run admission or decision resolution. Reuse two-phase attachments
   with current per-file/count/total limits and visible unsupported outcomes.
-- [ ] W3.5 Preserve reply references/native thread routing for text, approval
+- [x] W3.5 Preserve reply references/native thread routing for text, approval
   prompts and selected files. Suppress accidental mass mentions in generated
   output. Respect Discord response/rate limits; distinguish rejected requests
   from ambiguous accepted sends without blind retries.
-- [ ] W3.6 Expose Gateway configuration/status in Channels. Replace misleading
+- [x] W3.6 Expose Gateway configuration/status in Channels. Replace misleading
   "configure a webhook in the portal to receive normal messages" guidance.
   Existing Discord polling/webhook configs show unsupported/manual migration,
   never silently activate a listener.

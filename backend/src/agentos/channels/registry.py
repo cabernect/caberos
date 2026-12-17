@@ -161,9 +161,10 @@ async def _start_owned_channel(channel: Channel, config: ChannelConfig) -> None:
     try:
         await channel.start(config.mode, ownership_claim=claim)
     finally:
-        # A failed/cancelled startup must not keep a stale ownership claim
-        # that blocks a later token rotation or reload.
-        if channel.lifecycle_state != "ready":
+        # A fatal/cancelled startup must not keep a stale ownership claim that
+        # blocks a later token rotation or reload. Ready/reconnecting streaming
+        # listeners are still live owners and keep their claims.
+        if channel.lifecycle_state not in ("ready", "reconnecting"):
             await _unclaim_listener_owner(channel, registry_key)
 
 

@@ -35,7 +35,7 @@ const PLATFORMS: PlatformMeta[] = [
 
 const PLATFORM_MODES: Record<string, string[]> = {
   telegram: ["polling", "webhook"],
-  discord: ["webhook", "gateway"],
+  discord: ["gateway"],
   zalo_oa: ["webhook"],
   zalo_bot: ["polling", "webhook"],
   slack: ["socket"],
@@ -70,7 +70,7 @@ function modeNote(platform: string, mode: string, supported?: string[]): string 
     return `Legacy ${MODE_LABELS[mode] ?? mode} mode is not supported for this platform. It is shown honestly, not converted; choose a supported mode to reconnect.`;
   }
   if (mode === "gateway") {
-    return "Discord Gateway is validated as a platform mode, but the streaming listener lands in W3. The channel will show an honest connection error until then.";
+    return "Discord Gateway runs locally from this machine — no public callback URL. Enable Message Content Intent and invite the bot with channel read/send permissions.";
   }
   if (mode === "socket") {
     return "Socket Mode uses both the Slack bot token and app-level token. The listener lands in W4; until then identity is verified but no Slack messages are accepted.";
@@ -690,7 +690,7 @@ export function Channels() {
                       )}
 
                       {/* Webhook URL (only shown for webhook mode) */}
-                      {ch.mode === "webhook" && (
+                      {ch.mode === "webhook" && ch.platform !== "discord" && (
                         <div className="mt-3">
                           <label className="mb-1 block text-[11px] text-[var(--ink-3)]">Webhook URL</label>
                           <div
@@ -933,27 +933,29 @@ function EditChannelModal({
               </div>
             )}
 
-            <div>
-              <label className="mb-1 block text-[12px] text-ink-muted">Webhook Secret</label>
-              <input
-                type="password"
-                value={secret}
-                onChange={(e) => setSecret(e.target.value)}
-                disabled={clearSecret}
-                placeholder={
-                  channel.has_webhook_secret
-                    ? "•••••••• (leave blank to keep current)"
-                    : "Secret token for webhook validation"
-                }
-                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none disabled:opacity-50"
-              />
-              {channel.has_webhook_secret && (
-                <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[12px] text-ink-muted">
-                  <input type="checkbox" checked={clearSecret} onChange={(e) => setClearSecret(e.target.checked)} />
-                  Remove stored webhook secret
-                </label>
-              )}
-            </div>
+            {channel.platform !== "discord" && (
+              <div>
+                <label className="mb-1 block text-[12px] text-ink-muted">Webhook Secret</label>
+                <input
+                  type="password"
+                  value={secret}
+                  onChange={(e) => setSecret(e.target.value)}
+                  disabled={clearSecret}
+                  placeholder={
+                    channel.has_webhook_secret
+                      ? "•••••••• (leave blank to keep current)"
+                      : "Secret token for webhook validation"
+                  }
+                  className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none disabled:opacity-50"
+                />
+                {channel.has_webhook_secret && (
+                  <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[12px] text-ink-muted">
+                    <input type="checkbox" checked={clearSecret} onChange={(e) => setClearSecret(e.target.checked)} />
+                    Remove stored webhook secret
+                  </label>
+                )}
+              </div>
+            )}
 
             <div>
               <label className="mb-1 block text-[12px] text-ink-muted">Mode</label>
@@ -973,7 +975,7 @@ function EditChannelModal({
               <p className="mt-1.5 text-[11px] text-ink-faint">
                 {modeNote(channel.platform, mode, channel.supported_modes)}
               </p>
-              {mode === "webhook" && channel.webhook_url && (
+              {mode === "webhook" && channel.platform !== "discord" && channel.webhook_url && (
                 <div className="mt-2">
                   <div className="break-all rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[11px] text-ink-2">
                     {window.location.origin}{channel.webhook_url}
@@ -981,7 +983,6 @@ function EditChannelModal({
                   <p className="mt-1 text-[11px] text-ink-faint">
                     Set this as your bot's webhook URL
                     {channel.platform === "telegram" ? " via @BotFather → /setwebhook" : ""}
-                    {channel.platform === "discord" ? " in Discord Developer Portal → Webhooks" : ""}
                     {channel.platform === "zalo_oa" ? " in OA Manager → Webhook settings (HTTPS required)" : ""}
                     {channel.platform === "zalo_bot" ? " — CaberOS auto-registers on startup" : ""}
                   </p>
@@ -1141,18 +1142,20 @@ function AddChannelModal({
               </div>
             )}
 
-            <div>
-              <label className="mb-1 block text-[12px] text-ink-muted">
-                Webhook Secret (optional)
-              </label>
-              <input
-                type="password"
-                value={webhookSecret}
-                onChange={(e) => setWebhookSecret(e.target.value)}
-                placeholder="Secret token for webhook validation"
-                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
-              />
-            </div>
+            {platform !== "discord" && (
+              <div>
+                <label className="mb-1 block text-[12px] text-ink-muted">
+                  Webhook Secret (optional)
+                </label>
+                <input
+                  type="password"
+                  value={webhookSecret}
+                  onChange={(e) => setWebhookSecret(e.target.value)}
+                  placeholder="Secret token for webhook validation"
+                  className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+                />
+              </div>
+            )}
 
             {requiresExplicitAccess(platform) && (
               <div>

@@ -9,7 +9,7 @@ PLATFORM_MODES: dict[str, tuple[str, ...]] = {
     "telegram": ("polling", "webhook"),
     "zalo_bot": ("polling", "webhook"),
     "zalo_oa": ("webhook",),
-    "discord": ("webhook", "gateway"),
+    "discord": ("gateway",),
     "slack": ("socket",),
 }
 
@@ -17,7 +17,7 @@ DEFAULT_MODE = {
     "telegram": "polling",
     "zalo_bot": "polling",
     "zalo_oa": "webhook",
-    "discord": "webhook",
+    "discord": "gateway",
     "slack": "socket",
 }
 

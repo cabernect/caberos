@@ -151,9 +151,10 @@ class Channel(ABC):
         return {}
 
     async def _stop_listener(self) -> None:
-        stopper = getattr(self, "stop_polling", None)
-        if stopper is not None:
-            await stopper()
+        for name in ("stop_polling", "stop_gateway", "stop_socket"):
+            stopper = getattr(self, name, None)
+            if stopper is not None:
+                await stopper()
 
     async def start(self, mode: str, ownership_claim=None) -> None:
         """Connect this channel's ingress lifecycle.
@@ -169,6 +170,13 @@ class Channel(ABC):
                 return
             self._set_lifecycle("connecting")
             try:
+                from .modes import valid_mode
+
+                if not valid_mode(self.platform, mode):
+                    raise RuntimeError(
+                        f"{mode} mode is not supported for {self.platform}; "
+                        "edit the connection and choose a supported mode"
+                    )
                 identity = await asyncio.wait_for(self.handshake(), timeout=10)
                 self.lifecycle_identity = redact_json_with_secrets(
                     dict(identity or {}), self._secret_values()
@@ -181,10 +189,17 @@ class Channel(ABC):
                         raise RuntimeError("polling mode is not supported by this channel")
                     await starter()
                 elif mode in ("gateway", "socket"):
-                    raise RuntimeError(f"{mode} mode is not implemented for this channel")
+                    starter = getattr(self, f"start_{mode}", None)
+                    if starter is None:
+                        raise RuntimeError(f"{mode} mode is not implemented for this channel")
+                    await starter()
                 elif mode != "webhook":
                     raise RuntimeError(f"unsupported channel mode: {mode}")
-                self._set_lifecycle("ready")
+                # Streaming listeners may already have reported ready,
+                # reconnecting or a fatal error while start was awaited.
+                # Legacy webhook/polling startup still gets its ready edge here.
+                if self.lifecycle_state == "connecting":
+                    self._set_lifecycle("ready")
             except Exception as exc:
                 with contextlib.suppress(Exception):
                     await self._stop_listener()
@@ -212,7 +227,7 @@ class Channel(ABC):
 
     def lifecycle_status(self) -> dict[str, Any]:
         """Redacted operator-facing lifecycle projection."""
-        task = getattr(self, "_poll_task", None)
+        task = getattr(self, "_poll_task", None) or getattr(self, "_gateway_task", None)
         if self.lifecycle_state == "ready" and task is not None and task.done():
             error: object = "listener stopped unexpectedly"
             if not task.cancelled():
@@ -244,6 +259,15 @@ class Channel(ABC):
     def chat_allowed(self, chat_id: str) -> bool:
         """True when this chat may reach the agent under the allow-list."""
         return self.allowed_chat_ids is None or chat_id in self.allowed_chat_ids
+
+    async def chat_allowed_verified(self, chat_id: str, allowed_chat_ids: set[str] | None) -> bool:
+        """Access check after platform-specific verification.
+
+        Most platforms only support exact chat IDs. Thread-capable adapters may
+        verify immutable parent metadata before treating a thread as covered by
+        its parent's allowance.
+        """
+        return allowed_chat_ids is None or chat_id in allowed_chat_ids
 
     def _inbound_metadata(
         self,

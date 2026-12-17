@@ -559,7 +559,7 @@ async def webhook_receiver(
     ):
         return {"status": "chat_id"}
 
-    if not channel.chat_allowed(inbound.external_user_id):
+    if not await channel.chat_allowed_verified(inbound.external_user_id, channel.allowed_chat_ids):
         return {"status": "ignored", "reason": "chat not in allow list"}
 
     # Decision commands never fire on media — a caption can't authorize.
