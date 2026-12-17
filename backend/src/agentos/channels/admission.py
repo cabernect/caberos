@@ -337,28 +337,35 @@ async def admit(
     if overload_reason is None:
         async with _admission_write_lock():
             async with async_session_factory() as db:
-                backlog_count = await db.scalar(
-                    select(func.count())
-                    .select_from(ChannelAdmission)
-                    .where(
-                        ChannelAdmission.conversation_key == conversation_key,
-                        ChannelAdmission.state.in_(
-                            ["accepted", "processing", "run_linked", "delivering"]
-                        ),
-                    )
+                existing = await db.scalar(
+                    select(ChannelAdmission.id)
+                    .where(ChannelAdmission.dedup_key == dedup_key)
+                    .limit(1)
                 )
-                if (backlog_count or 0) >= PER_CONVERSATION_BACKLOG:
-                    overload_reason = f"conversation backlog cap {PER_CONVERSATION_BACKLOG}"
+                if existing is not None:
+                    outcome = (None, True)
                 else:
-                    unlinked_count = await db.scalar(
+                    active_states = ["accepted", "processing", "run_linked", "delivering"]
+                    backlog_count = await db.scalar(
                         select(func.count())
                         .select_from(ChannelAdmission)
-                        .where(ChannelAdmission.state.in_(["accepted", "processing"]))
+                        .where(
+                            ChannelAdmission.conversation_key == conversation_key,
+                            ChannelAdmission.state.in_(active_states),
+                        )
                     )
-                    if (unlinked_count or 0) >= GLOBAL_UNLINKED_CAP:
-                        overload_reason = f"global admission cap {GLOBAL_UNLINKED_CAP}"
+                    if (backlog_count or 0) >= PER_CONVERSATION_BACKLOG:
+                        overload_reason = f"conversation backlog cap {PER_CONVERSATION_BACKLOG}"
+                    else:
+                        active_count = await db.scalar(
+                            select(func.count())
+                            .select_from(ChannelAdmission)
+                            .where(ChannelAdmission.state.in_(active_states))
+                        )
+                        if (active_count or 0) >= GLOBAL_UNLINKED_CAP:
+                            overload_reason = f"global admission cap {GLOBAL_UNLINKED_CAP}"
 
-                if overload_reason is None:
+                if overload_reason is None and outcome is None:
                     row = ChannelAdmission(
                         platform=platform,
                         channel_config_id=channel_config_id,
@@ -886,6 +893,37 @@ async def _persisted_run_status(run_id: str) -> str | None:
         return await db.scalar(select(Run.status).where(Run.id == run_id).limit(1))
 
 
+async def _authorized_channel(row: ChannelAdmission, chat_id: str) -> Any | None:
+    """Current owning config + registry object, or None when authority is gone."""
+    from ..models.channel_config import ChannelConfig
+    from .registry import get_channel
+
+    if not row.channel_config_id:
+        return None
+    async with async_session_factory() as db:
+        config = await db.get(ChannelConfig, row.channel_config_id)
+        if config is None:
+            return None
+        enabled = config.enabled
+        platform = config.platform
+        agent_id = config.agent_id
+        extra_config = config.extra_config
+    if not enabled or platform != row.platform or agent_id != row.agent_id:
+        return None
+    channel = get_channel(row.platform, row.agent_id)
+    if channel is None or getattr(channel, "channel_config_id", None) != row.channel_config_id:
+        return None
+    try:
+        extra = json.loads(extra_config or "{}")
+    except (TypeError, ValueError):
+        return None
+    allowed = extra.get("allowed_chat_ids") if isinstance(extra, dict) else None
+    if allowed is not None:
+        if not isinstance(allowed, list) or chat_id not in {str(item) for item in allowed}:
+            return None
+    return channel
+
+
 async def drain_conversation(conversation_key: str) -> None:
     """Process this lane's admissions in acceptance order until empty.
 
@@ -896,7 +934,6 @@ async def drain_conversation(conversation_key: str) -> None:
     """
     from ..channel_outbound import deliver_run_reply
     from ..run_manager import get_run, start_run
-    from .registry import get_channel
 
     while True:
         row = await claim_next(conversation_key)
@@ -912,8 +949,8 @@ async def drain_conversation(conversation_key: str) -> None:
         payload = json.loads(row.payload_json or "{}")
         chat_id = payload.get("chat_id", "")
 
-        channel = get_channel(row.platform, row.agent_id)
-        if channel is None or not channel.chat_allowed(chat_id):
+        channel = await _authorized_channel(row, chat_id)
+        if channel is None:
             # D04: revoked authority kills queued work at execution time.
             await settle(
                 row.id,
@@ -940,6 +977,15 @@ async def drain_conversation(conversation_key: str) -> None:
                 if not await settle(row.id, owner, state="delivering"):
                     log.warning("admission %s lease lost before notice delivery", row.id)
                     return
+                channel = await _authorized_channel(row, chat_id)
+                if channel is None:
+                    await settle(
+                        row.id,
+                        owner,
+                        state="failed",
+                        error="channel disabled or access revoked before delivery",
+                    )
+                    continue
                 notice_delivery = await channel.deliver(
                     OutboundMessage(session_id="", text=inbound.notice or "", chat_id=chat_id)
                 )
@@ -963,6 +1009,15 @@ async def drain_conversation(conversation_key: str) -> None:
                 run_id = row.run_id
                 session_id = row.session_id
             else:
+                channel = await _authorized_channel(row, chat_id)
+                if channel is None:
+                    await settle(
+                        row.id,
+                        owner,
+                        state="failed",
+                        error="channel disabled or access revoked before execution",
+                    )
+                    continue
                 await channel.send_typing(chat_id)
                 result = await start_run(
                     agent_id=row.agent_id,
@@ -1044,6 +1099,15 @@ async def drain_conversation(conversation_key: str) -> None:
                 log.warning("admission %s lease lost before delivery — abandoning", row.id)
                 return
 
+            channel = await _authorized_channel(row, chat_id)
+            if channel is None:
+                await settle(
+                    row.id,
+                    owner,
+                    state="failed",
+                    error="channel disabled or access revoked before delivery",
+                )
+                continue
             delivery = await deliver_run_reply(
                 channel,
                 run_id=run_id,
@@ -1072,21 +1136,34 @@ async def drain_conversation(conversation_key: str) -> None:
                     state="uncertain",
                     error=f"reply sent but media notice outcome uncertain: {notice_failed}"[:400],
                 )
-            elif delivery.get("success"):
-                await settle(row.id, owner, state="completed")
-            elif delivery.get("skipped"):
-                await settle(row.id, owner, state="completed", error="nothing to deliver")
             else:
-                delivery_error = _redact_for_channel(
-                    channel, delivery.get("error") or "delivery failed"
-                )[:400]
-                part_uncertain = any(
-                    part.get("status") == "uncertain" for part in delivery.get("parts") or []
+                file_errors = delivery.get("file_errors") or {}
+                file_parts = [
+                    part for part in delivery.get("parts") or [] if part.get("kind") == "file"
+                ]
+                file_failed = bool(file_errors) or any(
+                    part.get("status") == "failed" for part in file_parts
                 )
-                if delivery.get("uncertain") or part_uncertain:
-                    await settle(row.id, owner, state="uncertain", error=delivery_error)
+                file_uncertain = any(part.get("status") == "uncertain" for part in file_parts)
+                if delivery.get("success") and not file_failed and not file_uncertain:
+                    await settle(row.id, owner, state="completed")
+                elif delivery.get("skipped") and not file_failed and not file_uncertain:
+                    await settle(row.id, owner, state="completed", error="nothing to deliver")
                 else:
-                    await settle(row.id, owner, state="failed", error=delivery_error)
+                    file_error = "; ".join(str(error) for error in file_errors.values())
+                    delivery_error = _redact_for_channel(
+                        channel,
+                        f"selected file delivery failed: {file_error}"
+                        if file_error
+                        else delivery.get("error") or "delivery failed",
+                    )[:400]
+                    part_uncertain = any(
+                        part.get("status") == "uncertain" for part in delivery.get("parts") or []
+                    )
+                    if delivery.get("uncertain") or part_uncertain:
+                        await settle(row.id, owner, state="uncertain", error=delivery_error)
+                    else:
+                        await settle(row.id, owner, state="failed", error=delivery_error)
         except Exception as exc:
             log.error(
                 "admission %s processing failed\n%s",

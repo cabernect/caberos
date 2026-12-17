@@ -1,15 +1,16 @@
 # HANDOFF - v0.2.10 W2 channel foundation
 
-Branch: `feat/channels-w2`. W2.1/W2.3-W2.8 are implemented and committed
-through `4b490db`. W2.9 is implemented and verified in the current
-uncommitted tree; committing it is the next bookkeeping step.
+Branch: `feat/channels-w2`. W2.1/W2.3-W2.9 are implemented and committed
+through `a4c15be`; PR #134 is open. PR-review admission hardening is in the
+current uncommitted tree.
 Plan spec: `docs/plans/v0.2.10/02-channel-foundation.md`.
 Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.5-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.6-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.7-progress.md`,
-`docs/plans/v0.2.10/test_result/2026-12-16-w2.8-progress.md` and
-`docs/plans/v0.2.10/test_result/2026-12-17-w2.9-progress.md`.
+`docs/plans/v0.2.10/test_result/2026-12-16-w2.8-progress.md`,
+`docs/plans/v0.2.10/test_result/2026-12-17-w2.9-progress.md` and
+`docs/plans/v0.2.10/test_result/2026-12-17-w2-pr-review-hardening.md`.
 Start a session with: "Continue v0.2.10 W2 on branch feat/channels-w2 -
 read HANDOFF.md first, use ponytail."
 Repo rule: **ask before committing or pushing**. Do not commit merely because
@@ -212,7 +213,7 @@ the tree is green.
   recovery, tombstones, visible outcomes and event loss outside platform replay
   guarantees. No exactly-once external delivery is claimed.
 
-## Done in the uncommitted W2.9 tree
+## Done in W2.9 (committed in `a4c15be`)
 
 - Telegram and Zalo Bot polling regression tests now prove ordinary updates
   enter the shared durable admission seam with stable connection/event keys.
@@ -233,6 +234,25 @@ the tree is green.
   found there.
 - English/Vietnamese channel docs and `docs/TECHNICAL.md` now describe Zalo
   OA raw-body signature verification and static-secret compatibility.
+
+## Done in the uncommitted PR-review hardening tree
+
+- Admission dedup is checked before backlog/global capacity so platform
+  replays remain ACKable duplicates even when new work would be refused.
+- The global cap counts all nonterminal admissions, including linked and
+  delivering workers, instead of freeing capacity merely because a run linked.
+- Drain execution revalidates exact `channel_config_id` ownership, current
+  enabled state, registry ownership and current chat access before execution
+  and again immediately before reply/notice dispatch. Deleted or replaced
+  connections cannot inherit queued work, and disabled/delisted channels do
+  not deliver completed runs through cached adapters.
+- Selected-file snapshot failures and failed/uncertain file parts now make
+  the admission failed/uncertain instead of completed merely because text
+  delivery succeeded.
+- Regression evidence lives in
+  `docs/plans/v0.2.10/test_result/2026-12-17-w2-pr-review-hardening.md`:
+  focused matrix **252 passed**, backend full suite **2385 passed, 4 skipped**,
+  backend lint/format pass (**411 files**).
 
 ## Verification already green for this slice
 
@@ -346,13 +366,13 @@ and a final clean navigation had zero console errors. Temporary screenshot:
 
 ## Next in order
 
-1. Inspect `git status`/`git diff`; the verified W2.9 tree is uncommitted and
-   the repo still requires asking before any commit or push.
-2. After the W2.9 commit, W2 implementation tasks are complete. Next is W3
-   Discord Gateway, but W3.7 needs live operator-authorized credentials and
-   W3.6 owns replacing misleading Discord callback guidance. Check unfinished
-   W0.6/W0.9 fixture/planning gates before relying on Slack/Discord transport
-   details.
+1. Finish and verify the uncommitted PR #134 admission hardening, then ask
+   before committing or pushing it.
+2. After the review hardening lands, W2 implementation tasks are complete.
+   Next is W3 Discord Gateway, but W3.7 needs live operator-authorized
+   credentials and W3.6 owns replacing misleading Discord callback guidance.
+   Check unfinished W0.6/W0.9 fixture/planning gates before relying on
+   Slack/Discord transport details.
 
 ## Gotchas
 

@@ -140,8 +140,11 @@ attachment metadata only — never media bytes.
 
 Admission caps are enforced in one process-local critical section so concurrent
 poll/webhook arrivals cannot both observe free capacity and exceed it together:
-100 unprocessed messages per conversation (including `run_linked`/`delivering` work) and
-1000 accepted/processing unlinked admissions globally. Overload is raised
+100 nonterminal messages per conversation and 1000 nonterminal admissions
+globally. `run_linked` and `delivering` rows count toward both caps, so linking
+a run does not free worker capacity while that worker is still active. An
+existing dedup key is acknowledged as a duplicate before either cap is applied;
+the uniqueness constraint still closes same-instant races. Overload is raised
 before ACK/work, produces the adapter-visible refusal path and writes a
 per-channel hourly deduplicated operator notification. Terminal tombstones are
 kept for 72 hours for platform retries and pruned at startup plus at most once
@@ -149,10 +152,15 @@ per hour while new traffic continues; unresolved nonterminal rows are never
 pruned.
 
 One drain lane per `conversation_key` claims accepted rows in acceptance order
-with a 300-second owner lease, revalidates current channel access, materializes
-media inside the lane, starts the run, and commits `run_linked` with the same
-owner before awaiting that run. After a completed run, the lane commits a
-`delivering` transition before any reply/file dispatch. That extra state is the
+with a 300-second owner lease, revalidates the admission's exact owning
+`ChannelConfig`, enabled state, registry ownership and current chat allow-list,
+then materializes media inside the lane, starts the run, and commits
+`run_linked` with the same owner before awaiting that run. A deleted or
+replaced connection never inherits old queued work because the recorded
+`channel_config_id` must still match the live config and registry object. After
+a completed run, the lane commits a `delivering` transition and revalidates the
+same current config/access immediately before any reply/file dispatch. That
+extra state is the
 crash-line: `run_linked` proves dispatch had not begun; `delivering` means it
 may have begun. The in-process owner task renews an expired pre-link lease
 while it is demonstrably alive; a minute maintenance pass performs that check
@@ -160,7 +168,9 @@ even while the lane is busy. If the owner is dead or absent, expired pre-link
 work returns to `accepted` and an exact pre-link run match is adopted instead
 of duplicated. A cancelled loser cannot settle the recovering owner's row. A
 non-`completed` linked run makes the admission `failed` rather than silently
-counting "nothing to deliver" as success. Definitive delivery rejection is
+counting "nothing to deliver" as success. Selected-file snapshot failures and
+failed/uncertain file parts count toward the admission outcome even when the
+text part was accepted. Definitive delivery rejection is
 `failed`; transport/receipt ambiguity is `uncertain`. Neither state is retried
 automatically. Terminal failed/uncertain admissions emit redacted operator
 notifications, normally in the same commit as the terminal admission state;

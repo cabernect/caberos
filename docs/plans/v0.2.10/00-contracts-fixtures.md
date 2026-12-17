@@ -110,9 +110,9 @@ Status: planned. Owns implementation readiness, not product acceptance.
     re-ACKing; (3) crash after run-linked — never re-run; recovery attaches
     only delivery of the existing run's outcome; (4) reply dispatch crash —
     outcome is `uncertain`, operator-visible, never blindly auto-resent.
-  - Caps: per-conversation unprocessed backlog 100, global unlinked
-    admissions 1000 — overload refuses admission BEFORE ACK with a visible
-    error path (Slack may then retry; Telegram drops are documented as
+  - Caps: per-conversation nonterminal backlog 100, global nonterminal
+    admissions/workers 1000 — overload refuses admission BEFORE ACK with a
+    visible error path (Slack may then retry; Telegram drops are documented as
     loss, not exactly-once). Lease 300s, owner = uuid per claim.
     Tombstone retention 72h covers Slack/Discord retry windows; Telegram
     duplicates beyond its own server-side window are operator-visible

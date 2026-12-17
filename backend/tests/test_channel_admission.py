@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import func, select
 
 import agentos.channels.admission as admission_module
@@ -26,8 +27,24 @@ from agentos.channels.admission import (
     settle,
 )
 from agentos.models.channel_admission import ChannelAdmission
+from agentos.models.channel_config import ChannelConfig
 from agentos.models.notification import Notification
 from agentos.models.run import Run
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def admission_default_config(db):
+    if await db.get(ChannelConfig, "cfg-1") is None:
+        db.add(
+            ChannelConfig(
+                id="cfg-1",
+                platform="telegram",
+                agent_id="agent-1",
+                encrypted_bot_token="encrypted",
+                enabled=True,
+            )
+        )
+        await db.commit()
 
 
 def _kwargs(key="conv-1", dedup="dedup-1", text="hello"):
@@ -383,9 +400,10 @@ class TestRecovery:
 
 
 class _FakeChannel:
-    def __init__(self):
+    def __init__(self, channel_config_id="cfg-1"):
         self.delivered: list[str] = []
         self.allowed = True
+        self.channel_config_id = channel_config_id
 
     def chat_allowed(self, chat_id):
         return self.allowed
@@ -669,16 +687,9 @@ class TestDrain:
 
         token = "telegram-secret-token-123456789"
         webhook_secret = "webhook-secret-123456789"
-        db.add(
-            ChannelConfig(
-                id="cfg-1",
-                platform="telegram",
-                agent_id="agent-1",
-                encrypted_bot_token=encrypt(token),
-                webhook_secret=webhook_secret,
-                enabled=True,
-            )
-        )
+        config = await db.get(ChannelConfig, "cfg-1")
+        config.encrypted_bot_token = encrypt(token)
+        config.webhook_secret = webhook_secret
         await db.commit()
 
         fake = _FakeChannel()
@@ -957,6 +968,183 @@ class TestDrain:
         assert "ended interrupted" in (fresh.error or "")
         assert "not replayed" in (fresh.error or "")
         deliver.assert_not_called()
+
+
+class TestAdmissionReviewRegressions:
+    async def test_duplicate_replay_is_ackable_when_backlog_is_full(self, db, monkeypatch):
+        monkeypatch.setattr(admission_module, "PER_CONVERSATION_BACKLOG", 1)
+        monkeypatch.setattr(admission_module, "_notify_overload", AsyncMock())
+        row, duplicate = await admit(**_kwargs())
+        assert row is not None and duplicate is False
+
+        replay, replay_duplicate = await admit(**_kwargs())
+
+        assert replay is None and replay_duplicate is True
+        with pytest.raises(AdmissionOverload):
+            await admit(**_kwargs(dedup="new-work"))
+
+    @pytest.mark.parametrize("active_state", ["run_linked", "delivering"])
+    async def test_global_cap_includes_active_linked_workers(self, db, monkeypatch, active_state):
+        monkeypatch.setattr(admission_module, "GLOBAL_UNLINKED_CAP", 1)
+        monkeypatch.setattr(admission_module, "_notify_overload", AsyncMock())
+        row, _ = await admit(**_kwargs(key="lane-a", dedup="active"))
+        claimed = await claim_next("lane-a")
+        assert claimed is not None
+        assert await settle(
+            claimed.id,
+            claimed.lease_owner,
+            state=active_state,
+            run_id="run-active",
+            session_id="s-active",
+        )
+
+        with pytest.raises(AdmissionOverload):
+            await admit(**_kwargs(key="lane-b", dedup="would-exceed"))
+
+    async def test_replacement_connection_does_not_inherit_deleted_config_work(
+        self, db, monkeypatch
+    ):
+        from agentos.channels import registry
+
+        old_config = await db.get(ChannelConfig, "cfg-1")
+        await db.delete(old_config)
+        await db.flush()
+        db.add(
+            ChannelConfig(
+                id="cfg-2",
+                platform="telegram",
+                agent_id="agent-1",
+                encrypted_bot_token="encrypted-replacement",
+                enabled=True,
+            )
+        )
+        await db.commit()
+        replacement = _FakeChannel("cfg-2")
+        monkeypatch.setitem(registry._active_channels, ("telegram", "agent-1"), replacement)
+        start = AsyncMock(return_value={"run_id": "run-replaced", "session_id": "s-replaced"})
+        monkeypatch.setattr("agentos.run_manager.start_run", start)
+
+        await admit(**_kwargs())
+        await drain_conversation("conv-1")
+
+        start.assert_not_called()
+        state, _ = (await _states(db))[0]
+        assert state == "failed"
+
+    async def test_disabled_channel_during_run_is_not_delivered(self, db, monkeypatch):
+        from agentos.channels import registry
+
+        fake = _FakeChannel()
+        monkeypatch.setitem(registry._active_channels, ("telegram", "agent-1"), fake)
+        release_run = asyncio.Event()
+
+        async def wait_for_release():
+            await release_run.wait()
+
+        class LiveContext:
+            status = "completed"
+            task = asyncio.create_task(wait_for_release())
+
+        async def fake_start_run(**kwargs):
+            await _seed_run(db, run_id="run-live", status="running")
+            return {"run_id": "run-live", "session_id": "s-live"}
+
+        deliver = AsyncMock(return_value={"success": True})
+        monkeypatch.setattr("agentos.run_manager.start_run", fake_start_run)
+        monkeypatch.setattr("agentos.run_manager.get_run", lambda rid: LiveContext())
+        monkeypatch.setattr("agentos.channel_outbound.deliver_run_reply", deliver)
+        admitted, _ = await admit(**_kwargs())
+        lane = asyncio.create_task(drain_conversation("conv-1"))
+        for _ in range(50):
+            if (await _states(db))[0][0] == "run_linked":
+                break
+            await asyncio.sleep(0.02)
+
+        config = await db.get(ChannelConfig, "cfg-1")
+        config.enabled = False
+        await db.commit()
+        registry._active_channels.pop(("telegram", "agent-1"), None)
+        release_run.set()
+        await asyncio.wait_for(lane, timeout=2)
+
+        deliver.assert_not_called()
+        state, _ = (await _states(db))[0]
+        assert state == "failed"
+        stored = await db.get(ChannelAdmission, admitted.id)
+        assert "before delivery" in (stored.error or "")
+
+    async def test_delisted_chat_during_run_is_not_delivered(self, db, monkeypatch):
+        from agentos.channels import registry
+
+        fake = _FakeChannel()
+        monkeypatch.setitem(registry._active_channels, ("telegram", "agent-1"), fake)
+        release_run = asyncio.Event()
+
+        async def wait_for_release():
+            await release_run.wait()
+
+        class LiveContext:
+            status = "completed"
+            task = asyncio.create_task(wait_for_release())
+
+        async def fake_start_run(**kwargs):
+            await _seed_run(db, run_id="run-live", status="running")
+            return {"run_id": "run-live", "session_id": "s-live"}
+
+        deliver = AsyncMock(return_value={"success": True})
+        monkeypatch.setattr("agentos.run_manager.start_run", fake_start_run)
+        monkeypatch.setattr("agentos.run_manager.get_run", lambda rid: LiveContext())
+        monkeypatch.setattr("agentos.channel_outbound.deliver_run_reply", deliver)
+        await admit(**_kwargs())
+        lane = asyncio.create_task(drain_conversation("conv-1"))
+        for _ in range(50):
+            if (await _states(db))[0][0] == "run_linked":
+                break
+            await asyncio.sleep(0.02)
+
+        config = await db.get(ChannelConfig, "cfg-1")
+        config.extra_config = json.dumps({"allowed_chat_ids": []})
+        await db.commit()
+        release_run.set()
+        await asyncio.wait_for(lane, timeout=2)
+
+        deliver.assert_not_called()
+        state, _ = (await _states(db))[0]
+        assert state == "failed"
+
+    async def test_snapshot_file_failure_makes_admission_failed(self, db, monkeypatch):
+        from agentos.channels import registry
+
+        fake = _FakeChannel()
+        monkeypatch.setitem(registry._active_channels, ("telegram", "agent-1"), fake)
+
+        async def fake_start_run(**kwargs):
+            await _seed_run(db, run_id="run-file-missing")
+            return {"run_id": "run-file-missing", "session_id": "s-file"}
+
+        monkeypatch.setattr("agentos.run_manager.start_run", fake_start_run)
+        monkeypatch.setattr("agentos.run_manager.get_run", lambda rid: None)
+        monkeypatch.setattr(
+            "agentos.channel_outbound.deliver_run_reply",
+            AsyncMock(
+                return_value={
+                    "success": True,
+                    "file_errors": {"file-1": "snapshot for report.pdf is unavailable"},
+                }
+            ),
+        )
+        await admit(**_kwargs())
+        await drain_conversation("conv-1")
+
+        state, _ = (await _states(db))[0]
+        assert state == "failed"
+        row = (await db.execute(select(ChannelAdmission))).scalar_one()
+        assert "file delivery failed" in (row.error or "")
+        assert "report.pdf" in (row.error or "")
+        note = await db.scalar(
+            select(Notification).where(Notification.notification_type == "channel_admission_failed")
+        )
+        assert note is not None
 
 
 class TestPayload:

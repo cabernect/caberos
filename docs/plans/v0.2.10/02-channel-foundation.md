@@ -5,8 +5,8 @@ W2.1, W2.3 and W2.4 are implemented and verified in commit `1bf5807`;
 W2.5 is implemented and verified in commit `7d1980d`; W2.6 is implemented
 and verified in commit `a291a77`; W2.7 is implemented and verified in commit
 `df4d699`; W2.8 is implemented and verified in commit `4b490db`;
-W2.9 is implemented and verified in the current uncommitted tree. All W2
-implementation tasks are complete pending that commit.
+W2.9 is implemented and verified in commit `a4c15be`. All W2 implementation
+tasks are complete in PR #134; review hardening is in the working tree.
 Depends on W0; D03-D06. Owns A06-A10.
 Mid-implementation state lives in `HANDOFF.md` at the repo root, not here.
 Progress evidence: `test_result/2026-12-16-w2.1-w2.4-progress.md`,
