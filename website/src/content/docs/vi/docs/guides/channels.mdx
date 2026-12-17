@@ -59,6 +59,22 @@ https://your-host/api/channels/{platform}/webhook?agent_id={agent_id}
 
 Webhook route không dùng operator session; hãy cấu hình secret và không expose toàn gateway ra Internet. Dùng reverse proxy hoặc tunnel hẹp và network control phù hợp.
 
+## Giới hạn delivery, restart và mất sự kiện
+
+Với inbound work được hỗ trợ, CaberOS commit một admission record có giới hạn trước khi tải media hoặc khởi động agent. Retry của platform và subscription trùng nhau được gom về cùng dedup key. Work đã accept được xử lý theo thứ tự accept nội bộ trong từng conversation; các conversation không liên quan có thể chạy đồng thời.
+
+Admission được giới hạn rõ: tối đa 100 message chưa xử lý mỗi conversation và 1.000 admission accepted/processing chưa link run trên toàn gateway. Khi đầy, CaberOS từ chối admission mới trước khi ACK webhook hoặc trước khi bắt đầu xử lý polling. Adapter polling có thể gửi reply báo quá tải nếu platform cho phép, còn operator nhận warning notification đã dedupe. Tombstone của admission terminal được giữ 72 giờ để hấp thụ retry của platform, sau đó được prune lúc startup và tối đa một lần mỗi giờ khi traffic còn tiếp tục.
+
+Recovery sau restart luôn bảo thủ:
+
+- admission đã accept hoặc bị gián đoạn nhưng chưa link run sẽ resume qua lane bình thường;
+- nếu run row đã được tạo nhưng commit link admission chưa hoàn tất, recovery bind đúng run của event đó và hoàn tất nó mà không tạo run khác — delivery không thể đã bắt đầu trước commit link còn thiếu;
+- admission đã link nhưng chưa bước vào reply delivery sẽ resume delivery outcome của run hiện có khi run đã completed, không tạo run khác;
+- admission đã bước vào reply delivery trước restart chuyển thành `uncertain`; CaberOS không replay linked agent run và không tự động gửi lại reply có thể đã được platform nhận;
+- failure terminal và outcome uncertain tạo notification mà operator nhìn thấy, thay vì chỉ biến mất trong log.
+
+Đây không phải guarantee exactly-once. Nếu platform không bao giờ deliver event tới CaberOS — ví dụ máy đang tắt, polling không quan sát được event, platform không retry webhook bị từ chối, hoặc platform mất event khi outage — CaberOS không thể khôi phục event đó. Deduplication bền giúp tránh duplicate local run trong retention window; nó không guarantee delivery của external platform hay replay toàn bộ lịch sử platform không mất dữ liệu.
+
 ## Telegram
 
 Tạo bot bằng BotFather, thêm Telegram channel, bind agent và chọn Polling cho local hoặc Webhook cho HTTPS public. Webhook cần đăng ký URL và secret với Telegram. Adapter gửi typing indicator và chia reply trên 4.096 ký tự.

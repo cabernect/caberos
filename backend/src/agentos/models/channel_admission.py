@@ -6,12 +6,13 @@ a platform acknowledgement wherever the platform retries unsupported input;
 the dedup key makes every retried duplicate a no-op.
 
 State machine:
-  accepted -> processing -> run_linked -> completed | failed | uncertain
+  accepted -> processing -> run_linked -> delivering -> completed | failed | uncertain
   accepted -> processing -> consumed_decision   (deterministic commands)
   accepted -> failed                            (rejection after commit)
 
-``uncertain`` means the run finished but the reply dispatch outcome is
-unknown — never blindly auto-resent, operator-visible instead.
+``delivering`` is entered immediately before reply dispatch. ``uncertain``
+means dispatch may have started but the outcome is unknown — never blindly
+auto-resent, operator-visible instead.
 """
 
 from sqlalchemy import Index, String, Text, UniqueConstraint

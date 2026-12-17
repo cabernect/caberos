@@ -75,6 +75,22 @@ The webhook route itself is unauthenticated because external platforms cannot us
 
 Do not expose the rest of the local gateway directly to the internet. Put a narrowly configured reverse proxy or tunnel in front of the webhook route and apply network controls appropriate to your deployment.
 
+## Delivery, restart, and loss boundaries
+
+For supported inbound work, CaberOS commits a bounded admission record before downloading media or starting the agent. Platform retries and overlapping subscriptions collapse onto the same deduplication key. Accepted work then drains in local acceptance order per conversation; unrelated conversations may proceed concurrently.
+
+Admission is deliberately bounded: at most 100 unprocessed messages per conversation and 1,000 accepted/processing unlinked admissions across the gateway. When a cap is full, CaberOS refuses the new admission before acknowledging a webhook or starting polling work. Polling adapters can send a short overload reply where the platform permits it, and the operator receives a deduplicated warning notification. Terminal admission tombstones are retained for 72 hours to absorb platform retries, then pruned at startup and at most once per hour while traffic continues.
+
+Restart recovery is conservative:
+
+- accepted or interrupted-but-unlinked admissions resume through the normal lane;
+- if a run row was created but the admission-link commit did not finish, recovery binds that exact event's run and finishes it without starting another run — delivery could not have begun before the missing link commit;
+- an admission already linked but not yet in reply delivery resumes delivery of that existing run outcome when the run completed, without starting another run;
+- an admission that had entered reply delivery before the restart becomes `uncertain`; CaberOS does not replay its linked agent run and does not automatically resend the possibly-delivered reply;
+- terminal failures and uncertain outcomes create operator-visible notifications instead of disappearing into logs.
+
+This is not an exactly-once guarantee. If the platform never delivers an event to CaberOS — for example the machine is off, polling never observes it, the platform does not retry a refused webhook, or the platform loses it during an outage — CaberOS cannot recover that event. Durable deduplication prevents duplicate local runs within the retention window; it does not guarantee external platform delivery or lossless platform history replay.
+
 ## Telegram
 
 1. Create a bot with BotFather and copy the bot token.

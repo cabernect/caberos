@@ -1,13 +1,14 @@
 # HANDOFF - v0.2.10 W2 channel foundation
 
-Branch: `feat/channels-w2`. W2.1/W2.3-W2.7 are implemented; W2.7 is the
-HEAD slice once this tree is committed (use `git log --oneline -3` for exact
-hashes). W2.8 is next.
+Branch: `feat/channels-w2`. W2.1/W2.3-W2.7 are implemented and committed
+through `df4d699`. W2.8 is implemented and fully verified in the
+current uncommitted tree; W2.9 is next.
 Plan spec: `docs/plans/v0.2.10/02-channel-foundation.md`.
 Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.5-progress.md`,
-`docs/plans/v0.2.10/test_result/2026-12-16-w2.6-progress.md` and
-`docs/plans/v0.2.10/test_result/2026-12-16-w2.7-progress.md`.
+`docs/plans/v0.2.10/test_result/2026-12-16-w2.6-progress.md`,
+`docs/plans/v0.2.10/test_result/2026-12-16-w2.7-progress.md` and
+`docs/plans/v0.2.10/test_result/2026-12-16-w2.8-progress.md`.
 Start a session with: "Continue v0.2.10 W2 on branch feat/channels-w2 -
 read HANDOFF.md first, use ponytail."
 Repo rule: **ask before committing or pushing**. Do not commit merely because
@@ -188,7 +189,35 @@ the tree is green.
 - Conversational schedule schema, operator API comments, `docs/TECHNICAL.md`
   and English/Vietnamese scheduler docs now describe these rules.
 
+## Done in the W2.8 tree
+
+- Admission cap check/insert is serialized per daemon loop; oversized payloads
+  and cap refusals are operator-visible before ACK/work.
+- Tombstones prune at startup and at most hourly while traffic continues.
+- Terminal failed/uncertain admissions create redacted operator notifications,
+  normally in the same commit as the terminal state.
+- The state machine now has a `delivering` crash-line: `run_linked` proves
+  dispatch had not begun; `delivering` means platform acceptance is uncertain.
+- Startup recovery resumes unlinked/accepted work, adopts exact pre-link runs,
+  clears dead leases on not-yet-delivering linked rows, resumes those existing
+  runs without starting another run, and marks only interrupted `delivering`
+  rows uncertain. Per-admission and aggregate recovery notifications are written.
+- A minute lease-maintenance pass renews live owners and recovers dead-owner
+  expired pre-link work without waiting for another message in that chat.
+- Drain cancellation is shielded from the linked run task. Definitive delivery
+  rejection is `failed`; transport/receipt ambiguity is `uncertain`; neither is
+  automatically retried or resent.
+- English/Vietnamese channel docs and `docs/TECHNICAL.md` document overload,
+  recovery, tombstones, visible outcomes and event loss outside platform replay
+  guarantees. No exactly-once external delivery is claimed.
+
 ## Verification already green for this slice
+
+W2.8 gates are recorded in `2026-12-16-w2.8-progress.md`: backend lint/format
+passed, the focused channel suite passed (**199 tests**), the admission suite
+passed (**45 tests**), the full backend suite passed (**2371 passed,
+4 skipped**), frontend lint/build passed, and website locale/check/build passed. No browser QA is claimed because this
+slice has no frontend UI change.
 
 W2.7 gates are recorded in `2026-12-16-w2.7-progress.md`: backend lint/format
 passed, the full backend suite passed (**2346 passed, 4 skipped**), focused
@@ -282,15 +311,15 @@ and a final clean navigation had zero console errors. Temporary screenshot:
 - Telegram/Zalo legacy conversation keys must not move in W2. Thread-native
   Slack/Discord semantics land in W3/W4 on top of the normalized key/address.
 - One backend process is assumed by D06 for now.
+- Do not treat every `run_linked` admission as uncertain: `delivering` is the
+  crash-line. Linked-but-not-delivering rows may finish only the existing run;
+  interrupted delivery is never auto-resent.
 
 ## Next in order
 
 1. Inspect `git status`/`git diff` before editing; new work builds on the
    committed W2.7 HEAD and must still ask before any commit or push.
-2. W2.8: bounded admission cleanup/overload handling and visible failure
-   outcomes; restart recovery without replaying linked runs or auto-resending
-   uncertain results; document event loss outside platform replay guarantees.
-3. W2.9: old polling/webhook paths, shutdown, token rotation, revoked access,
+2. W2.9: old polling/webhook paths, shutdown, token rotation, revoked access,
    duplicate same-bot configs and cross-agent/thread isolation. Check unfinished
    W0.6/W0.9 fixture/planning gates before relying on Slack/Discord transport
    details.

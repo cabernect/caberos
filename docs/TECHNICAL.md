@@ -68,7 +68,7 @@ All entry points converge on `run_agent()` → `Pipeline.handle_inbound()` → `
 | `artifacts/` | Format handlers — docx/xlsx/pptx spec→bytes, pdf build+inspect |
 | `browser/` | Managed Chrome-for-Testing runtime, CDP session control, profiles, domain leash |
 | `mcp/` | `client.py` (stdio/HTTP), `registry.py`, `credentials.py`, `oauth.py` |
-| `channels/` | `base.py` (Channel ABC), `registry.py`, `decisions.py` (text HITL), `media.py` (size limits), telegram/discord/zalo_oa/zalo_bot; `channel_outbound.py` (durable file snapshots + receipts) |
+| `channels/` | `base.py` (Channel ABC), `registry.py`, `admission.py` (durable bounded ingress/FIFO/recovery), `decisions.py` (text HITL), `media.py` (size limits), telegram/discord/zalo_oa/zalo_bot; `channel_outbound.py` (durable file snapshots + receipts) |
 | `sandbox/` | `seatbelt.py` (macOS), `bwrap.py` (Linux), `docker.py`, MXC (Windows), `workspace.py` (`resolve_within`) |
 | `terminal/` | Background sessions, ownership and cleanup; `resolution.py` (local backend binding), `transport.py` (`SpawnedProcess`, `TerminalTransport`, `LocalTransport`) |
 | `models/` | SQLAlchemy tables — see §4 |
@@ -128,6 +128,58 @@ membership and storage limits. Ordinary workspace files require explicit
 publication. Missing/corrupt retained bytes return 410, not a live substitute.
 Include `room-files/` and `room-avatars/`, as well as the DB, in backups.
 
+### Durable channel admission and recovery (v0.2.10)
+
+`channels/admission.py` is the supported-work ingress seam for Telegram,
+Zalo Bot and generic webhook adapters. Adapters first resolve deterministic
+`chatid`/decision/notice-only cases; ordinary work is committed as a bounded
+`ChannelAdmission` before media download, run start or webhook ACK. The dedup
+key is `platform:channel_config_id:event_identity`; a conflict is an ACKable
+duplicate, not another run. Payloads contain bounded redacted text plus remote
+attachment metadata only — never media bytes.
+
+Admission caps are enforced in one process-local critical section so concurrent
+poll/webhook arrivals cannot both observe free capacity and exceed it together:
+100 unprocessed messages per conversation (including `run_linked`/`delivering` work) and
+1000 accepted/processing unlinked admissions globally. Overload is raised
+before ACK/work, produces the adapter-visible refusal path and writes a
+per-channel hourly deduplicated operator notification. Terminal tombstones are
+kept for 72 hours for platform retries and pruned at startup plus at most once
+per hour while new traffic continues; unresolved nonterminal rows are never
+pruned.
+
+One drain lane per `conversation_key` claims accepted rows in acceptance order
+with a 300-second owner lease, revalidates current channel access, materializes
+media inside the lane, starts the run, and commits `run_linked` with the same
+owner before awaiting that run. After a completed run, the lane commits a
+`delivering` transition before any reply/file dispatch. That extra state is the
+crash-line: `run_linked` proves dispatch had not begun; `delivering` means it
+may have begun. The in-process owner task renews an expired pre-link lease
+while it is demonstrably alive; a minute maintenance pass performs that check
+even while the lane is busy. If the owner is dead or absent, expired pre-link
+work returns to `accepted` and an exact pre-link run match is adopted instead
+of duplicated. A cancelled loser cannot settle the recovering owner's row. A
+non-`completed` linked run makes the admission `failed` rather than silently
+counting "nothing to deliver" as success. Definitive delivery rejection is
+`failed`; transport/receipt ambiguity is `uncertain`. Neither state is retried
+automatically. Terminal failed/uncertain admissions emit redacted operator
+notifications, normally in the same commit as the terminal admission state;
+notification failure never rolls the state back into a retry.
+
+Startup recovery runs before ingress resumes: `processing` rows become
+`accepted`; dead-lease `run_linked` rows remain resumable because dispatch had
+not begun; and `delivering` rows become `uncertain` because the platform may
+already have accepted some or all of the reply. `adopt_orphaned_links()` then
+exact-matches an accepted row's `(event_id, conversation_key, agent_id)` to a
+durable run created in the tiny pre-link crash window. That row stays
+`accepted` with the run id populated; because the drain cannot reach delivery
+before the link commit, the resumed lane may finish that exact run without
+replaying it or risking a duplicate resend. `resume_accepted_lanes()` restarts
+lanes for accepted and not-yet-delivering linked rows after channels load,
+preserving acceptance order across old linked results and newer queued work.
+This is a local durability/order boundary, not exactly-once external delivery:
+events the platform never delivered are outside the replay guarantee.
+
 ### Channel decision replies (v0.2.8)
 
 `channels/decisions.py` intercepts inbound text on every adapter path
@@ -180,7 +232,7 @@ Tables, grouped:
   (retained bytes and provenance), `RoomMessageFile` (timeline/assignment links)
 - **Tool configuration and speech:** `ToolBinding`, `SpeechAudioCache`; dedicated search/speech services reuse encrypted `Provider` storage
 - **Scheduling:** `Schedule`, `ScheduleRevision`, `ScheduleOccurrence` (`retry_of` chains, `next_fire_at` truth)
-- **Comms/ops:** `ChannelConfig`, `Notification` (dedupe key type+entity+unread), `Operator`/`OperatorSession`, `BrowserProfile`, `WebSource` (references), `Contact`
+- **Comms/ops:** `ChannelConfig`, `ChannelAdmission` (dedupe/state/lease/payload tombstone), `ChannelOutboundFile`, `Notification` (deterministic event-id dedupe), `Operator`/`OperatorSession`, `BrowserProfile`, `WebSource` (references), `Contact`
 
 ## 5. API surface
 

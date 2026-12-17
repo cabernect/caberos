@@ -1104,7 +1104,7 @@ async def test_approval_park_persists_status_and_notification(db, agent, workspa
     import asyncio as _aio
 
     notif = None
-    for _ in range(20):
+    for _ in range(50):
         notif = (
             await db.execute(
                 select(Notification).where(

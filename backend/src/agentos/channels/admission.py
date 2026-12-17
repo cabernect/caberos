@@ -22,15 +22,16 @@ import asyncio
 import json
 import logging
 import uuid
+import weakref
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from ..db import async_session_factory
 from ..models.channel_admission import ChannelAdmission
-from ..redaction import exception_text, redact_json_with_secrets
+from ..redaction import exception_text, redact_json_with_secrets, redact_with_secrets
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +62,8 @@ PER_CONVERSATION_BACKLOG = 100
 GLOBAL_UNLINKED_CAP = 1000
 TOMBSTONE_HOURS = 72
 PAYLOAD_MAX_CHARS = 8000
+PRUNE_INTERVAL_SECONDS = 3600
+LEASE_SWEEP_SECONDS = 60
 
 
 def _bounded_json_value(value: Any, *, depth: int = 0) -> Any:
@@ -105,10 +108,206 @@ def encode_payload(payload: dict[str, Any]) -> str:
 _drain_tasks: dict[str, asyncio.Task] = {}
 # Wake events so a new admission pokes a draining lane instead of polling.
 _wake: dict[str, asyncio.Event] = {}
+# Admission cap checks and inserts are one critical section in this daemon.
+# Keying the primitive by running loop keeps pytest loop rotation from binding
+# production state to a dead loop; production uses one gateway loop.
+_admission_locks = weakref.WeakKeyDictionary()
+# Lease owner -> task currently processing it. Liveness lets a long-running
+# pre-link worker renew its lease; a dead/absent owner makes expired work
+# recoverable without waiting for process restart.
+_owner_tasks: dict[str, asyncio.Task] = {}
+_last_prune_at: datetime | None = None
+
+
+def _admission_write_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _admission_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _admission_locks[loop] = lock
+    return lock
 
 
 class AdmissionOverload(Exception):
     """Refusing admission before ACK — documented loss, never silent."""
+
+
+async def _write_operator_notification(
+    db,
+    *,
+    notification_type: str,
+    severity: str,
+    title: str,
+    message: str,
+    event_id: str,
+    agent_id: str | None = None,
+    entity_id: str | None = None,
+    entity_type: str | None = None,
+) -> None:
+    from ..notifications import create_notification
+
+    await create_notification(
+        db,
+        notification_type=notification_type,
+        severity=severity,
+        title=title,
+        message=message,
+        action_path="/channels",
+        entity_id=entity_id,
+        entity_type=entity_type,
+        agent_id=agent_id,
+        event_id=event_id,
+    )
+
+
+async def _operator_notification(
+    *,
+    notification_type: str,
+    severity: str,
+    title: str,
+    message: str,
+    event_id: str,
+    agent_id: str | None = None,
+    entity_id: str | None = None,
+    entity_type: str | None = None,
+) -> None:
+    """Best-effort operator visibility for events without an admission row."""
+    try:
+        async with async_session_factory() as db:
+            await _write_operator_notification(
+                db,
+                notification_type=notification_type,
+                severity=severity,
+                title=title,
+                message=message,
+                event_id=event_id,
+                agent_id=agent_id,
+                entity_id=entity_id,
+                entity_type=entity_type,
+            )
+            await db.commit()
+    except Exception:
+        log.exception("channel admission operator notification failed")
+
+
+async def _notify_overload(
+    *,
+    platform: str,
+    channel_config_id: str | None,
+    agent_id: str,
+    reason: str,
+) -> None:
+    # One operator alert per channel per UTC hour; the rejecting platform
+    # interaction remains the immediate user-visible path.
+    hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0).isoformat()
+    await _operator_notification(
+        notification_type="channel_admission_overload",
+        severity="warning",
+        title=f"Channel admission overloaded — {platform}",
+        message=(
+            f"A message was refused before acknowledgement because {reason}. "
+            "The platform may retry only within its own replay policy; outside "
+            "that window the event is lost rather than exactly-once."
+        ),
+        event_id=f"channel_admission_overload:{platform}:{channel_config_id or '-'}:{hour}",
+        agent_id=agent_id,
+        entity_id=channel_config_id,
+        entity_type="channel",
+    )
+
+
+async def _write_terminal_admission_notification(db, admission_id: str, state: str) -> None:
+    if state not in ("failed", "uncertain"):
+        return
+    row = await db.get(ChannelAdmission, admission_id)
+    if row is None:
+        return
+    error = row.error or "no detail recorded"
+    secrets: list[str] = []
+    if row.channel_config_id:
+        from ..models.channel_config import ChannelConfig
+        from ..secret_store import decrypt
+
+        config = await db.get(ChannelConfig, row.channel_config_id)
+        if config is not None:
+            secrets.append(config.webhook_secret or "")
+            for encrypted in (config.encrypted_bot_token, config.encrypted_app_token):
+                if encrypted:
+                    try:
+                        secrets.append(decrypt(encrypted))
+                    except Exception:
+                        pass
+    error = redact_with_secrets(error, secrets)
+    if state == "uncertain":
+        title = f"Channel reply uncertain — {row.platform}"
+        prefix = (
+            "CaberOS could not prove whether the external reply was accepted. "
+            "The linked run was not replayed and the uncertain reply was not automatically resent."
+        )
+    else:
+        title = f"Channel message failed — {row.platform}"
+        prefix = (
+            "Accepted channel work reached a terminal failure and was not automatically retried."
+        )
+    await _write_operator_notification(
+        db,
+        notification_type=f"channel_admission_{state}",
+        severity="warning" if state == "uncertain" else "error",
+        title=title,
+        message=f"{prefix} Detail: {error[:360]}",
+        event_id=f"channel_admission_{state}:{admission_id}",
+        agent_id=row.agent_id,
+        entity_id=admission_id,
+        entity_type="channel_admission",
+    )
+
+
+async def _write_restart_recovery_notification(
+    db, *, uncertain_count: int, reset_count: int
+) -> None:
+    if not uncertain_count and not reset_count:
+        return
+    parts = []
+    if reset_count:
+        parts.append(f"{reset_count} admission(s) resumed without starting another run")
+    if uncertain_count:
+        parts.append(f"{uncertain_count} linked reply outcome(s) marked uncertain")
+    await _write_operator_notification(
+        db,
+        notification_type="channel_admission_recovery",
+        severity="warning" if uncertain_count else "info",
+        title="Channel admission recovery after restart",
+        message=(
+            "; ".join(parts)
+            + ". Linked agent runs were not replayed, and uncertain external "
+            + "replies were not automatically resent."
+        ),
+        event_id=f"channel_admission_recovery:{uuid.uuid4()}",
+    )
+
+
+async def prune_due() -> bool:
+    """Prune terminal dedup tombstones at most hourly while traffic continues.
+
+    Startup pruning covers quiet installations; traffic-triggered pruning
+    bounds growth for a gateway that stays up for months. Failures are logged
+    and never make an already-committed admission look refused.
+    """
+    global _last_prune_at
+    now = datetime.now(UTC)
+    if (
+        _last_prune_at is not None
+        and (now - _last_prune_at).total_seconds() < PRUNE_INTERVAL_SECONDS
+    ):
+        return False
+    _last_prune_at = now
+    try:
+        pruned = await prune_tombstones()
+        if pruned:
+            log.info("channel admission cleanup pruned %d tombstone(s)", pruned)
+    except Exception:
+        log.exception("channel admission tombstone cleanup failed")
+    return True
 
 
 async def admit(
@@ -125,41 +324,75 @@ async def admit(
     """Commit an accepted admission. Returns (row, is_duplicate).
 
     A duplicate (same dedup_key) returns (None, True): the caller ACKs the
-    envelope and does nothing else. Overload raises before any commit.
+    envelope and does nothing else. Overload raises before any commit. The
+    process-local critical section keeps concurrent webhook/poll admissions
+    from both observing space under a cap and then exceeding it together.
     """
-    async with async_session_factory() as db:
-        backlog = await db.execute(
-            select(ChannelAdmission).where(
-                ChannelAdmission.conversation_key == conversation_key,
-                ChannelAdmission.state.in_(["accepted", "processing"]),
-            )
-        )
-        if len(backlog.scalars().all()) >= PER_CONVERSATION_BACKLOG:
-            raise AdmissionOverload(f"conversation backlog cap {PER_CONVERSATION_BACKLOG}")
-        unlinked = await db.execute(
-            select(ChannelAdmission).where(ChannelAdmission.state.in_(["accepted", "processing"]))
-        )
-        if len(unlinked.scalars().all()) >= GLOBAL_UNLINKED_CAP:
-            raise AdmissionOverload(f"global admission cap {GLOBAL_UNLINKED_CAP}")
+    overload_reason: str | None = None
+    outcome: tuple[ChannelAdmission | None, bool] | None = None
+    try:
+        encoded_payload = encode_payload(payload)
+    except AdmissionOverload as exc:
+        overload_reason = str(exc)
+    if overload_reason is None:
+        async with _admission_write_lock():
+            async with async_session_factory() as db:
+                backlog_count = await db.scalar(
+                    select(func.count())
+                    .select_from(ChannelAdmission)
+                    .where(
+                        ChannelAdmission.conversation_key == conversation_key,
+                        ChannelAdmission.state.in_(
+                            ["accepted", "processing", "run_linked", "delivering"]
+                        ),
+                    )
+                )
+                if (backlog_count or 0) >= PER_CONVERSATION_BACKLOG:
+                    overload_reason = f"conversation backlog cap {PER_CONVERSATION_BACKLOG}"
+                else:
+                    unlinked_count = await db.scalar(
+                        select(func.count())
+                        .select_from(ChannelAdmission)
+                        .where(ChannelAdmission.state.in_(["accepted", "processing"]))
+                    )
+                    if (unlinked_count or 0) >= GLOBAL_UNLINKED_CAP:
+                        overload_reason = f"global admission cap {GLOBAL_UNLINKED_CAP}"
 
-        row = ChannelAdmission(
+                if overload_reason is None:
+                    row = ChannelAdmission(
+                        platform=platform,
+                        channel_config_id=channel_config_id,
+                        agent_id=agent_id,
+                        conversation_key=conversation_key,
+                        actor_id=actor_id,
+                        event_id=event_id,
+                        dedup_key=dedup_key,
+                        state="accepted",
+                        payload_json=encoded_payload,
+                    )
+                    db.add(row)
+                    try:
+                        await db.commit()
+                    except IntegrityError:
+                        await db.rollback()
+                        outcome = (None, True)
+                    else:
+                        outcome = (row, False)
+
+    if overload_reason is not None:
+        await _notify_overload(
             platform=platform,
             channel_config_id=channel_config_id,
             agent_id=agent_id,
-            conversation_key=conversation_key,
-            actor_id=actor_id,
-            event_id=event_id,
-            dedup_key=dedup_key,
-            state="accepted",
-            payload_json=encode_payload(payload),
+            reason=overload_reason,
         )
-        db.add(row)
-        try:
-            await db.commit()
-        except IntegrityError:
-            await db.rollback()
-            return None, True
-        return row, False
+        raise AdmissionOverload(overload_reason)
+    if outcome is None:  # defensive; the branches above always set it
+        raise RuntimeError("admission critical section produced no outcome")
+    row, duplicate = outcome
+    if not duplicate:
+        await prune_due()
+    return row, duplicate
 
 
 def poke_drain(conversation_key: str, drain_factory) -> None:
@@ -192,6 +425,64 @@ def poke_drain(conversation_key: str, drain_factory) -> None:
     _drain_tasks[conversation_key] = asyncio.create_task(_lane())
 
 
+async def _recover_expired_leases(db, conversation_key: str) -> int:
+    """Recover or renew expired pre-link leases for one conversation lane.
+
+    An owner task that is still alive is authoritative proof the worker did
+    not crash, so its lease is renewed. A dead/unknown owner is safe to
+    recover. If it created a run in the crash window before linkage, exact
+    event/conversation adoption binds that run instead of starting another.
+    """
+    from ..models.run import Run
+
+    now = datetime.now(UTC)
+    rows = (
+        (
+            await db.execute(
+                select(ChannelAdmission).where(
+                    ChannelAdmission.conversation_key == conversation_key,
+                    ChannelAdmission.state == "processing",
+                    ChannelAdmission.lease_expires_at.is_not(None),
+                    ChannelAdmission.lease_expires_at <= now,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    recovered = 0
+    for row in rows:
+        owner = row.lease_owner or ""
+        owner_task = _owner_tasks.get(owner)
+        if owner_task is not None and not owner_task.done():
+            row.lease_expires_at = now + timedelta(seconds=LEASE_SECONDS)
+            continue
+
+        run = None
+        if row.event_id:
+            run = (
+                await db.execute(
+                    select(Run)
+                    .where(
+                        Run.event_id == row.event_id,
+                        Run.conversation_key == row.conversation_key,
+                        Run.agent_id == row.agent_id,
+                    )
+                    .order_by(Run.started_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+        if run is not None:
+            row.run_id = run.id
+            row.session_id = run.session_id
+        row.state = "accepted"
+        row.lease_owner = None
+        row.lease_expires_at = None
+        recovered += 1
+        log.warning("recovered expired admission lease for %s", row.id)
+    return recovered
+
+
 async def claim_next(conversation_key: str) -> ChannelAdmission | None:
     """Claim the oldest accepted admission for this lane with a lease.
 
@@ -201,22 +492,42 @@ async def claim_next(conversation_key: str) -> ChannelAdmission | None:
     owner = uuid.uuid4().hex
     lease_until = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
     async with async_session_factory() as db:
+        await _recover_expired_leases(db, conversation_key)
         row = (
             await db.execute(
                 select(ChannelAdmission)
                 .where(
                     ChannelAdmission.conversation_key == conversation_key,
-                    ChannelAdmission.state == "accepted",
+                    or_(
+                        ChannelAdmission.state == "accepted",
+                        # A restarted run-linked row has its dead lease cleared.
+                        # That state proves delivery had not begun, so this lane
+                        # may finish the already-linked run before newer work.
+                        (ChannelAdmission.state == "run_linked")
+                        & ChannelAdmission.lease_owner.is_(None),
+                    ),
                 )
                 .order_by(ChannelAdmission.created_at)
                 .limit(1)
             )
         ).scalar_one_or_none()
         if row is None:
+            # Lease recovery above may have renewed a live owner's lease even
+            # when no accepted row is claimable; that recovery must commit.
+            await db.commit()
             return None
         row.state = "processing"
         row.lease_owner = owner
         row.lease_expires_at = lease_until
+        task = asyncio.current_task()
+        if task is not None:
+            _owner_tasks[owner] = task
+
+            def _drop_owner(done: asyncio.Task, *, owner_token: str = owner) -> None:
+                if _owner_tasks.get(owner_token) is done:
+                    _owner_tasks.pop(owner_token, None)
+
+            task.add_done_callback(_drop_owner)
         await db.commit()
         return row
 
@@ -246,19 +557,33 @@ async def settle(
                 **({"error": (error or "")[:500]} if error else {}),
             )
         )
+        succeeded = result.rowcount == 1
+        if succeeded:
+            try:
+                await _write_terminal_admission_notification(db, admission_id, state)
+            except Exception:
+                # Terminal admission truth must not roll back because the
+                # operator-visible projection failed.
+                log.exception("channel admission terminal notification failed")
         await db.commit()
-        return result.rowcount == 1
+    if succeeded:
+        # Only retire liveness after the transition is durable. A failed
+        # commit must not make a still-active worker look like a dead owner.
+        _owner_tasks.pop(owner, None)
+    return succeeded
 
 
 async def lane_idle(conversation_key: str) -> bool:
-    """True when no accepted/processing work remains for the lane."""
+    """True when no nonterminal work remains for the lane."""
     async with async_session_factory() as db:
         row = (
             await db.execute(
                 select(ChannelAdmission.id)
                 .where(
                     ChannelAdmission.conversation_key == conversation_key,
-                    ChannelAdmission.state.in_(["accepted", "processing"]),
+                    ChannelAdmission.state.in_(
+                        ["accepted", "processing", "run_linked", "delivering"]
+                    ),
                 )
                 .limit(1)
             )
@@ -287,46 +612,181 @@ async def wait_for_more(conversation_key: str, seconds: float = 2.0) -> None:
 async def recover_interrupted() -> int:
     """Startup recovery for admissions stranded by a crash.
 
-    - run_linked rows: never re-run. If the run is unfinished it continues
-      nowhere (crashed with the process) — mark uncertain, operator-visible.
-    - processing rows with live leases: theoretically impossible after a
-      restart (the owner is dead) — treated as expired.
-    - processing/accepted rows: reprocess through the normal lane; the
-      drain re-claims them in order. Because execution is serialized per
-      conversation, a run created in the tiny window before the link commit
-      is adopted by re-deriving linkage from the runs table rather than
-      re-running — see adopt_orphaned_links().
+    State is precise about whether delivery could have started:
+
+    - ``processing`` rows had not reached delivery; reset them to ``accepted``.
+    - ``run_linked`` rows had a linked run but had not entered reply dispatch;
+      clear their dead leases and leave them resumable so recovery can finish
+      that exact run without starting another one.
+    - ``delivering`` rows may have dispatched some or all of the external reply;
+      mark them ``uncertain`` and never blind-resend them.
     """
     async with async_session_factory() as db:
+        delivering_ids = list(
+            (
+                await db.execute(
+                    select(ChannelAdmission.id).where(ChannelAdmission.state == "delivering")
+                )
+            )
+            .scalars()
+            .all()
+        )
         uncertain = await db.execute(
             update(ChannelAdmission)
-            .where(ChannelAdmission.state == "run_linked")
-            .values(state="uncertain", error="interrupted after run linkage", lease_owner=None)
+            .where(ChannelAdmission.state == "delivering")
+            .values(state="uncertain", error="interrupted during reply delivery", lease_owner=None)
         )
         reset = await db.execute(
             update(ChannelAdmission)
             .where(ChannelAdmission.state == "processing")
             .values(state="accepted", lease_owner=None, lease_expires_at=None)
         )
+        linked = await db.execute(
+            update(ChannelAdmission)
+            .where(ChannelAdmission.state == "run_linked")
+            .values(lease_owner=None, lease_expires_at=None)
+        )
+        reset_count = (reset.rowcount or 0) + (linked.rowcount or 0)
+        uncertain_count = uncertain.rowcount or 0
+        count = reset_count + uncertain_count
+        for admission_id in delivering_ids:
+            try:
+                # The aggregate restart summary says recovery happened; the
+                # per-admission row is what lets the operator identify which
+                # external reply must be checked manually.
+                await _write_terminal_admission_notification(db, admission_id, "uncertain")
+            except Exception:
+                log.exception("channel admission restart uncertainty notification failed")
+        if count:
+            try:
+                await _write_restart_recovery_notification(
+                    db,
+                    uncertain_count=uncertain_count,
+                    reset_count=reset_count,
+                )
+            except Exception:
+                log.exception("channel admission recovery notification failed")
         await db.commit()
-        count = (uncertain.rowcount or 0) + (reset.rowcount or 0)
         if count:
             log.warning(
-                "channel admission recovery: %d reset to accepted, %d uncertain",
-                reset.rowcount or 0,
-                uncertain.rowcount or 0,
+                "channel admission recovery: %d reset/resumable, %d uncertain",
+                reset_count,
+                uncertain_count,
             )
-        return count
+    return count
 
 
 async def adopt_orphaned_links() -> int:
-    """Adopt runs created in the crash window between run start and link
-    commit. Serialized execution means at most one processing admission per
-    conversation, so a run started for that conversation after the admission
-    was claimed is unambiguously its run."""
-    # Implemented in W2.2 wiring — recovery path matches channel + external
-    # user + admission creation window against runs.started_at.
-    return 0
+    """Bind runs created in the crash window before the admission-link commit.
+
+    The drain cannot have started delivery before that commit, so an exact
+    event/conversation match is safe to finish through the normal lane. The
+    row intentionally stays ``accepted``; unlike a pre-crash ``run_linked``
+    row, this state proves delivery had not begun and therefore does not
+    become an automatic resend of an uncertain result.
+    """
+    from ..models.run import Run
+
+    adopted = 0
+    async with async_session_factory() as db:
+        rows = (
+            (
+                await db.execute(
+                    select(ChannelAdmission)
+                    .where(
+                        ChannelAdmission.state == "accepted",
+                        ChannelAdmission.run_id.is_(None),
+                    )
+                    .order_by(ChannelAdmission.created_at)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for row in rows:
+            if not row.event_id:
+                continue
+            run = (
+                await db.execute(
+                    select(Run)
+                    .where(
+                        Run.event_id == row.event_id,
+                        Run.conversation_key == row.conversation_key,
+                        Run.agent_id == row.agent_id,
+                    )
+                    .order_by(Run.started_at.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if run is None:
+                continue
+            row.run_id = run.id
+            row.session_id = run.session_id
+            adopted += 1
+        await db.commit()
+    if adopted:
+        log.warning("channel admission recovery adopted %d pre-link run(s)", adopted)
+    return adopted
+
+
+async def resume_expired_lease_lanes() -> int:
+    """Maintain expired pre-link leases and poke lanes with recoverable work.
+
+    The owner-task liveness check runs here, not only when a lane happens to
+    claim again: a live busy owner is renewed; a dead owner's row is exact-run
+    adopted/reset and its lane is restarted. Runtime recovery therefore does
+    not depend on another message arriving in the same chat.
+    """
+    now = datetime.now(UTC)
+    async with async_session_factory() as db:
+        keys = (
+            (
+                await db.execute(
+                    select(ChannelAdmission.conversation_key)
+                    .where(
+                        ChannelAdmission.state == "processing",
+                        ChannelAdmission.lease_expires_at.is_not(None),
+                        ChannelAdmission.lease_expires_at <= now,
+                    )
+                    .distinct()
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    recovered_keys: list[str] = []
+    for key in keys:
+        async with async_session_factory() as db:
+            recovered = await _recover_expired_leases(db, key)
+            await db.commit()
+        if recovered:
+            poke_drain(key, lambda key=key: drain_conversation(key))
+            recovered_keys.append(key)
+    if recovered_keys:
+        log.warning("channel admission lease maintenance recovered %d lane(s)", len(recovered_keys))
+    return len(recovered_keys)
+
+
+async def resume_accepted_lanes() -> int:
+    """Restart drain lanes for accepted/not-yet-delivering linked admissions."""
+    async with async_session_factory() as db:
+        keys = (
+            (
+                await db.execute(
+                    select(ChannelAdmission.conversation_key)
+                    .where(ChannelAdmission.state.in_(["accepted", "run_linked"]))
+                    .distinct()
+                )
+            )
+            .scalars()
+            .all()
+        )
+    for key in keys:
+        poke_drain(key, lambda key=key: drain_conversation(key))
+    if keys:
+        log.warning("channel admission recovery resumed %d conversation lane(s)", len(keys))
+    return len(keys)
 
 
 async def prune_tombstones() -> int:
@@ -419,6 +879,13 @@ def serialize_inbound_payload(inbound: Any, secrets=()) -> dict[str, Any]:
     return redact_json_with_secrets(payload, secrets)
 
 
+async def _persisted_run_status(run_id: str) -> str | None:
+    from ..models.run import Run
+
+    async with async_session_factory() as db:
+        return await db.scalar(select(Run.status).where(Run.id == run_id).limit(1))
+
+
 async def drain_conversation(conversation_key: str) -> None:
     """Process this lane's admissions in acceptance order until empty.
 
@@ -470,30 +937,59 @@ async def drain_conversation(conversation_key: str) -> None:
                 and inbound.text.strip() in ("", "[sent an attachment]")
             )
             if notice_only:
-                await channel.deliver(
+                if not await settle(row.id, owner, state="delivering"):
+                    log.warning("admission %s lease lost before notice delivery", row.id)
+                    return
+                notice_delivery = await channel.deliver(
                     OutboundMessage(session_id="", text=inbound.notice or "", chat_id=chat_id)
                 )
-                await settle(row.id, owner, state="completed", error="media notice only")
+                if notice_delivery.get("success"):
+                    await settle(row.id, owner, state="completed", error="media notice only")
+                else:
+                    await settle(
+                        row.id,
+                        owner,
+                        state="uncertain",
+                        error=_redact_for_channel(
+                            channel, notice_delivery.get("error") or "media notice delivery failed"
+                        )[:400],
+                    )
                 continue
 
-            await channel.send_typing(chat_id)
-            result = await start_run(
-                agent_id=row.agent_id,
-                text=inbound.text,
-                user_id=chat_id,
-                channel=row.platform,
-                trigger="user_message",
-                attachments=inbound.attachments or None,
-                provenance={
-                    "channel_config_id": row.channel_config_id,
-                    "actor_id": row.actor_id,
-                    "conversation_key": row.conversation_key,
-                    "event_id": row.event_id,
-                    "reply_address": inbound.reply_address,
-                },
-            )
-            run_id = result.get("run_id")
-            session_id = result.get("session_id")
+            if row.run_id:
+                # Recovery adopted a run created before the pre-restart link
+                # commit. Delivery had not begun, so finishing that exact run
+                # is safe; starting another run would duplicate the work.
+                run_id = row.run_id
+                session_id = row.session_id
+            else:
+                await channel.send_typing(chat_id)
+                result = await start_run(
+                    agent_id=row.agent_id,
+                    text=inbound.text,
+                    user_id=chat_id,
+                    channel=row.platform,
+                    trigger="user_message",
+                    attachments=inbound.attachments or None,
+                    provenance={
+                        "channel_config_id": row.channel_config_id,
+                        "actor_id": row.actor_id,
+                        "conversation_key": row.conversation_key,
+                        "event_id": row.event_id,
+                        "reply_address": inbound.reply_address,
+                    },
+                )
+                run_id = result.get("run_id")
+                session_id = result.get("session_id")
+
+            if not run_id:
+                await settle(
+                    row.id,
+                    owner,
+                    state="failed",
+                    error="run start returned no durable run id; admission was not replayed",
+                )
+                continue
 
             # Link must commit before the run is awaited — and if the lease
             # was lost, this worker is dead: stop touching the admission.
@@ -503,43 +999,94 @@ async def drain_conversation(conversation_key: str) -> None:
                 log.warning("admission %s lease lost at linkage — abandoning", row.id)
                 return
 
-            delivery: dict[str, Any] = {"success": False, "error": "run missing"}
+            run_status: str | None = None
             if run_id:
                 ctx = get_run(run_id)
                 if ctx:
                     try:
-                        await ctx.task
+                        # Shield the run: cancelling/shutting down a delivery
+                        # lane must not cancel the linked agent run through
+                        # task-await propagation.
+                        await asyncio.shield(ctx.task)
+                    except asyncio.CancelledError:
+                        # Operator Stop cancels the run task, not this drain
+                        # lane. A lane cancellation must still propagate.
+                        current = asyncio.current_task()
+                        if current is not None and current.cancelling():
+                            raise
                     except Exception:
-                        pass  # terminal state read from the run row, not the task
-                delivery = await deliver_run_reply(
-                    channel,
-                    run_id=run_id,
-                    session_id=session_id or "",
-                    chat_id=chat_id,
-                    reply_to_message_id=inbound.message_id,
-                    reply_address=inbound.reply_address,
+                        pass  # terminal state read from the context/row, not the task
+                    run_status = ctx.status
+                else:
+                    run_status = await _persisted_run_status(run_id)
+
+            if not run_id or run_status is None:
+                await settle(
+                    row.id,
+                    owner,
+                    state="failed",
+                    error="linked run is missing; admission was not replayed",
                 )
+                continue
+            if run_status != "completed":
+                await settle(
+                    row.id,
+                    owner,
+                    state="failed",
+                    error=f"linked run ended {run_status}; admission was not replayed",
+                )
+                continue
+
+            # From this transition onward a crash is reply-dispatch ambiguity.
+            # Before it, run_linked proves delivery had not begun and restart
+            # recovery may safely finish the already-linked run's outcome.
+            if not await settle(row.id, owner, state="delivering"):
+                log.warning("admission %s lease lost before delivery — abandoning", row.id)
+                return
+
+            delivery = await deliver_run_reply(
+                channel,
+                run_id=run_id,
+                session_id=session_id or "",
+                chat_id=chat_id,
+                reply_to_message_id=inbound.message_id,
+                reply_address=inbound.reply_address,
+            )
 
             # A download-failure notice on a captioned message still gets a
             # visible reply after the agent's answer.
+            notice_failed = None
             if inbound.notice:
-                await channel.deliver(
+                notice_delivery = await channel.deliver(
                     OutboundMessage(session_id="", text=inbound.notice, chat_id=chat_id)
                 )
+                if not notice_delivery.get("success"):
+                    notice_failed = _redact_for_channel(
+                        channel, notice_delivery.get("error") or "media notice delivery failed"
+                    )[:300]
 
-            if delivery.get("success"):
-                await settle(row.id, owner, state="completed")
-            elif delivery.get("skipped"):
-                await settle(row.id, owner, state="completed", error="nothing to deliver")
-            else:
+            if notice_failed:
                 await settle(
                     row.id,
                     owner,
                     state="uncertain",
-                    error=_redact_for_channel(channel, delivery.get("error") or "delivery failed")[
-                        :400
-                    ],
+                    error=f"reply sent but media notice outcome uncertain: {notice_failed}"[:400],
                 )
+            elif delivery.get("success"):
+                await settle(row.id, owner, state="completed")
+            elif delivery.get("skipped"):
+                await settle(row.id, owner, state="completed", error="nothing to deliver")
+            else:
+                delivery_error = _redact_for_channel(
+                    channel, delivery.get("error") or "delivery failed"
+                )[:400]
+                part_uncertain = any(
+                    part.get("status") == "uncertain" for part in delivery.get("parts") or []
+                )
+                if delivery.get("uncertain") or part_uncertain:
+                    await settle(row.id, owner, state="uncertain", error=delivery_error)
+                else:
+                    await settle(row.id, owner, state="failed", error=delivery_error)
         except Exception as exc:
             log.error(
                 "admission %s processing failed\n%s",
