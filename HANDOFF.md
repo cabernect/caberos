@@ -1,13 +1,15 @@
 # HANDOFF - v0.2.10 W2 channel foundation
 
 Branch: `feat/channels-w2`. W2.1/W2.3-W2.8 are implemented and committed
-through `4b490db`; W2.9 is next.
+through `4b490db`. W2.9 is implemented and verified in the current
+uncommitted tree; committing it is the next bookkeeping step.
 Plan spec: `docs/plans/v0.2.10/02-channel-foundation.md`.
 Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.5-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.6-progress.md`,
-`docs/plans/v0.2.10/test_result/2026-12-16-w2.7-progress.md` and
-`docs/plans/v0.2.10/test_result/2026-12-16-w2.8-progress.md`.
+`docs/plans/v0.2.10/test_result/2026-12-16-w2.7-progress.md`,
+`docs/plans/v0.2.10/test_result/2026-12-16-w2.8-progress.md` and
+`docs/plans/v0.2.10/test_result/2026-12-17-w2.9-progress.md`.
 Start a session with: "Continue v0.2.10 W2 on branch feat/channels-w2 -
 read HANDOFF.md first, use ponytail."
 Repo rule: **ask before committing or pushing**. Do not commit merely because
@@ -210,13 +212,41 @@ the tree is green.
   recovery, tombstones, visible outcomes and event loss outside platform replay
   guarantees. No exactly-once external delivery is claimed.
 
+## Done in the uncommitted W2.9 tree
+
+- Telegram and Zalo Bot polling regression tests now prove ordinary updates
+  enter the shared durable admission seam with stable connection/event keys.
+- Telegram webhook regression coverage proves secret rejection, positive
+  admission before ACK, replay dedup, cross-agent config-scoped isolation,
+  overload 503 before admission, and payload secret redaction.
+- Zalo OA webhook verification now implements the platform's documented
+  raw-body SHA-256 `X-ZEvent-Signature` construction. Invalid signatures are
+  rejected; the legacy static-secret path remains accepted. A validly signed
+  event for an enabled channel whose listener is not running gets retryable
+  503 instead of a permanent-looking routing failure.
+- Shutdown regression coverage proves `stop_all_channels()` stops distinct
+  listeners and releases ownership. Token-rotation coverage now uses a real
+  credential replacement and proves the old listener stops before the rotated
+  replacement claims ownership.
+- Existing revoked-access, duplicate-listener, cross-agent and thread-scope
+  suites were audited as the W2.9 matrix; no additional behavior gaps were
+  found there.
+- English/Vietnamese channel docs and `docs/TECHNICAL.md` now describe Zalo
+  OA raw-body signature verification and static-secret compatibility.
+
 ## Verification already green for this slice
+
+W2.9 gates are recorded in `2026-12-17-w2.9-progress.md`: backend lint/format
+passed (**411 files**), the focused channel operations matrix passed
+(**245 tests**), the full backend suite passed (**2378 passed, 4 skipped**),
+and website locale/check/build passed. No frontend gate or browser QA is
+claimed because no frontend source or browser-visible UI changed.
 
 W2.8 gates are recorded in `2026-12-16-w2.8-progress.md`: backend lint/format
 passed, the focused channel suite passed (**199 tests**), the admission suite
 passed (**45 tests**), the full backend suite passed (**2371 passed,
-4 skipped**), frontend lint/build passed, and website locale/check/build passed. No browser QA is claimed because this
-slice has no frontend UI change.
+4 skipped**), frontend lint/build passed, and website locale/check/build
+passed. No browser QA is claimed because this slice has no frontend UI change.
 
 W2.7 gates are recorded in `2026-12-16-w2.7-progress.md`: backend lint/format
 passed, the full backend suite passed (**2346 passed, 4 skipped**), focused
@@ -316,10 +346,11 @@ and a final clean navigation had zero console errors. Temporary screenshot:
 
 ## Next in order
 
-1. Inspect `git status`/`git diff` before editing; new work builds on the
-   committed W2.8 HEAD and must still ask before any commit or push.
-2. W2.9: old polling/webhook paths, shutdown, token rotation, revoked access,
-   duplicate same-bot configs and cross-agent/thread isolation. Check unfinished
+1. Inspect `git status`/`git diff`; the verified W2.9 tree is uncommitted and
+   the repo still requires asking before any commit or push.
+2. After the W2.9 commit, W2 implementation tasks are complete. Next is W3
+   Discord Gateway, but W3.7 needs live operator-authorized credentials and
+   W3.6 owns replacing misleading Discord callback guidance. Check unfinished
    W0.6/W0.9 fixture/planning gates before relying on Slack/Discord transport
    details.
 

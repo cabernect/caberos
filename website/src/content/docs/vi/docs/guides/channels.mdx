@@ -99,7 +99,7 @@ Tạo application/bot trong Discord developer portal, bật message-content inte
 
 ## Zalo OA
 
-Tạo/chọn Zalo Official Account, lấy access token, thêm **Zalo OA** channel ở webhook mode, cấu hình HTTPS webhook và secret rồi gửi customer-service text. Zalo OA không có polling API; output là plain text.
+Tạo/chọn Zalo Official Account, lấy access token, thêm **Zalo OA** channel ở webhook mode, cấu hình HTTPS webhook và OA secret rồi gửi customer-service text. Zalo OA không có polling API; output là plain text. Webhook route chấp nhận `X-ZEvent-Signature` của platform, được tính bằng OA secret key trên raw JSON body nguyên vẹn; static secret header/query vẫn được chấp nhận cho cấu hình manual/reverse-proxy hiện có.
 
 **Media.** Event `user_send_image`/`user_send_file` tạo attachment từ payload message; download bị giới hạn trong Zalo CDN host và file có checksum được verify. File gửi đi bị giới hạn hơn nhiều so với platform khác: upload API của Zalo OA chỉ nhận ảnh (JPG/PNG) tới 1 MB và file PDF/DOC/DOCX/CSV tới 5 MB — loại khác fail rõ ràng theo từng file.
 
@@ -166,4 +166,4 @@ Nút **Test** nhận chat ID và gửi fixed test message qua adapter. Nó kiể
 
 ## Troubleshooting
 
-Outbound fail: kiểm tra token, chat ID, permission, TLS/network và channel enabled. Outbound được nhưng inbound không: kiểm tra gateway, competing webhook, public URL, HTTPS, agent ID và secret. Discord/Zalo OA polling không chạy vì các adapter hiện dùng webhook. Webhook 401 nghĩa secret không match. Message bị bỏ qua nếu payload không phải text hỗ trợ. Agent không dùng tool thì inspect syscall; channel không thêm capability. Reply dài bị chia là hành vi bình thường.
+Outbound fail: kiểm tra token, chat ID, permission, TLS/network và channel enabled. Outbound được nhưng inbound không: kiểm tra gateway, competing webhook, public URL, HTTPS, agent ID và secret. Discord/Zalo OA polling không chạy vì các adapter hiện dùng webhook. Webhook 401 nghĩa secret không match hoặc `X-ZEvent-Signature` của Zalo OA không đúng trên raw request body nguyên vẹn. Message bị bỏ qua nếu payload không phải text hỗ trợ. Agent không dùng tool thì inspect syscall; channel không thêm capability. Reply dài bị chia là hành vi bình thường.

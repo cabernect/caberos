@@ -485,8 +485,9 @@ async def webhook_receiver(
 
     This endpoint is public (no auth) — platforms can't authenticate.
     Security: if the channel has a webhook_secret configured, the request
-    must include it (via header or query param, depending on platform).
-    Requests without a valid secret are rejected with 401.
+    must authenticate with the platform signature where supported or the
+    configured secret (via header/query param). Unauthenticated requests are
+    rejected with 401.
     """
     # Get the channel config to check webhook secret
     result = await db.execute(
@@ -500,26 +501,45 @@ async def webhook_receiver(
     if config is None:
         raise HTTPException(404, f"No {platform} channel for agent {agent_id}")
 
-    # Verify webhook secret if configured
+    # Read the exact bytes before authentication: Zalo OA's signature covers
+    # the unchanged JSON body, so parsing/re-serializing it would verify the
+    # wrong data.
+    body = await request.body()
+
+    # Verify webhook authentication if configured. Telegram/Zalo Bot use the
+    # configured static secret header/query. Zalo OA additionally accepts its
+    # platform X-ZEvent-Signature; the static path remains for documented
+    # reverse-proxy/manual webhook setups.
     if config.webhook_secret:
         provided = (
             request.headers.get("X-Webhook-Secret")
             or request.headers.get("X-Bot-Api-Secret-Token")
             or request.query_params.get("webhook_secret")
         )
-        if not provided or not hmac.compare_digest(provided, config.webhook_secret):
+        verified = bool(provided) and hmac.compare_digest(provided, config.webhook_secret)
+        if not verified and platform == "zalo_oa":
+            from ..channels.zalo_oa import verify_zalo_oa_signature
+
+            verified = verify_zalo_oa_signature(
+                body,
+                config.webhook_secret,
+                request.headers.get("X-ZEvent-Signature") or "",
+            )
+        if not verified:
             raise HTTPException(401, "Invalid or missing webhook secret")
 
     # Get the channel instance
     channel = get_channel(platform, agent_id)
     if channel is None:
+        if config.enabled:
+            raise HTTPException(503, f"{platform} channel is configured but not running yet")
         raise HTTPException(404, f"No active {platform} channel for agent {agent_id}")
     if not channel.lifecycle_status()["ready"]:
         raise HTTPException(503, "Channel identity is not verified yet")
 
     # Parse the webhook payload
     try:
-        raw_payload = await request.json()
+        raw_payload = json.loads(body)
     except Exception:
         raise HTTPException(400, "Invalid JSON payload")
 

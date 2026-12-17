@@ -254,7 +254,7 @@ directory browsing and native picking (`api/fs.py`), tool bindings under
 settings, and persisted chunk/row inspection under knowledge. See route
 definitions for request schemas; these APIs do not widen agent capability grants.
 
-Auth (`/api/auth`): `login`, `logout`, `me`, `change-password`, `setup-credentials`. Session cookie or bearer. Webhook endpoints verify per-channel signatures (HMAC / secret-token headers).
+Auth (`/api/auth`): `login`, `logout`, `me`, `change-password`, `setup-credentials`. Session cookie or bearer. Webhook endpoints verify per-channel signatures (Zalo OA raw-body SHA-256 MAC / secret-token headers).
 
 **First-run lifecycle:** after login, `setup-credentials` lets the operator store credentials inline or skip; onboarding's credential step drops once setup completes, and its runtime checks report real Node.js/uv/Git/Chromium/sandbox status. Afterwards, Settings → General → Sign-in manages credentials, and the Product tour/hints surfaces live under their own General settings.
 

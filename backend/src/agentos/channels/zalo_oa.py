@@ -47,6 +47,7 @@ Setup:
 import base64
 import hashlib
 import hmac
+import json
 import logging
 from typing import Any
 
@@ -84,6 +85,34 @@ _UNSUPPORTED_NOTICE = (
     "I can only handle text, photos and files here — "
     "this kind of message isn't supported on Zalo OA yet."
 )
+
+
+def verify_zalo_oa_signature(body: bytes, secret: str, signature: str) -> bool:
+    """Verify Zalo OA's documented raw-body webhook signature.
+
+    The documented construction is ``sha256(appId + data + timestamp +
+    OAsecretKey)`` where ``data`` is the exact JSON request body. It is not
+    HMAC. The caller decides whether unsigned webhooks are allowed; with an
+    empty secret or missing signed fields this returns False.
+    """
+    if not secret or not signature:
+        return False
+    try:
+        raw_text = body.decode("utf-8")
+        payload = json.loads(raw_text)
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    app_id = str(payload.get("app_id") or "")
+    timestamp = str(payload.get("timestamp") or "")
+    if not app_id or not timestamp:
+        return False
+    digest = hashlib.sha256((app_id + raw_text + timestamp + secret).encode()).hexdigest()
+    received = signature.strip()
+    if received.lower().startswith("mac="):
+        received = received[4:].strip()
+    return hmac.compare_digest(digest, received)
 
 
 class ZaloOAChannel(Channel):
@@ -415,19 +444,16 @@ class ZaloOAChannel(Channel):
             return resp.json()
 
     def verify_webhook_signature(self, body: bytes, signature: str) -> bool:
-        """Verify Zalo OA webhook MAC signature.
+        """Verify Zalo OA's X-ZEvent-Signature against the exact raw body.
 
-        Zalo OA uses HMAC-SHA256 with the OA secret key to sign webhook bodies.
-        The signature is sent in the X-ZEvent-Signature header.
+        Zalo documents ``mac=sha256(appId + data + timestamp + OAsecretKey)``,
+        where ``data`` is the unchanged JSON request body. This is a plain
+        SHA-256 concatenation, not HMAC; re-serializing the payload can change
+        whitespace/order and invalidate a legitimate signature.
         """
         if not self.webhook_secret:
             return True  # No secret configured — skip verification
-        expected = hmac.new(
-            self.webhook_secret.encode(),
-            body,
-            hashlib.sha256,
-        ).hexdigest()
-        return hmac.compare_digest(expected, signature)
+        return verify_zalo_oa_signature(body, self.webhook_secret, signature)
 
 
 # Auto-register on import

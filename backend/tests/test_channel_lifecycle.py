@@ -13,6 +13,7 @@ from agentos.channels.registry import (
     register_channel_class,
     reload_channel,
     remove_channel,
+    stop_all_channels,
 )
 from agentos.models.channel_config import ChannelConfig
 from agentos.secret_store import encrypt
@@ -238,6 +239,53 @@ async def test_duplicate_verified_listener_identity_never_starts_second_listener
 
 
 @pytest.mark.asyncio
+async def test_stop_all_channels_awaits_listener_release_on_shutdown(db):
+    configs = [
+        ChannelConfig(
+            id=f"shutdown-cfg-{agent}",
+            platform=PLATFORM,
+            agent_id=agent,
+            encrypted_bot_token=encrypt(f"shutdown-token-{agent}"),
+            enabled=True,
+            mode="polling",
+        )
+        for agent in (AGENT, "other-agent")
+    ]
+    # Give the second instance a distinct verified identity: shutdown coverage
+    # is about release, while duplicate prevention is covered separately.
+    original_handshake = LifecycleFakeChannel.handshake
+    identities = iter(("bot-shutdown-1", "bot-shutdown-2"))
+
+    async def handshake(self):
+        return {"id": next(identities), "username": "fakebot"}
+
+    LifecycleFakeChannel.handshake = handshake
+    try:
+        first = await reload_channel(configs[0])
+        second = await reload_channel(configs[1])
+        assert first is not None and second is not None
+        for _ in range(50):
+            if first.lifecycle_status()["ready"] and second.lifecycle_status()["ready"]:
+                break
+            await asyncio.sleep(0.01)
+
+        assert first.lifecycle_status()["ready"] is True
+        assert second.lifecycle_status()["ready"] is True
+
+        await stop_all_channels()
+
+        assert first.listener_stopped is True
+        assert second.listener_stopped is True
+        assert first.lifecycle_status()["state"] == "disabled"
+        assert second.lifecycle_status()["state"] == "disabled"
+        assert (PLATFORM, AGENT) not in _active_channels
+        assert (PLATFORM, "other-agent") not in _active_channels
+        assert _listener_owners == {}
+    finally:
+        LifecycleFakeChannel.handshake = original_handshake
+
+
+@pytest.mark.asyncio
 async def test_failed_listener_start_releases_ownership_claim(db):
     LifecycleFakeChannel.start_error = RuntimeError("listener unavailable")
     config = ChannelConfig(
@@ -290,6 +338,9 @@ async def test_listener_ownership_is_released_for_token_rotation(db):
         await asyncio.sleep(0.01)
     assert first.lifecycle_status()["ready"] is True
 
+    # Rotating the credential must not leave the old verified identity owner
+    # registered — otherwise the replacement rejects itself as a duplicate.
+    first_config.encrypted_bot_token = encrypt("rotated-token")
     replacement = await reload_channel(first_config)
     assert replacement is not None
     for _ in range(50):
@@ -298,6 +349,8 @@ async def test_listener_ownership_is_released_for_token_rotation(db):
         await asyncio.sleep(0.01)
 
     assert replacement is not first
+    assert first.listener_stopped is True
+    assert replacement.bot_token == "rotated-token"
     assert replacement.lifecycle_status()["ready"] is True
     assert "duplicate" not in (replacement.lifecycle_status()["error"] or "")
 

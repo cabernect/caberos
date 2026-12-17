@@ -71,7 +71,7 @@ The configured channel card shows a URL in this form:
 https://your-host/api/channels/{platform}/webhook?agent_id={agent_id}
 ```
 
-The webhook route itself is unauthenticated because external platforms cannot use the CaberOS operator session. Configure a webhook secret so CaberOS can authenticate inbound requests through the platform header or query parameter.
+The webhook route itself is unauthenticated because external platforms cannot use the CaberOS operator session. Configure a webhook secret so CaberOS can authenticate inbound requests through the platform signature, a supported secret header, or a secret query parameter.
 
 Do not expose the rest of the local gateway directly to the internet. Put a narrowly configured reverse proxy or tunnel in front of the webhook route and apply network controls appropriate to your deployment.
 
@@ -133,7 +133,7 @@ Discord polling through the current dashboard is not supported because it would 
 4. Configure an HTTPS webhook and secret in the OA settings.
 5. Send a supported customer-service text message.
 
-Zalo OA has no polling API in the current integration. The current public webhook route checks the configured secret supplied through a supported secret header or query parameter. Replies are delivered as plain customer-service text, so Markdown is stripped.
+Zalo OA has no polling API in the current integration. The public webhook route accepts Zalo's `X-ZEvent-Signature`, computed with the configured OA secret key over the exact raw JSON body; a matching static secret header or query parameter also remains accepted for documented manual/reverse-proxy setups. Replies are delivered as plain customer-service text, so Markdown is stripped.
 
 **Media.** `user_send_image`/`user_send_file` events stage attachments from the message payload; downloads are restricted to Zalo CDN hosts and files carrying a checksum are verified against it. Outbound files are much more limited than other platforms: Zalo OA's upload API accepts images (JPG/PNG) up to 1 MB and PDF/DOC/DOCX/CSV files up to 5 MB only — anything else fails visibly per file.
 
@@ -243,7 +243,7 @@ Use webhook mode. Zalo OA is webhook-only in CaberOS.
 
 ### Webhook returns 401
 
-The configured secret and supplied `X-Webhook-Secret`, `X-Bot-Api-Secret-Token`, or `webhook_secret` query parameter do not match.
+The configured secret and supplied `X-Webhook-Secret`, `X-Bot-Api-Secret-Token`, or `webhook_secret` query parameter do not match. For Zalo OA, an invalid or missing `X-ZEvent-Signature` can also cause 401; the signature must be calculated over the exact raw request body, not a re-serialized JSON object.
 
 ### Message is ignored
 
