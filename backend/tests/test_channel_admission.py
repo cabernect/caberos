@@ -1113,34 +1113,48 @@ class TestAdmissionReviewRegressions:
         assert state == "failed"
 
     async def test_snapshot_file_failure_makes_admission_failed(self, db, monkeypatch):
+        from agentos.channel_outbound import register_snapshot, snapshot_path
         from agentos.channels import registry
 
         fake = _FakeChannel()
         monkeypatch.setitem(registry._active_channels, ("telegram", "agent-1"), fake)
 
         async def fake_start_run(**kwargs):
-            await _seed_run(db, run_id="run-file-missing")
-            return {"run_id": "run-file-missing", "session_id": "s-file"}
+            await _seed_run(db, run_id="run-file-only")
+            return {"run_id": "run-file-only", "session_id": "s-file"}
+
+        selection = await register_snapshot(
+            db,
+            data=b"report bytes",
+            agent_id="agent-1",
+            run_id="run-file-only",
+            session_id="s-file",
+            channel="telegram",
+            chat_id="chat-1",
+            channel_config_id="cfg-1",
+            schedule_occurrence_id=None,
+            source_path="report.pdf",
+            filename="report.pdf",
+            mime_type="application/pdf",
+            caption=None,
+        )
+        await db.commit()
+        snapshot_path(selection.id).unlink()
 
         monkeypatch.setattr("agentos.run_manager.start_run", fake_start_run)
         monkeypatch.setattr("agentos.run_manager.get_run", lambda rid: None)
-        monkeypatch.setattr(
-            "agentos.channel_outbound.deliver_run_reply",
-            AsyncMock(
-                return_value={
-                    "success": True,
-                    "file_errors": {"file-1": "snapshot for report.pdf is unavailable"},
-                }
-            ),
-        )
         await admit(**_kwargs())
         await drain_conversation("conv-1")
 
         state, _ = (await _states(db))[0]
         assert state == "failed"
-        row = (await db.execute(select(ChannelAdmission))).scalar_one()
-        assert "file delivery failed" in (row.error or "")
-        assert "report.pdf" in (row.error or "")
+        assert fake.delivered == []
+        await db.refresh(selection)
+        assert selection.status == "failed"
+        assert "unavailable" in (selection.last_error or "")
+        admission_row = (await db.execute(select(ChannelAdmission))).scalar_one()
+        assert "file delivery failed" in (admission_row.error or "")
+        assert "report.pdf" in (admission_row.error or "")
         note = await db.scalar(
             select(Notification).where(Notification.notification_type == "channel_admission_failed")
         )

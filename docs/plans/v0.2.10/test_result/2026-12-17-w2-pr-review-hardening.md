@@ -24,6 +24,11 @@ W2 implementation; it is not a release claim.
 5. Dedup-key lookup happens before capacity checks, so replaying an already
    admitted event at a full backlog remains an ACKable duplicate. The unique
    constraint remains the race-closing backstop.
+6. File-only replies whose snapshots are all unavailable no longer return
+   early as merely skipped "nothing to deliver": snapshot failure statuses are
+   committed, `file_errors` is returned, and the result is not marked skipped
+   when selection failures exist. The drain settles failed with operator
+   visibility.
 
 ## Regression evidence
 
@@ -34,13 +39,16 @@ coverage for:
 - `run_linked` and `delivering` rows counting against the global cap;
 - deleted config A not executing through replacement config B;
 - disable-during-run and delist-during-run both preventing delivery;
-- an unavailable selected-file snapshot turning a text-successful delivery
-  into terminal `failed` with operator-visible error detail.
+- an unavailable selected-file snapshot turning a file-only delivery into
+  terminal `failed` with operator-visible error detail through the real
+  `deliver_run_reply()` helper rather than a mocked delivery result.
 
 The initial red run failed the dedup, global-cap, disable/delist-during-run and
 file-outcome cases; the replacement-connection test needed a fixture transaction
 correction before it could execute cleanly. After the production fix the whole
-selection passed (**7 passed**).
+selection passed (**7 passed**). The follow-up real-helper file-only test was
+also red first (`completed` instead of `failed`) before the empty-payload
+commit/result fix.
 
 ## Gates
 
@@ -49,7 +57,7 @@ selection passed (**7 passed**).
 | Backend lint | `cd backend && uv run ruff check src/ tests/` | Pass |
 | Backend format | `cd backend && uv run ruff format --check src/ tests/` | Pass, 411 files |
 | Focused channel matrix | `cd backend && uv run pytest -q tests/test_channel_operations.py tests/test_channel_lifecycle.py tests/test_channel_admission.py tests/test_channels.py tests/test_channels_external.py tests/test_delivery_decisions.py tests/test_channel_media.py` | **252 passed** |
-| Backend full suite | `cd backend && uv run pytest -q` | **2385 passed, 4 skipped** |
+| Backend full suite | `cd backend && uv run pytest -q` | **2385 passed, 4 skipped** — rerun after the file-only snapshot follow-up |
 | Frontend lint/build | not run | Not applicable — no frontend source or UI copy changed |
 | Website build | not run | Not applicable — no website content changed |
 | Browser QA | not run | Not applicable — no browser-visible UI behavior changed |

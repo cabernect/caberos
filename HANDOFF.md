@@ -1,8 +1,8 @@
 # HANDOFF - v0.2.10 W2 channel foundation
 
-Branch: `feat/channels-w2`. W2.1/W2.3-W2.9 are implemented and committed
-through `a4c15be`; PR #134 is open. PR-review admission hardening is in the
-current uncommitted tree.
+Branch: `feat/channels-w2`. W2.1/W2.3-W2.9 are implemented, with PR-review
+hardening through `481bc4a` plus a file-only snapshot delivery follow-up.
+PR #134 is open and updated.
 Plan spec: `docs/plans/v0.2.10/02-channel-foundation.md`.
 Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.5-progress.md`,
@@ -235,7 +235,7 @@ the tree is green.
 - English/Vietnamese channel docs and `docs/TECHNICAL.md` now describe Zalo
   OA raw-body signature verification and static-secret compatibility.
 
-## Done in the uncommitted PR-review hardening tree
+## Done in PR-review hardening committed in `481bc4a`
 
 - Admission dedup is checked before backlog/global capacity so platform
   replays remain ACKable duplicates even when new work would be refused.
@@ -253,6 +253,16 @@ the tree is green.
   `docs/plans/v0.2.10/test_result/2026-12-17-w2-pr-review-hardening.md`:
   focused matrix **252 passed**, backend full suite **2385 passed, 4 skipped**,
   backend lint/format pass (**411 files**).
+
+## File-only snapshot delivery follow-up
+
+- `deliver_run_reply()` now commits failed snapshot statuses and returns
+  `file_errors` even when every selected snapshot is unavailable and no
+  deliverable text/file payload remains. The drain therefore settles the
+  admission failed with operator visibility instead of completed/"nothing to
+  deliver".
+- Regression coverage uses the real delivery helper and an actually missing
+  snapshot file, not a mocked helper result.
 
 ## Verification already green for this slice
 
@@ -366,10 +376,8 @@ and a final clean navigation had zero console errors. Temporary screenshot:
 
 ## Next in order
 
-1. Finish and verify the uncommitted PR #134 admission hardening, then ask
-   before committing or pushing it.
-2. After the review hardening lands, W2 implementation tasks are complete.
-   Next is W3 Discord Gateway, but W3.7 needs live operator-authorized
+1. W2 implementation and PR-review hardening are complete. Next is W3
+   Discord Gateway, but W3.7 needs live operator-authorized
    credentials and W3.6 owns replacing misleading Discord callback guidance.
    Check unfinished W0.6/W0.9 fixture/planning gates before relying on
    Slack/Discord transport details.

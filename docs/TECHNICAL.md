@@ -170,8 +170,8 @@ of duplicated. A cancelled loser cannot settle the recovering owner's row. A
 non-`completed` linked run makes the admission `failed` rather than silently
 counting "nothing to deliver" as success. Selected-file snapshot failures and
 failed/uncertain file parts count toward the admission outcome even when the
-text part was accepted. Definitive delivery rejection is
-`failed`; transport/receipt ambiguity is `uncertain`. Neither state is retried
+text part was accepted or no deliverable payload remains. Definitive delivery
+rejection is `failed`; transport/receipt ambiguity is `uncertain`. Neither state is retried
 automatically. Terminal failed/uncertain admissions emit redacted operator
 notifications, normally in the same commit as the terminal admission state;
 notification failure never rolls the state back into a retry.

@@ -251,7 +251,16 @@ async def deliver_run_reply(
     async with async_session_factory() as db:
         answer, files, rows, file_errors = await collect_reply_payload(db, run_id=run_id)
         if not answer and not files:
-            return {"success": False, "error": "nothing to deliver", "skipped": True}
+            await db.commit()
+            file_error = "; ".join(str(error) for error in file_errors.values())
+            result = {
+                "success": False,
+                "error": file_error or "nothing to deliver",
+                "skipped": not file_errors,
+            }
+            if file_errors:
+                result["file_errors"] = file_errors
+            return result
         address = dict(reply_address or {})
         outbound = OutboundMessage(
             session_id=session_id,
