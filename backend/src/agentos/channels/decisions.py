@@ -275,6 +275,54 @@ async def _load_channel_config(db: AsyncSession, platform: str, agent_id: str) -
     )
 
 
+async def _decision_authority(
+    *, platform: str, agent_id: str, channel_config_id: str | None = None
+) -> tuple[str, frozenset[str] | None, Any] | None:
+    """Fresh config + registry snapshot for a channel decision.
+
+    The config read uses its own session so a recheck after an awaited
+    platform lookup observes the latest committed operator state instead of a
+    transaction snapshot held by the resolution session.
+    """
+    from ..db import async_session_factory
+    from ..models.channel_config import ChannelConfig
+    from .registry import get_channel
+
+    async with async_session_factory() as db:
+        if channel_config_id:
+            cfg = await db.scalar(
+                select(ChannelConfig).where(ChannelConfig.id == channel_config_id)
+            )
+            if cfg is not None and (cfg.platform != platform or cfg.agent_id != agent_id):
+                cfg = None
+        else:
+            cfg = await _load_channel_config(db, platform, agent_id)
+        if cfg is None or not cfg.enabled:
+            return None
+        valid, allowed = _allow_list(cfg.extra_config)
+        if not valid:
+            return None
+        config_id = cfg.id
+
+    channel = get_channel(platform, agent_id)
+    if channel is None or getattr(channel, "channel_config_id", None) != config_id:
+        return None
+    return config_id, frozenset(allowed) if allowed is not None else None, channel
+
+
+def _same_decision_authority(
+    before: tuple[str, frozenset[str] | None, Any] | None,
+    after: tuple[str, frozenset[str] | None, Any] | None,
+) -> bool:
+    return (
+        before is not None
+        and after is not None
+        and before[0] == after[0]
+        and before[1] == after[1]
+        and before[2] is after[2]
+    )
+
+
 async def try_channel_decision(
     *,
     platform: str,
@@ -284,6 +332,7 @@ async def try_channel_decision(
     conversation_key: str | None = None,
     reply_address: dict[str, Any] | None = None,
     actor_id: str | None = None,
+    channel_config_id: str | None = None,
 ) -> str | None:
     """Handle a channel message as a decision command.
 
@@ -295,30 +344,38 @@ async def try_channel_decision(
     if match is None:
         return None
 
+    verb, ref, rest = match.group(1).lower(), match.group(2), match.group(3).strip()
+    authority = await _decision_authority(
+        platform=platform, agent_id=agent_id, channel_config_id=channel_config_id
+    )
+    if authority is None:
+        return "This chat cannot send decisions on this channel."
+    _config_id, allowed, channel = authority
+
+    if allowed is not None and chat_id not in allowed:
+        verifier = getattr(channel, "chat_allowed_verified", None)
+        if verifier is None or not await verifier(chat_id, allowed):
+            return "This chat cannot send decisions on this channel."
+
+    # Thread verification is awaited platform I/O. Re-read config + registry
+    # before resolving so a disable/remove during that lookup cannot authorize
+    # a stale decision.
+    latest = await _decision_authority(
+        platform=platform, agent_id=agent_id, channel_config_id=channel_config_id
+    )
+    if not _same_decision_authority(authority, latest):
+        return "This chat cannot send decisions on this channel."
+
+    if verb == "answer" and not rest:
+        return "Usage: answer <ref> <your answer>"
+    if verb in ("approve", "reject") and rest:
+        return f"Usage: {verb} <ref>"
+
     from ..db import async_session_factory
 
-    verb, ref, rest = match.group(1).lower(), match.group(2), match.group(3).strip()
+    actor_subject = str(actor_id or chat_id)
+    actor = f"{platform}:{actor_subject}"[:36]
     async with async_session_factory() as db:
-        cfg = await _load_channel_config(db, platform, agent_id)
-        if cfg is None or not cfg.enabled:
-            return "This chat cannot send decisions on this channel."
-        valid, allowed = _allow_list(cfg.extra_config)
-        if not valid:
-            return "This chat cannot send decisions on this channel."
-        if allowed is not None and chat_id not in allowed:
-            from .registry import get_channel
-
-            channel = get_channel(platform, agent_id)
-            verifier = getattr(channel, "chat_allowed_verified", None) if channel else None
-            if verifier is None or not await verifier(chat_id, allowed):
-                return "This chat cannot send decisions on this channel."
-        if verb == "answer" and not rest:
-            return "Usage: answer <ref> <your answer>"
-        if verb in ("approve", "reject") and rest:
-            return f"Usage: {verb} <ref>"
-
-        actor_subject = str(actor_id or chat_id)
-        actor = f"{platform}:{actor_subject}"[:36]
         if verb in ("approve", "reject"):
             return await _resolve_approval(
                 db,
@@ -351,7 +408,11 @@ async def _deliver_reply(*, platform: str, agent_id: str, inbound: Any, text: st
         from .registry import get_channel
 
         channel = get_channel(platform, agent_id)
-        if channel is not None:
+        expected_config_id = getattr(inbound, "channel_config_id", None)
+        if channel is not None and (
+            not expected_config_id
+            or getattr(channel, "channel_config_id", None) == expected_config_id
+        ):
             await channel.deliver(
                 OutboundMessage(
                     session_id=inbound.session_id or "",
@@ -405,6 +466,7 @@ async def maybe_handle_decision(*, platform: str, agent_id: str, inbound: Any) -
             conversation_key=getattr(inbound, "conversation_key", None),
             reply_address=getattr(inbound, "reply_address", None),
             actor_id=getattr(inbound, "actor_id", None),
+            channel_config_id=getattr(inbound, "channel_config_id", None),
         )
     if reply is None:
         return False
@@ -558,7 +620,6 @@ async def notify_pending_decision(*, run_id: str, request_id: str, kind: str) ->
     channel = None
     try:
         from ..channels.base import OutboundMessage
-        from ..channels.registry import get_channel
         from ..db import async_session_factory
         from ..models.run import Run
         from ..models.session import Session
@@ -575,15 +636,18 @@ async def notify_pending_decision(*, run_id: str, request_id: str, kind: str) ->
                 or not session.external_user_id
             ):
                 return
-            cfg = await _load_channel_config(db, session.channel, session.agent_id)
-            if cfg is None or not cfg.enabled:
+            authority_kwargs = {
+                "platform": session.channel,
+                "agent_id": session.agent_id,
+                "channel_config_id": (
+                    getattr(run, "channel_config_id", None)
+                    or getattr(session, "channel_config_id", None)
+                ),
+            }
+            authority = await _decision_authority(**authority_kwargs)
+            if authority is None:
                 return
-            channel = get_channel(session.channel, session.agent_id)
-            if channel is None:
-                return
-            valid, allowed = _allow_list(cfg.extra_config)
-            if not valid:
-                return
+            _config_id, allowed, channel = authority
             chat_id = session.external_user_id
             if allowed is not None and chat_id not in allowed:
                 verifier = getattr(channel, "chat_allowed_verified", None)
@@ -620,6 +684,10 @@ async def notify_pending_decision(*, run_id: str, request_id: str, kind: str) ->
             reply_address = parse_reply_address(run.reply_address) or parse_reply_address(
                 session.reply_address
             )
+            latest = await _decision_authority(**authority_kwargs)
+            if not _same_decision_authority(authority, latest):
+                return
+            channel = latest[2]
             await channel.deliver(
                 OutboundMessage(
                     session_id=session.id,

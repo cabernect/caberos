@@ -209,6 +209,10 @@ message handling. Client-initiated Gateway reconnects close with Discord's
 resumable 4000 code; intentional shutdown and non-resumable invalid sessions
 keep normal closure. Admission authority is rechecked after any awaited
 platform thread-parent verification before queued work or delivery continues.
+Decision resolution and pending-decision prompts use the same fresh
+config/registry snapshot discipline: they reload current ownership, enabled
+state and access after platform verification and again before resolving or
+sending.
 
 Real `op=0/t=MESSAGE_CREATE` dispatches are the supported input shape. The
 adapter drops own/bot/webhook-authored messages, non-default/non-user-reply
@@ -253,7 +257,10 @@ fall back only to the legacy same-platform/same-chat route for pre-D03 rows,
 including when only reply-address metadata is present.
 The resolver reloads the current channel row at execution time and rejects
 disabled or no-longer-allowed chats rather than trusting stale admission
-state. When the adapter supplies a verified `actor_id`, decision audit fields
+state; after any awaited platform thread lookup it takes a fresh config +
+registry snapshot before resolving, and `notify_pending_decision` repeats that
+check before sending the prompt. When the adapter supplies a verified
+`actor_id`, decision audit fields
 record that platform actor; older paths retain the chat fallback. Creating a
 new Discord or Slack channel requires the `allowed_chat_ids` field to be
 explicitly present (`null` = open, list = restricted) so group decision

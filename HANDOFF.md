@@ -299,19 +299,20 @@ the tree is green.
   read/send/attach permissions. EN/VI docs and `docs/TECHNICAL.md` match.
 - PR #136 review hardening rejects Discord public webhook ingress before body
   parsing/admission, revalidates channel ownership/enabled/access after any
-  awaited platform thread-parent lookup, and closes client-initiated Gateway
-  reconnects with Discord's resumable `4000` code instead of `1000`.
+  awaited platform thread-parent lookup for admission, decision resolution and
+  pending-decision prompts, and closes client-initiated Gateway reconnects with
+  Discord's resumable `4000` code instead of `1000`.
 
 
 ## Verification already green for this slice
 
 W3 synthetic gates are recorded in `2026-12-17-w3-progress.md`: backend
 lint/format passed (**412 files**), the focused channel/gateway matrix passed
-(**283 tests**), the full backend suite passed (**2416 passed, 4 skipped**),
+(**285 tests**), the full backend suite passed (**2418 passed, 4 skipped**),
 frontend lint/build passed, website locale/check/build passed, and isolated
-browser QA passed with zero console errors. PR #136 review hardening is
-committed on this branch. These gates do not include a real Discord
-round-trip.
+browser QA passed with zero console errors. The PR #136 review-hardening
+slices are committed on this branch. These gates do not include a real
+Discord round-trip.
 
 W2.9 gates are recorded in `2026-12-17-w2.9-progress.md`: backend lint/format
 passed (**411 files**), the focused channel operations matrix passed

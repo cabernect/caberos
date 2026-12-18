@@ -628,6 +628,7 @@ async def test_thread_decision_access_uses_platform_verifier(db, monkeypatch):
     db.add(config)
     await db.commit()
     ch = DiscordChannel(bot_token="token", agent_id="agent-1")
+    ch.channel_config_id = "cfg-discord"
     verifier = AsyncMock(return_value=True)
     monkeypatch.setattr(ch, "chat_allowed_verified", verifier)
     monkeypatch.setitem(_active_channels, ("discord", "agent-1"), ch)
