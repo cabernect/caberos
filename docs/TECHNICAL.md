@@ -68,7 +68,7 @@ All entry points converge on `run_agent()` → `Pipeline.handle_inbound()` → `
 | `artifacts/` | Format handlers — docx/xlsx/pptx spec→bytes, pdf build+inspect |
 | `browser/` | Managed Chrome-for-Testing runtime, CDP session control, profiles, domain leash |
 | `mcp/` | `client.py` (stdio/HTTP), `registry.py`, `credentials.py`, `oauth.py` |
-| `channels/` | `base.py` (Channel ABC), `registry.py`, `admission.py` (durable bounded ingress/FIFO/recovery), `decisions.py` (text HITL), `media.py` (size limits), telegram/discord/zalo_oa/zalo_bot; `channel_outbound.py` (durable file snapshots + receipts) |
+| `channels/` | `base.py` (Channel ABC), `registry.py`, `admission.py` (durable bounded ingress/FIFO/recovery), `decisions.py` (text HITL), `media.py` (size limits), telegram/discord/slack/zalo_oa/zalo_bot; `channel_outbound.py` (durable file snapshots + receipts) |
 | `sandbox/` | `seatbelt.py` (macOS), `bwrap.py` (Linux), `docker.py`, MXC (Windows), `workspace.py` (`resolve_within`) |
 | `terminal/` | Background sessions, ownership and cleanup; `resolution.py` (local backend binding), `transport.py` (`SpawnedProcess`, `TerminalTransport`, `LocalTransport`) |
 | `models/` | SQLAlchemy tables — see §4 |
@@ -228,10 +228,62 @@ message reference on the first part and post files to the actual thread/channel
 destination. HTTP 4xx send failures are definitive failed parts; network or
 ambiguous transport failures remain uncertain.
 
+### Slack Socket Mode (v0.2.10/W4)
+
+Slack normal-message ingress is Socket Mode only — no public callback URL.
+The adapter holds two credentials: the bot token (`xoxb-…`) for the Web API
+and the app-level token (`xapp-…`, `connections:write`) for socket
+management; both are Fernet-encrypted in `ChannelConfig` and redacted
+everywhere. `handshake()` verifies identity through `auth.test` and the
+listener owner key is `team_id:bot_id`, so two configs on the same
+workspace+app install collide instead of double-consuming events.
+
+Each connection calls `apps.connections.open` for a fresh single-use WSS
+URL (never logged), expects Slack's `hello` frame, and treats `disconnect`
+frames and socket close/errors as reconnect signals with capped jittered
+backoff. `apps.connections.open` auth-class failures (`invalid_auth`,
+`token_revoked`, `account_inactive`, `not_allowed_token_type`,
+`missing_scope`, HTTP 401/403) are fatal lifecycle errors; everything else
+reconnects. Inbound envelopes flow through a bounded queue (1,000) into a
+single serialized ingress worker: normalization, decision interception,
+allow-list verification and `admit_and_drain` all complete **before** the
+`{"envelope_id": …}` ACK is sent — Slack retries unacked envelopes and
+admission dedup makes the retry safe, while a processing exception leaves
+the envelope unacked rather than silently dropping it. Unsupported envelope
+types (`interactive`, `slash_commands`, unknown) are ACKed without work.
+
+Supported events: `app_mention` in channels/DMs and `message` events for
+one-to-one DMs (`message.im`) plus replies inside already-admitted channel
+threads (`message.channels`/`message.groups` with a matching
+`(channel, thread_ts)` pair remembered from an admitted mention, bounded
+FIFO 1,024). A root mention opens a thread-scoped conversation —
+`conversation_key` gains the thread id and `reply_address.thread_id` carries
+the Slack `thread_ts`; a second root mention stays isolated. DM conversations
+stay channel-scoped while `thread_id` still routes replies into DM threads.
+Group DMs (`mpim`), Slack Connect, bot/edit/delete/system subtypes and the
+bot's own messages drop before access checks; the app's own `<@UID>` mention
+is stripped from inbound text. Slack has no verified-parent lookup need —
+thread replies carry the channel id, so the base exact-match allow-list
+check covers them.
+
+Deferred media: `files[]` entries stage as `Attachment.remote` refs (hosted
+mode only; external/snippet/post modes produce a visible skip notice).
+`materialize_attachments` downloads bounded bytes from `*.slack.com` hosts
+with the bot token, re-verifying every redirect hop so Authorization never
+reaches a foreign host. Outbound text goes through `chat.postMessage` with
+`thread_ts` on every chunk; Markdown converts to mrkdwn (escape `& < >`,
+`**bold**`→`*bold*`, `[t](u)`→`<u|t>`, ATX headers→bold). Files use the
+external-upload flow — `files.getUploadURLExternal` → raw byte POST to the
+presigned Slack URL → `files.completeUploadExternal` with `channel_id` +
+`thread_ts` (+ `initial_comment` caption) — never the retired `files.upload`.
+Receipts track `slack_file_id` per part; definitive Slack rejections are
+`failed`, transport ambiguity at the completion stage is `uncertain`.
+
 ### Channel decision replies (v0.2.8)
 
 `channels/decisions.py` intercepts inbound text on every adapter path
-(Telegram/Zalo-Bot poll loops, `api/channels.py` webhook receiver) before
+(Telegram/Zalo-Bot poll loops, `api/channels.py` webhook receiver,
+Discord Gateway and Slack Socket Mode envelope processing) before
 model dispatch: `approve|reject|answer <ref>` commands resolve pending
 `ApprovalRequest`/`ElicitationRequest` rows through the same
 `resolve_approval`/`resolve_elicitation` pending-only updates, waiter

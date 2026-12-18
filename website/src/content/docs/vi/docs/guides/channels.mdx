@@ -1,6 +1,6 @@
 ---
 title: External channel
-description: Kết nối Telegram, Discord, Zalo OA và Zalo Bot với agent.
+description: Kết nối Telegram, Discord, Slack, Zalo OA và Zalo Bot với agent.
 sidebar:
   order: 6
 ---
@@ -15,6 +15,7 @@ Channel thay đổi transport, không thay đổi authority. Capability, memory 
 | --- | --- | --- | --- | --- | --- | --- |
 | Telegram | Polling hoặc webhook | Ảnh, tài liệu | Ảnh, tài liệu | Markdown | 4.096 ký tự/message | Có |
 | Discord | Gateway | Attachment | File tới 25 MiB/file | Markdown | 2.000 ký tự/message | Không |
+| Slack | Socket Mode | File (ảnh hiển thị inline) | File | mrkdwn | 4.000 ký tự/message | Không |
 | Zalo OA | Webhook | Ảnh, file | Ảnh ≤1 MB, PDF/DOC/DOCX/CSV ≤5 MB | Plain text | Không có hard limit cho customer-service message | Không |
 | Zalo Bot Platform | Polling hoặc webhook | Ảnh, file | Ảnh, file | Markdown | 2.000 ký tự/message | Có |
 
@@ -99,6 +100,19 @@ Khi tạo channel, chọn rõ open access hoặc danh sách channel/chat ID đư
 
 **Media.** Attachment của message (ảnh và file) được tải từ Discord CDN chỉ sau khi chat vượt qua allow-list, rồi lưu như upload từ dashboard. File được chọn gửi ngược lại qua multipart upload của Discord — mỗi file thành một message riêng, ảnh hiển thị inline. Discord giới hạn 25 MiB/file trên server chưa boost; file lớn hơn fail rõ ràng theo từng phần.
 
+## Slack
+
+1. Tạo app tại [api.slack.com/apps](https://api.slack.com/apps), bật **Socket Mode** và tạo app-level token (`xapp-…`) với scope `connections:write`.
+2. Trong **OAuth & Permissions**, thêm bot scope `app_mentions:read`, `chat:write`, `im:history`, `channels:history`, `groups:history`, `files:read` và `files:write`, rồi cài app vào một workspace và copy bot token (`xoxb-…`).
+3. Trong **Event Subscriptions**, bật events và subscribe `app_mention`, `message.channels`, `message.groups` và `message.im`. Cài lại app sau khi đổi scope hoặc event.
+4. Thêm Slack channel trong CaberOS — mode cố định là Socket Mode — dán cả hai token và chọn rõ open access hoặc danh sách chat ID được phép.
+
+Socket Mode không cần public callback URL: backend giữ một WebSocket outbound tới Slack. Mỗi kết nối lấy socket URL mới qua `apps.connections.open`, trả lời control frame `hello`/`disconnect`, và chỉ ACK event envelope sau khi message được admit bền vững hoặc bị bỏ qua có chủ đích. Slack retry envelope chưa ACK; admission dedup khiến retry an toàn, và socket URL/ticket không bao giờ bị log.
+
+Slice đầu tiên nhận `@`-mention trong channel mà bot là member, reply trong thread đã có mention được admit, và DM một-một. Mention ở root mở một conversation theo thread — reply nằm trong thread đó và mention root khác vẫn tách biệt. Group DM, Slack Connect/shared channel, slash command và interactive payload được ACK rồi bỏ qua. Message của bot, edit, delete và system event bị loại trước access check.
+
+**Media.** File được share trong conversation đã admit được tải từ Slack file host chỉ sau khi chat vượt qua allow-list. Bot token chỉ được gửi tới hop `*.slack.com`, nên redirect ra ngoài bị từ chối trước khi credential có thể rò rỉ; file external/link-mode nhận notice "không tải được" rõ ràng. File được chọn gửi ngược lại qua external-upload flow của Slack (`files.getUploadURLExternal` → upload bytes → `files.completeUploadExternal`) kèm channel và thread khi complete — mỗi file giữ receipt riêng, và completion mơ hồ được đánh dấu *uncertain* thay vì gửi lại mù.
+
 ## Zalo OA
 
 Tạo/chọn Zalo Official Account, lấy access token, thêm **Zalo OA** channel ở webhook mode, cấu hình HTTPS webhook và OA secret rồi gửi customer-service text. Zalo OA không có polling API; output là plain text. Webhook route chấp nhận `X-ZEvent-Signature` của platform, được tính bằng OA secret key trên raw JSON body nguyên vẹn; static secret header/query vẫn được chấp nhận cho cấu hình manual/reverse-proxy hiện có.
@@ -139,7 +153,7 @@ Reply "approve a1b2c3d4" or "reject a1b2c3d4".
 
 Câu hỏi hoạt động tương tự với `answer <ref> <câu trả lời>`. Command được parse deterministic — model không bao giờ diễn giải việc một tin nhắn có tính là đồng ý hay không. Việc resolve dùng chung lifecycle với dashboard: response hợp lệ đầu tiên thắng, response thứ hai sẽ báo trạng thái đã ghi, và request đã hết hạn hoặc đã quyết định không thể hồi sinh. Approval qua channel không tạo session grant.
 
-Tính năng này hoạt động trên mọi channel nhận được tin nhắn text — Telegram, Zalo Bot (polling), Discord (Gateway), và Zalo OA (webhook). Channel chỉ gửi notification không thể nhận decision.
+Tính năng này hoạt động trên mọi channel nhận được tin nhắn text — Telegram, Zalo Bot (polling), Discord (Gateway), Slack (Socket Mode), và Zalo OA (webhook). Channel chỉ gửi notification không thể nhận decision.
 
 Để tìm chat ID, nhắn cho bot `chatid` (hoặc `/chatid`, `myid`) — bot sẽ trả lời kèm chat ID đó, kể cả khi chat chưa nằm trong allow-list. ID chỉ được echo lại cho chính người gửi nên an toàn để dùng khi onboarding.
 
@@ -168,4 +182,4 @@ Nút **Test** nhận chat ID và gửi fixed test message qua adapter. Nó kiể
 
 ## Troubleshooting
 
-Outbound fail: kiểm tra token, chat ID, permission, TLS/network và channel enabled. Outbound được nhưng inbound không: kiểm tra gateway, competing webhook, public URL, HTTPS, agent ID và secret. Discord legacy webhook không nhận message thường — chuyển config sang Gateway; Zalo OA vẫn webhook-only. Webhook 401 nghĩa secret không match hoặc `X-ZEvent-Signature` của Zalo OA không đúng trên raw request body nguyên vẹn. Message bị bỏ qua nếu payload không phải text hỗ trợ. Agent không dùng tool thì inspect syscall; channel không thêm capability. Reply dài bị chia là hành vi bình thường.
+Outbound fail: kiểm tra token, chat ID, permission, TLS/network và channel enabled. Outbound được nhưng inbound không: kiểm tra gateway, competing webhook, public URL, HTTPS, agent ID và secret. Discord legacy webhook không nhận message thường — chuyển config sang Gateway; Slack Socket Mode cần cả bot token lẫn app-level token; Zalo OA vẫn webhook-only. Slack không connect: kiểm tra cả hai token, scope `connections:write`, event subscriptions, app đã cài vào workspace và network tới `slack.com`/socket host — lỗi auth (`invalid_auth`, `token_revoked`, thiếu scope) hiện là channel error, socket drop tạm thời vào reconnecting với backoff giới hạn. Webhook 401 nghĩa secret không match hoặc `X-ZEvent-Signature` của Zalo OA không đúng trên raw request body nguyên vẹn. Message bị bỏ qua nếu payload không phải text hỗ trợ. Agent không dùng tool thì inspect syscall; channel không thêm capability. Reply dài bị chia là hành vi bình thường.

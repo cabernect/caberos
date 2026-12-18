@@ -1687,7 +1687,10 @@ function ChannelsTab({ agentId }: { agentId: string }) {
   const platformIcons: Record<string, string> = {
     telegram: "✈️",
     discord: "🎮",
+    slack: "💬",
     zalo: "💬",
+    zalo_bot: "💬",
+    zalo_oa: "💬",
   };
 
   return (
