@@ -3,8 +3,12 @@
 Branch: `feat/channels-w3`. W2.1/W2.3-W2.9 are merged through PR #134
 (`366934a`), including PR-review hardening through `481bc4a` and the
 file-only snapshot delivery follow-up `dbe59a7`.
-W3.1-W3.6 Discord Gateway implementation is committed on this branch and
-under review; W3.7 live operator-authorized validation remains open.
+W3.1-W3.6 Discord Gateway implementation plus review hardening, the
+Discord-required User-Agent fix and the channel-lifecycle SSE stream are
+committed on this branch (PR #136). A partial live round-trip (guild-channel
+text in → agent run → REST reply accepted) was verified on 2026-12-18; the
+remaining W3.7 legs (DM, native thread, attachment, file-out, decision,
+reconnect) stay open.
 Plan specs: `docs/plans/v0.2.10/02-channel-foundation.md` and
 `docs/plans/v0.2.10/03-discord-gateway.md`.
 Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`,
