@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { Plus, MessageCircle, Search, Settings2, MoreHorizontal, TriangleAlert, Trash2, X } from "lucide-react";
 import { DashboardSidebar, NAV_ROUTES, type NavKey } from "@/components/DashboardSidebar";
@@ -208,6 +208,29 @@ export function Channels() {
   useEffect(() => {
     fetchData();
   }, [fetchData]);
+
+  // Live lifecycle fan-out — connection state changes push instead of
+  // requiring a manual reload. GET /api/channels stays authoritative.
+  useEffect(() => {
+    const ac = new AbortController();
+    (async () => {
+      try {
+        for await (const ev of api.streamChannelLifecycle(ac.signal)) {
+          setChannels((prev) =>
+            prev.map((ch) =>
+              ch.id === ev.id ||
+              (ev.id === null && ch.platform === ev.platform && ch.agent_id === ev.agent_id)
+                ? { ...ch, lifecycle: ev.lifecycle }
+                : ch,
+            ),
+          );
+        }
+      } catch {
+        // Stream dropped — state resyncs on next fetchData.
+      }
+    })();
+    return () => ac.abort();
+  }, []);
 
   const handleLogout = async () => {
     try {
@@ -717,11 +740,10 @@ export function Channels() {
             })()}
           </div>
 
-          {/* Available to connect — platforms without a channel yet */}
+          {/* Available to connect — every platform stays listed; multiple
+              connections per platform are allowed (one per agent). */}
           {(() => {
-            const used = new Set(channels.map((c) => c.platform));
-            const available = PLATFORMS.filter((p) => !used.has(p.value));
-            if (available.length === 0) return null;
+            const available = PLATFORMS;
             return (
               <aside>
                 <p className="mb-2 text-[11px] font-medium uppercase tracking-wider text-ink-faint">
@@ -790,6 +812,7 @@ export function Channels() {
           agentId={agentId}
           setAgentId={setAgentId}
           agents={agents}
+          channels={channels}
           botToken={botToken}
           setBotToken={setBotToken}
           appToken={appToken}
@@ -1011,6 +1034,7 @@ function AddChannelModal({
   agentId,
   setAgentId,
   agents,
+  channels,
   botToken,
   setBotToken,
   appToken,
@@ -1033,6 +1057,7 @@ function AddChannelModal({
   agentId: string;
   setAgentId: (v: string) => void;
   agents: Agent[];
+  channels: ChannelInfo[];
   botToken: string;
   setBotToken: (v: string) => void;
   appToken: string;
@@ -1059,6 +1084,21 @@ function AddChannelModal({
   }, [onClose]);
 
   const info = platformInfo(platform);
+
+  // One channel per (platform, agent) — multi-channel means picking a
+  // different agent, so only agents without this platform are offered.
+  const agentOptions = useMemo(
+    () =>
+      agents.filter(
+        (a) => !channels.some((c) => c.platform === platform && c.agent_id === a.id),
+      ),
+    [agents, channels, platform],
+  );
+  useEffect(() => {
+    if (agentOptions.length > 0 && !agentOptions.some((a) => a.id === agentId)) {
+      setAgentId(agentOptions[0].id);
+    }
+  }, [agentOptions, agentId, setAgentId]);
 
   return (
     <div
@@ -1111,12 +1151,22 @@ function AddChannelModal({
               <p className="mt-1.5 text-[11px] text-ink-faint">{info.hint}</p>
             </div>
 
-            <FieldSelect
-              label="Replies with"
-              value={agentId}
-              options={agents.map((a) => ({ value: a.id, label: a.name }))}
-              onChange={setAgentId}
-            />
+            {agentOptions.length > 0 ? (
+              <FieldSelect
+                label="Replies with"
+                value={agentId}
+                options={agentOptions.map((a) => ({ value: a.id, label: a.name }))}
+                onChange={setAgentId}
+              />
+            ) : (
+              <div>
+                <label className="mb-1 block text-[12px] text-ink-muted">Replies with</label>
+                <p className="rounded-lg border border-line bg-sunken px-3 py-2 text-[12px] text-ink-muted">
+                  Every agent already has a {info.label} channel — remove one first or pick
+                  another platform.
+                </p>
+              </div>
+            )}
 
             <div>
               <label className="mb-1 block text-[12px] text-ink-muted">Bot Token</label>
@@ -1229,7 +1279,7 @@ function AddChannelModal({
 
         <div className="flex justify-end gap-2 border-t border-line px-5 py-3.5">
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button onClick={onSubmit} disabled={saving}>
+          <Button onClick={onSubmit} disabled={saving || agentOptions.length === 0}>
             {saving ? "Saving…" : "Add channel"}
           </Button>
         </div>

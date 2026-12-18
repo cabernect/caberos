@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from .. import channel_activity
 from ..redaction import exception_text, redact_json_with_secrets, redact_with_secrets
 
 
@@ -140,6 +141,7 @@ class Channel(ABC):
         self.lifecycle_transition_at = now
         if state == "ready":
             self.lifecycle_last_ready_at = now
+        channel_activity.broadcast_lifecycle(self)
 
     async def handshake(self) -> dict[str, Any]:
         """Verify the platform identity for this connection.
