@@ -13,6 +13,7 @@ from websockets.frames import Close
 from agentos.channels import admission
 from agentos.channels.discord import (
     DISCORD_GATEWAY_INTENTS,
+    DISCORD_GATEWAY_RECONNECT_CLOSE_CODE,
     DiscordAPIError,
     DiscordChannel,
     DiscordGatewayFatal,
@@ -253,6 +254,71 @@ async def test_gateway_frame_tracking_reconnect_invalid_session_and_ack():
     with pytest.raises(_GatewayInvalidSession) as invalid:
         await ch._handle_gateway_frame({"op": 9, "d": False}, ws)
     assert invalid.value.resumable is False
+
+
+@pytest.mark.asyncio
+async def test_gateway_reconnect_opcode_closes_with_resumable_code(monkeypatch):
+    ch = DiscordChannel(bot_token="token", agent_id="agent-1")
+    ws = FakeWebSocket(
+        [
+            {"op": 10, "d": {"heartbeat_interval": 45000}},
+            {
+                "op": 0,
+                "s": 8,
+                "t": "READY",
+                "d": {
+                    "session_id": "session-1",
+                    "resume_gateway_url": "wss://resume.example",
+                    "user": {"id": "bot-1"},
+                },
+            },
+            {"op": 7, "d": None},
+        ]
+    )
+
+    async def fake_api(path, body=None):
+        return {"url": "wss://gateway.example", "session_start_limit": {"remaining": 10}}
+
+    monkeypatch.setattr(ch, "_call_api", fake_api)
+    monkeypatch.setattr("agentos.channels.discord.websocket_connect", lambda *a, **kw: ws)
+
+    with pytest.raises(_GatewayReconnect):
+        await ch._gateway_connect_once()
+
+    assert ws.close_code == DISCORD_GATEWAY_RECONNECT_CLOSE_CODE
+    assert ch._gateway_session_id == "session-1"
+
+
+@pytest.mark.asyncio
+async def test_gateway_ingress_overflow_closes_with_resumable_code(monkeypatch):
+    ch = DiscordChannel(bot_token="token", agent_id="agent-1")
+    ch._gateway_ingress_queue = asyncio.Queue(maxsize=1)
+    ch._gateway_ingress_queue.put_nowait({"id": "blocked"})
+    ch._gateway_ingress_task = asyncio.create_task(asyncio.Event().wait())
+    ws = FakeWebSocket(
+        [
+            {"op": 10, "d": {"heartbeat_interval": 45000}},
+            {"op": 0, "s": 9, "t": "MESSAGE_CREATE", "d": _message(id="overflow")},
+        ]
+    )
+
+    async def fake_api(path, body=None):
+        return {"url": "wss://gateway.example", "session_start_limit": {"remaining": 10}}
+
+    monkeypatch.setattr(ch, "_call_api", fake_api)
+    monkeypatch.setattr("agentos.channels.discord.websocket_connect", lambda *a, **kw: ws)
+
+    try:
+        with pytest.raises(_GatewayReconnect, match="backlog is full"):
+            await ch._gateway_connect_once()
+        assert ws.close_code == DISCORD_GATEWAY_RECONNECT_CLOSE_CODE
+        assert ch._gateway_sequence is None
+    finally:
+        ch._gateway_ingress_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await ch._gateway_ingress_task
+        ch._gateway_ingress_task = None
+        ch._gateway_ingress_queue = None
 
 
 @pytest.mark.asyncio
@@ -513,6 +579,40 @@ async def test_admission_revalidation_uses_verified_thread_parent(db, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_authorized_channel_revalidates_after_thread_lookup(db, monkeypatch):
+    config = ChannelConfig(
+        id="cfg-discord-race",
+        platform="discord",
+        agent_id="agent-race",
+        encrypted_bot_token=encrypt("token"),
+        enabled=True,
+        mode="gateway",
+        extra_config='{"allowed_chat_ids":["parent-1"]}',
+    )
+    db.add(config)
+    await db.commit()
+    ch = DiscordChannel(bot_token="token", agent_id="agent-race")
+    ch.channel_config_id = "cfg-discord-race"
+    monkeypatch.setitem(_active_channels, ("discord", "agent-race"), ch)
+
+    async def fake_api(path, body=None):
+        assert path == "/channels/thread-race"
+        config.enabled = False
+        await db.commit()
+        _active_channels.pop(("discord", "agent-race"), None)
+        return {"type": 11, "parent_id": "parent-1"}
+
+    monkeypatch.setattr(ch, "_call_api", fake_api)
+    row = SimpleNamespace(
+        channel_config_id="cfg-discord-race",
+        platform="discord",
+        agent_id="agent-race",
+    )
+
+    assert await admission._authorized_channel(row, "thread-race") is None
+
+
+@pytest.mark.asyncio
 async def test_thread_decision_access_uses_platform_verifier(db, monkeypatch):
     from agentos.channels.decisions import try_channel_decision
 
@@ -638,6 +738,7 @@ async def test_gateway_start_waits_for_ready_and_stop_releases_socket(monkeypatc
 
     assert ch.lifecycle_status()["state"] == "disabled"
     assert ws.closed is True
+    assert ws.close_code == 1000
     assert ch._gateway_task is None
 
 

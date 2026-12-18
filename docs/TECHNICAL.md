@@ -203,7 +203,12 @@ CaberOS still requests the intent because ordinary guild-channel text is in
 scope. Backoff is capped and jittered; Discord 429 responses receive at most
 one explicit `Retry-After`-bounded retry because the request was definitely
 rejected. Legacy webhook/interactions configs are
-not silently reported connected: they show an unsupported migration error.
+not silently reported connected: they show an unsupported migration error,
+and the generic webhook endpoint rejects Discord before body parsing or
+message handling. Client-initiated Gateway reconnects close with Discord's
+resumable 4000 code; intentional shutdown and non-resumable invalid sessions
+keep normal closure. Admission authority is rechecked after any awaited
+platform thread-parent verification before queued work or delivery continues.
 
 Real `op=0/t=MESSAGE_CREATE` dispatches are the supported input shape. The
 adapter drops own/bot/webhook-authored messages, non-default/non-user-reply

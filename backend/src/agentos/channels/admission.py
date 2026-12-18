@@ -893,10 +893,25 @@ async def _persisted_run_status(run_id: str) -> str | None:
         return await db.scalar(select(Run.status).where(Run.id == run_id).limit(1))
 
 
-async def _authorized_channel(row: ChannelAdmission, chat_id: str) -> Any | None:
-    """Current owning config + registry object, or None when authority is gone."""
+def _admission_access(extra_config: str | None) -> tuple[bool, frozenset[str] | None] | None:
+    try:
+        extra = json.loads(extra_config or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(extra, dict):
+        return None
+    allowed = extra.get("allowed_chat_ids")
+    if allowed is None:
+        return True, None
+    if not isinstance(allowed, list):
+        return None
+    return True, frozenset(str(item) for item in allowed)
+
+
+async def _admission_config_snapshot(
+    row: ChannelAdmission,
+) -> tuple[str, str, frozenset[str] | None] | None:
     from ..models.channel_config import ChannelConfig
-    from .registry import get_channel
 
     if not row.channel_config_id:
         return None
@@ -904,29 +919,45 @@ async def _authorized_channel(row: ChannelAdmission, chat_id: str) -> Any | None
         config = await db.get(ChannelConfig, row.channel_config_id)
         if config is None:
             return None
-        enabled = config.enabled
-        platform = config.platform
-        agent_id = config.agent_id
-        extra_config = config.extra_config
-    if not enabled or platform != row.platform or agent_id != row.agent_id:
-        return None
+        if not config.enabled or config.platform != row.platform or config.agent_id != row.agent_id:
+            return None
+        access = _admission_access(config.extra_config)
+        if access is None:
+            return None
+        return config.platform, config.agent_id, access[1]
+
+
+def _admission_registry_channel(row: ChannelAdmission) -> Any | None:
+    from .registry import get_channel
+
     channel = get_channel(row.platform, row.agent_id)
     if channel is None or getattr(channel, "channel_config_id", None) != row.channel_config_id:
         return None
-    try:
-        extra = json.loads(extra_config or "{}")
-    except (TypeError, ValueError):
-        return None
-    allowed = extra.get("allowed_chat_ids") if isinstance(extra, dict) else None
-    if allowed is not None:
-        if not isinstance(allowed, list):
+    return channel
+
+
+async def _authorized_channel(row: ChannelAdmission, chat_id: str) -> Any | None:
+    """Current owning config + registry object, or None when authority is gone."""
+    for _ in range(3):
+        snapshot = await _admission_config_snapshot(row)
+        if snapshot is None:
             return None
+        channel = _admission_registry_channel(row)
+        if channel is None:
+            return None
+        allowed = snapshot[2]
+        if allowed is None:
+            return channel
         verifier = getattr(channel, "chat_allowed_verified", None)
         if verifier is None:
             return None
-        if not await verifier(chat_id, {str(item) for item in allowed}):
+        if not await verifier(chat_id, allowed):
             return None
-    return channel
+        post_snapshot = await _admission_config_snapshot(row)
+        post_channel = _admission_registry_channel(row) if post_snapshot is not None else None
+        if post_snapshot == snapshot and post_channel is channel:
+            return channel
+    return None
 
 
 async def drain_conversation(conversation_key: str) -> None:

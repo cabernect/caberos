@@ -500,6 +500,10 @@ async def webhook_receiver(
 
     if config is None:
         raise HTTPException(404, f"No {platform} channel for agent {agent_id}")
+    if platform == "discord":
+        raise HTTPException(
+            410, "Discord webhook ingress is unsupported; use Gateway mode for messages"
+        )
 
     # Read the exact bytes before authentication: Zalo OA's signature covers
     # the unchanged JSON body, so parsing/re-serializing it would verify the

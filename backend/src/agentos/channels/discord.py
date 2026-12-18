@@ -54,6 +54,7 @@ DISCORD_FILE_MAX_BYTES = 25 * 1024 * 1024
 DISCORD_GATEWAY_INTENTS = (1 << 9) | (1 << 12) | (1 << 15)
 DISCORD_THREAD_TYPES = {10, 11, 12}  # announcement/public/private thread
 DISCORD_INGRESS_QUEUE_MAX = 1000
+DISCORD_GATEWAY_RECONNECT_CLOSE_CODE = 4000
 DISCORD_FATAL_CLOSE_CODES = {
     4004: "Discord rejected the bot token; replace the token",
     4010: "Discord rejected the gateway shard configuration",
@@ -337,9 +338,32 @@ class DiscordChannel(Channel):
                         await heartbeat
             except ConnectionClosed as exc:
                 raise self._gateway_close_error(exc) from exc
+            except _GatewayReconnect as exc:
+                await self._close_gateway_for_reconnect(ws, exc, resumable=True)
+                raise
+            except _GatewayInvalidSession as exc:
+                await self._close_gateway_for_reconnect(ws, exc, resumable=exc.resumable)
+                raise
+            except Exception:
+                if self._gateway_connection_had_ready and not self._gateway_stop_requested:
+                    await self._close_gateway_for_reconnect(
+                        ws, RuntimeError("Discord gateway connection failed"), resumable=True
+                    )
+                raise
             finally:
                 if self._gateway_ws is ws:
                     self._gateway_ws = None
+
+    async def _close_gateway_for_reconnect(
+        self, ws: Any, reason: BaseException, *, resumable: bool
+    ) -> None:
+        code = (
+            1000
+            if self._gateway_stop_requested or not resumable
+            else DISCORD_GATEWAY_RECONNECT_CLOSE_CODE
+        )
+        with contextlib.suppress(Exception):
+            await ws.close(code=code, reason=str(reason)[:120])
 
     def _gateway_token(self) -> str:
         return self.bot_token.removeprefix("Bot ")
