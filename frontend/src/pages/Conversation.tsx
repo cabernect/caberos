@@ -2387,7 +2387,7 @@ export function Conversation() {
             );
           }
           if (activeSession?.channel) {
-            const channelName = { telegram: "Telegram", zalo_bot: "Zalo", discord: "Discord", zalo_oa: "Zalo OA" }[activeSession.channel] || activeSession.channel;
+            const channelName = { telegram: "Telegram", zalo_bot: "Zalo", discord: "Discord", slack: "Slack", zalo_oa: "Zalo OA" }[activeSession.channel] || activeSession.channel;
             return (
               <div
                 className="flex items-center justify-center gap-2 px-4 py-3 text-[13px] text-[var(--ink-3)]"

@@ -229,7 +229,11 @@ class Channel(ABC):
 
     def lifecycle_status(self) -> dict[str, Any]:
         """Redacted operator-facing lifecycle projection."""
-        task = getattr(self, "_poll_task", None) or getattr(self, "_gateway_task", None)
+        task = (
+            getattr(self, "_poll_task", None)
+            or getattr(self, "_gateway_task", None)
+            or getattr(self, "_socket_task", None)
+        )
         if self.lifecycle_state == "ready" and task is not None and task.done():
             error: object = "listener stopped unexpectedly"
             if not task.cancelled():

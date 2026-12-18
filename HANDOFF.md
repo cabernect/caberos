@@ -1,25 +1,29 @@
-# HANDOFF - v0.2.10 W2/W3 channel work
+# HANDOFF - v0.2.10 W2/W3/W4 channel work
 
-Branch: `feat/channels-w3`. W2.1/W2.3-W2.9 are merged through PR #134
-(`366934a`), including PR-review hardening through `481bc4a` and the
-file-only snapshot delivery follow-up `dbe59a7`.
-W3.1-W3.6 Discord Gateway implementation plus review hardening, the
-Discord-required User-Agent fix and the channel-lifecycle SSE stream are
-committed on this branch (PR #136). A partial live round-trip (guild-channel
-text in → agent run → REST reply accepted) was verified on 2026-12-18; the
-remaining W3.7 legs (DM, native thread, attachment, file-out, decision,
-reconnect) stay open.
-Plan specs: `docs/plans/v0.2.10/02-channel-foundation.md` and
-`docs/plans/v0.2.10/03-discord-gateway.md`.
+Branch: `feat/channels-w4` (off latest main). W2.1/W2.3-W2.9 merged through
+PR #134 (`366934a`); W3 Discord Gateway merged through PR #136 (`6965c5b`)
+including review hardening, the Discord-required User-Agent fix, the
+channel-lifecycle SSE stream and multi-channel connect. A partial live
+round-trip (guild-channel text in → agent run → REST reply) was verified on
+2026-12-18; remaining W3.7 legs (DM, native thread, attachment, file-out,
+decision, reconnect) stay open.
+W4.1-W4.8 Slack Socket Mode are implemented in the working tree on
+`feat/channels-w4` — real adapter in `channels/slack.py` (was a stub),
+31-test `tests/test_slack_socket.py` suite, docs updated EN+VI. W4.9 live
+operator-authorized workspace validation remains open.
+Plan specs: `docs/plans/v0.2.10/02-channel-foundation.md`,
+`docs/plans/v0.2.10/03-discord-gateway.md` and
+`docs/plans/v0.2.10/04-slack-socket-mode.md`.
 Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.5-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.6-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.7-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.8-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-17-w2.9-progress.md`,
-`docs/plans/v0.2.10/test_result/2026-12-17-w2-pr-review-hardening.md` and
-`docs/plans/v0.2.10/test_result/2026-12-17-w3-progress.md`.
-Start a session with: "Continue v0.2.10 on branch feat/channels-w3 -
+`docs/plans/v0.2.10/test_result/2026-12-17-w2-pr-review-hardening.md`,
+`docs/plans/v0.2.10/test_result/2026-12-17-w3-progress.md` and
+`docs/plans/v0.2.10/test_result/2026-12-18-w4-progress.md`.
+Start a session with: "Continue v0.2.10 on branch feat/channels-w4 -
 read HANDOFF.md first, use ponytail."
 Repo rule: **ask before committing or pushing**. Do not commit merely because
 the tree is green.

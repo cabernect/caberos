@@ -203,9 +203,13 @@ function SessionItem({
   const learning = useLearningSessions().has(session.id) || session.learning === true;
 
   const channelLabel = session.channel
-    ? { telegram: "TG", zalo_bot: "Zalo", discord: "DC", zalo_oa: "Zalo OA" }[
-        session.channel
-      ] || session.channel
+    ? {
+        telegram: "TG",
+        zalo_bot: "Zalo",
+        discord: "DC",
+        slack: "Slack",
+        zalo_oa: "Zalo OA",
+      }[session.channel] || session.channel
     : null;
 
   return (

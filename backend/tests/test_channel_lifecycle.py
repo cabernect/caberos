@@ -462,7 +462,7 @@ async def test_slack_handshake_verifies_workspace_identity_before_socket_error()
     assert channel.listener_owner_key() == "T123:B123"
     assert status["state"] == "error"
     assert status["ready"] is False
-    assert "socket mode is not implemented" in (status["error"] or "")
+    assert "app-level token" in (status["error"] or "")
     assert status["identity"]["team_id"] == "T123"
 
 
