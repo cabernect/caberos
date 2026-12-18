@@ -192,10 +192,32 @@ export function Channels() {
   const [addingChatFor, setAddingChatFor] = useState<string | null>(null);
   const [chatIdDraft, setChatIdDraft] = useState<Record<string, string>>({});
 
+  // Merge an authoritative GET snapshot without clobbering newer SSE
+  // transitions — lifecycle.transition_at orders the two projections; all
+  // other fields always come from the snapshot.
+  const applyChannels = useCallback((chans: ChannelInfo[]) => {
+    setChannels((prev) =>
+      chans.map((ch) => {
+        const old = prev.find((p) => p.id === ch.id);
+        const oldTs = old?.lifecycle?.transition_at ?? "";
+        const newTs = ch.lifecycle?.transition_at ?? "";
+        return old && oldTs > newTs ? { ...ch, lifecycle: old.lifecycle } : ch;
+      }),
+    );
+  }, []);
+
+  const resyncChannels = useCallback(async () => {
+    try {
+      applyChannels(await api.listChannels());
+    } catch {
+      // Transient — the next reconnect or user action retries.
+    }
+  }, [applyChannels]);
+
   const fetchData = useCallback(async () => {
     try {
       const [chans, ags] = await Promise.all([api.listChannels(), api.listAgents()]);
-      setChannels(chans);
+      applyChannels(chans);
       setAgents(ags);
       if (ags.length > 0 && !agentId) setAgentId(ags[0].id);
     } catch {
@@ -203,34 +225,58 @@ export function Channels() {
     } finally {
       setLoading(false);
     }
-  }, [agentId]);
+  }, [agentId, applyChannels]);
 
   useEffect(() => {
     fetchData();
   }, [fetchData]);
 
-  // Live lifecycle fan-out — connection state changes push instead of
-  // requiring a manual reload. GET /api/channels stays authoritative.
+  // Live lifecycle fan-out with bounded reconnects. Each (re)subscription is
+  // followed by an authoritative GET resync on `hello` — subscribe happens
+  // before the snapshot read, so no transition can fall between them.
   useEffect(() => {
     const ac = new AbortController();
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, ms);
+        ac.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(t);
+            resolve();
+          },
+          { once: true },
+        );
+      });
+    let attempt = 0;
     (async () => {
-      try {
-        for await (const ev of api.streamChannelLifecycle(ac.signal)) {
-          setChannels((prev) =>
-            prev.map((ch) =>
-              ch.id === ev.id ||
-              (ev.id === null && ch.platform === ev.platform && ch.agent_id === ev.agent_id)
-                ? { ...ch, lifecycle: ev.lifecycle }
-                : ch,
-            ),
-          );
+      while (!ac.signal.aborted) {
+        try {
+          for await (const ev of api.streamChannelLifecycle(ac.signal)) {
+            if (ev.type === "hello") {
+              attempt = 0;
+              void resyncChannels();
+              continue;
+            }
+            setChannels((prev) =>
+              prev.map((ch) =>
+                ch.id === ev.id ||
+                (ev.id === null && ch.platform === ev.platform && ch.agent_id === ev.agent_id)
+                  ? { ...ch, lifecycle: ev.lifecycle }
+                  : ch,
+              ),
+            );
+          }
+        } catch {
+          // Stream dropped — backoff below, then resubscribe.
         }
-      } catch {
-        // Stream dropped — state resyncs on next fetchData.
+        if (ac.signal.aborted) break;
+        attempt += 1;
+        await sleep(Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5)));
       }
     })();
     return () => ac.abort();
-  }, []);
+  }, [resyncChannels]);
 
   const handleLogout = async () => {
     try {
