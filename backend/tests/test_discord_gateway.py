@@ -11,6 +11,7 @@ from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
 from agentos.channels import admission
+from agentos.channels import discord as discord_module
 from agentos.channels.discord import (
     DISCORD_GATEWAY_INTENTS,
     DISCORD_GATEWAY_RECONNECT_CLOSE_CODE,
@@ -691,6 +692,39 @@ async def test_delivery_distinguishes_rejected_from_ambiguous(monkeypatch):
     ambiguous = await ch.deliver(OutboundMessage(session_id="s", text="x", chat_id="c"))
     assert ambiguous["parts"][0]["status"] == "uncertain"
     assert ambiguous["uncertain"] is True
+
+
+@pytest.mark.asyncio
+async def test_discord_api_sends_required_user_agent(monkeypatch):
+    seen = {}
+
+    class FakeResponse:
+        status_code = 200
+        text = "{}"
+        headers = {}
+
+        def json(self):
+            return {"id": "bot-1"}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url, headers=None):
+            seen["headers"] = headers
+            return FakeResponse()
+
+    monkeypatch.setattr(discord_module.httpx, "AsyncClient", FakeClient)
+    ch = DiscordChannel(bot_token="token", agent_id="agent-1")
+
+    assert await ch._call_api("/users/@me") == {"id": "bot-1"}
+    assert seen["headers"]["User-Agent"].startswith("DiscordBot (")
 
 
 @pytest.mark.asyncio

@@ -28,6 +28,7 @@ import httpx
 from websockets.asyncio.client import connect as websocket_connect
 from websockets.exceptions import ConnectionClosed
 
+from .. import __version__ as _AGENTOS_VERSION
 from ..pipeline import Attachment, InboundMessage
 from ..ssl_utils import SSL_CERT_PATH
 from .base import Channel, OutboundFile, OutboundMessage, OutputConstraints
@@ -43,6 +44,7 @@ from .registry import register_channel_class
 log = logging.getLogger(__name__)
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
+DISCORD_USER_AGENT = f"DiscordBot (https://github.com/cabernect/caberos, {_AGENTOS_VERSION})"
 
 # Discord CDN hosts allowed for inbound attachment downloads (W6). Bots can
 # upload up to 25 MiB per file on unboosted servers — tighten, never loosen.
@@ -287,6 +289,7 @@ class DiscordChannel(Channel):
             ssl=tls,
             max_size=8 * 1024 * 1024,
             open_timeout=10,
+            user_agent_header=DISCORD_USER_AGENT,
         ) as ws:
             self._gateway_ws = ws
             try:
@@ -942,7 +945,7 @@ class DiscordChannel(Channel):
     ) -> dict[str, Any]:
         """POST multipart/form-data — payload_json plus one file part."""
         url = f"{DISCORD_API_BASE}{path}"
-        headers = {"Authorization": self._auth_header}
+        headers = {"Authorization": self._auth_header, "User-Agent": DISCORD_USER_AGENT}
         async with httpx.AsyncClient(timeout=120, verify=SSL_CERT_PATH) as client:
             for attempt in range(2):
                 resp = await client.post(
@@ -968,7 +971,7 @@ class DiscordChannel(Channel):
     async def _call_api(self, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         """Call a Discord API endpoint, with one explicit 429 retry at most."""
         url = f"{DISCORD_API_BASE}{path}"
-        headers = {"Authorization": self._auth_header}
+        headers = {"Authorization": self._auth_header, "User-Agent": DISCORD_USER_AGENT}
         async with httpx.AsyncClient(timeout=30, verify=SSL_CERT_PATH) as client:
             for attempt in range(2):
                 if body is not None:
