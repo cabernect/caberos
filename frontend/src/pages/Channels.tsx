@@ -194,14 +194,16 @@ export function Channels() {
 
   // Merge an authoritative GET snapshot without clobbering newer SSE
   // transitions — lifecycle.transition_at orders the two projections; all
-  // other fields always come from the snapshot.
+  // other fields always come from the snapshot. Config-level projections
+  // (disabled / token missing / not running) carry transition_at: null and
+  // describe current truth, so they always replace cached adapter state.
   const applyChannels = useCallback((chans: ChannelInfo[]) => {
     setChannels((prev) =>
       chans.map((ch) => {
-        const old = prev.find((p) => p.id === ch.id);
-        const oldTs = old?.lifecycle?.transition_at ?? "";
-        const newTs = ch.lifecycle?.transition_at ?? "";
-        return old && oldTs > newTs ? { ...ch, lifecycle: old.lifecycle } : ch;
+        const old = prev.find((p) => p.id === ch.id)?.lifecycle;
+        const newTs = ch.lifecycle?.transition_at ?? null;
+        if (!old || newTs === null) return ch;
+        return (old.transition_at ?? "") > newTs ? { ...ch, lifecycle: old } : ch;
       }),
     );
   }, []);
