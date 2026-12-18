@@ -238,6 +238,40 @@ async def test_webhook_overload_is_refused_before_ack_or_admission(db, monkeypat
 
 
 @pytest.mark.asyncio
+async def test_discord_public_webhook_is_rejected_before_parsing(db):
+    config = ChannelConfig(
+        id="cfg-discord-webhook-reject",
+        platform="discord",
+        agent_id="agent-discord-webhook-reject",
+        encrypted_bot_token=encrypt("discord-token"),
+        webhook_secret="",
+        enabled=True,
+        mode="gateway",
+    )
+    db.add(config)
+    await db.commit()
+
+    async def override_db():
+        yield db
+
+    app.dependency_overrides[get_db] = override_db
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(
+                "/api/channels/discord/webhook?agent_id=agent-discord-webhook-reject",
+                content=b"not-json",
+                headers={"Content-Type": "application/json", "X-Webhook-Secret": "forged"},
+            )
+            assert response.status_code == 410
+            assert "Gateway" in response.json()["detail"]
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+    count = (await db.execute(select(func.count()).select_from(ChannelAdmission))).scalar_one()
+    assert count == 0
+
+
+@pytest.mark.asyncio
 async def test_zalo_oa_platform_signature_admission(db, monkeypatch):
     config = ChannelConfig(
         id="cfg-zalo-oa-webhook",

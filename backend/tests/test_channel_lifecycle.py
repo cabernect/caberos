@@ -464,3 +464,64 @@ async def test_slack_handshake_verifies_workspace_identity_before_socket_error()
     assert status["ready"] is False
     assert "socket mode is not implemented" in (status["error"] or "")
     assert status["identity"]["team_id"] == "T123"
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_transitions_broadcast_channel_activity():
+    from agentos import channel_activity
+
+    ch = LifecycleFakeChannel("secret-token", AGENT)
+    ch.channel_config_id = "cfg-1"
+    queue = channel_activity.subscribe()
+    try:
+        await ch.start("polling")
+        events = []
+        while not queue.empty():
+            events.append(queue.get_nowait())
+        states = [e["lifecycle"]["state"] for e in events]
+        assert states[0] == "connecting"
+        assert states[-1] == "ready"
+        last = events[-1]
+        assert last["type"] == "channel_lifecycle"
+        assert last["id"] == "cfg-1"
+        assert last["platform"] == PLATFORM
+        assert last["agent_id"] == AGENT
+        assert last["lifecycle"]["ready"] is True
+        assert last["lifecycle"]["identity"] == {"id": "bot-1", "username": "fakebot"}
+    finally:
+        channel_activity.unsubscribe(queue)
+        await ch.stop()
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_error_broadcast_redacts_secrets():
+    from agentos import channel_activity
+
+    ch = LifecycleFakeChannel("secret-token", AGENT)
+    ch.channel_config_id = "cfg-2"
+    queue = channel_activity.subscribe()
+    try:
+        await ch.start("polling")
+        while not queue.empty():
+            queue.get_nowait()
+        ch._set_lifecycle("error", RuntimeError("boom secret-token"))
+        payload = queue.get_nowait()
+        assert payload["lifecycle"]["state"] == "error"
+        assert "secret-token" not in (payload["lifecycle"]["error"] or "")
+    finally:
+        channel_activity.unsubscribe(queue)
+        await ch.stop()
+
+
+@pytest.mark.asyncio
+async def test_channel_lifecycle_stream_endpoint_hello():
+    from types import SimpleNamespace
+
+    from agentos.api.channels import channel_lifecycle_stream
+
+    resp = await channel_lifecycle_stream(_op=SimpleNamespace())
+    assert resp.media_type == "text/event-stream"
+    stream = resp.body_iterator
+    first = await stream.__anext__()
+    assert '"type": "hello"' in first
+    await stream.aclose()

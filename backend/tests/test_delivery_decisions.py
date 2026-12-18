@@ -80,6 +80,7 @@ async def env(db, monkeypatch):
     await db.commit()
 
     ch = _FakeChannel(AGENT_ID)
+    ch.channel_config_id = "chan-1"
     _active_channels[(PLATFORM, AGENT_ID)] = ch
     yield ch
     _active_channels.pop((PLATFORM, AGENT_ID), None)
@@ -626,7 +627,7 @@ async def test_decision_rejects_chat_outside_allowlist(db, env):
 
 
 @pytest.mark.asyncio
-async def test_decision_allows_any_chat_on_open_channel(db):
+async def test_decision_allows_any_chat_on_open_channel(db, monkeypatch):
     db.add(
         ChannelConfig(
             id="chan-open",
@@ -639,6 +640,9 @@ async def test_decision_allows_any_chat_on_open_channel(db):
     )
     db.add(Agent(id="open-agent", name="Open Agent", enabled=True))
     await db.commit()
+    channel = _FakeChannel("open-agent")
+    channel.channel_config_id = "chan-open"
+    monkeypatch.setitem(_active_channels, (PLATFORM, "open-agent"), channel)
     reply = await try_channel_decision(
         platform=PLATFORM, agent_id="open-agent", chat_id="stranger", text="approve deadbeef"
     )
@@ -981,6 +985,67 @@ async def test_decision_revalidates_current_channel_config(db, env):
 
 
 @pytest.mark.asyncio
+async def test_decision_revalidates_authority_after_thread_lookup(db, env, monkeypatch):
+    await _seed_run(db)
+    approval = await _add_pending_approval(db, "r1", "decision-authority-race")
+    cfg = await db.get(ChannelConfig, "chan-1")
+    cfg.extra_config = json.dumps({"allowed_chat_ids": ["parent-1"]})
+    await db.commit()
+
+    async def verifier(chat_id, allowed):
+        cfg.enabled = False
+        await db.commit()
+        _active_channels.pop((PLATFORM, AGENT_ID), None)
+        return True
+
+    monkeypatch.setattr(env, "chat_allowed_verified", verifier)
+
+    reply = await try_channel_decision(
+        platform=PLATFORM,
+        agent_id=AGENT_ID,
+        chat_id="thread-1",
+        text=f"approve {decision_ref(approval.id)}",
+    )
+
+    assert "cannot send decisions" in reply
+    await db.refresh(approval)
+    assert approval.status == "pending"
+    approval_registry.cleanup(approval.id)
+
+
+@pytest.mark.asyncio
+async def test_notify_pending_decision_revalidates_before_prompt(db, env, monkeypatch):
+    from agentos.channels.decisions import notify_pending_decision
+
+    await _seed_run(db, session_channel=PLATFORM)
+    cfg = await db.get(ChannelConfig, "chan-1")
+    cfg.extra_config = json.dumps({"allowed_chat_ids": ["parent-1"]})
+    await db.commit()
+
+    async def verifier(chat_id, allowed):
+        cfg.enabled = False
+        await db.commit()
+        _active_channels.pop((PLATFORM, AGENT_ID), None)
+        return True
+
+    monkeypatch.setattr(env, "chat_allowed_verified", verifier)
+    approval = ApprovalRequest(
+        id=str(uuid.uuid4()),
+        run_id="r1",
+        call_id="call-notify-race",
+        capability_name="terminal",
+        args="{}",
+        status="pending",
+    )
+    db.add(approval)
+    await db.commit()
+
+    await notify_pending_decision(run_id="r1", request_id=approval.id, kind="approval")
+
+    assert env.delivered == []
+
+
+@pytest.mark.asyncio
 async def test_decision_bypasses_queued_admissions_without_new_run(db, env, monkeypatch):
     """D05: a waiting run remains resolvable while ordinary work is queued.
 
@@ -1290,6 +1355,34 @@ async def test_notify_pending_decision_uses_session_reply_address(db, env):
         "thread_id": "topic-7",
         "reply_to_message_id": "m-9",
     }
+
+
+@pytest.mark.asyncio
+async def test_notify_pending_decision_uses_platform_thread_verifier(db, env, monkeypatch):
+    from agentos.channels.decisions import notify_pending_decision
+
+    cfg = await db.get(ChannelConfig, "chan-1")
+    cfg.extra_config = json.dumps({"allowed_chat_ids": ["parent-1"]})
+    await _seed_run(db, session_channel=PLATFORM)
+
+    async def verifier(chat_id, allowed):
+        return chat_id == CHAT and "parent-1" in allowed
+
+    monkeypatch.setattr(env, "chat_allowed_verified", verifier)
+    approval = ApprovalRequest(
+        id=str(uuid.uuid4()),
+        run_id="r1",
+        call_id="call-thread-verified",
+        capability_name="terminal",
+        args="{}",
+        status="pending",
+    )
+    db.add(approval)
+    await db.commit()
+
+    await notify_pending_decision(run_id="r1", request_id=approval.id, kind="approval")
+
+    assert len(env.delivered) == 1
 
 
 @pytest.mark.asyncio

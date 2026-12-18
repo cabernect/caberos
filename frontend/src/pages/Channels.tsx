@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { Plus, MessageCircle, Search, Settings2, MoreHorizontal, TriangleAlert, Trash2, X } from "lucide-react";
 import { DashboardSidebar, NAV_ROUTES, type NavKey } from "@/components/DashboardSidebar";
@@ -35,7 +35,7 @@ const PLATFORMS: PlatformMeta[] = [
 
 const PLATFORM_MODES: Record<string, string[]> = {
   telegram: ["polling", "webhook"],
-  discord: ["webhook", "gateway"],
+  discord: ["gateway"],
   zalo_oa: ["webhook"],
   zalo_bot: ["polling", "webhook"],
   slack: ["socket"],
@@ -70,7 +70,7 @@ function modeNote(platform: string, mode: string, supported?: string[]): string 
     return `Legacy ${MODE_LABELS[mode] ?? mode} mode is not supported for this platform. It is shown honestly, not converted; choose a supported mode to reconnect.`;
   }
   if (mode === "gateway") {
-    return "Discord Gateway is validated as a platform mode, but the streaming listener lands in W3. The channel will show an honest connection error until then.";
+    return "Discord Gateway runs locally from this machine — no public callback URL. Enable Message Content Intent and invite the bot with channel read/send permissions.";
   }
   if (mode === "socket") {
     return "Socket Mode uses both the Slack bot token and app-level token. The listener lands in W4; until then identity is verified but no Slack messages are accepted.";
@@ -192,10 +192,34 @@ export function Channels() {
   const [addingChatFor, setAddingChatFor] = useState<string | null>(null);
   const [chatIdDraft, setChatIdDraft] = useState<Record<string, string>>({});
 
+  // Merge an authoritative GET snapshot without clobbering newer SSE
+  // transitions — lifecycle.transition_at orders the two projections; all
+  // other fields always come from the snapshot. Config-level projections
+  // (disabled / token missing / not running) carry transition_at: null and
+  // describe current truth, so they always replace cached adapter state.
+  const applyChannels = useCallback((chans: ChannelInfo[]) => {
+    setChannels((prev) =>
+      chans.map((ch) => {
+        const old = prev.find((p) => p.id === ch.id)?.lifecycle;
+        const newTs = ch.lifecycle?.transition_at ?? null;
+        if (!old || newTs === null) return ch;
+        return (old.transition_at ?? "") > newTs ? { ...ch, lifecycle: old } : ch;
+      }),
+    );
+  }, []);
+
+  const resyncChannels = useCallback(async () => {
+    try {
+      applyChannels(await api.listChannels());
+    } catch {
+      // Transient — the next reconnect or user action retries.
+    }
+  }, [applyChannels]);
+
   const fetchData = useCallback(async () => {
     try {
       const [chans, ags] = await Promise.all([api.listChannels(), api.listAgents()]);
-      setChannels(chans);
+      applyChannels(chans);
       setAgents(ags);
       if (ags.length > 0 && !agentId) setAgentId(ags[0].id);
     } catch {
@@ -203,11 +227,58 @@ export function Channels() {
     } finally {
       setLoading(false);
     }
-  }, [agentId]);
+  }, [agentId, applyChannels]);
 
   useEffect(() => {
     fetchData();
   }, [fetchData]);
+
+  // Live lifecycle fan-out with bounded reconnects. Each (re)subscription is
+  // followed by an authoritative GET resync on `hello` — subscribe happens
+  // before the snapshot read, so no transition can fall between them.
+  useEffect(() => {
+    const ac = new AbortController();
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, ms);
+        ac.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(t);
+            resolve();
+          },
+          { once: true },
+        );
+      });
+    let attempt = 0;
+    (async () => {
+      while (!ac.signal.aborted) {
+        try {
+          for await (const ev of api.streamChannelLifecycle(ac.signal)) {
+            if (ev.type === "hello") {
+              attempt = 0;
+              void resyncChannels();
+              continue;
+            }
+            setChannels((prev) =>
+              prev.map((ch) =>
+                ch.id === ev.id ||
+                (ev.id === null && ch.platform === ev.platform && ch.agent_id === ev.agent_id)
+                  ? { ...ch, lifecycle: ev.lifecycle }
+                  : ch,
+              ),
+            );
+          }
+        } catch {
+          // Stream dropped — backoff below, then resubscribe.
+        }
+        if (ac.signal.aborted) break;
+        attempt += 1;
+        await sleep(Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5)));
+      }
+    })();
+    return () => ac.abort();
+  }, [resyncChannels]);
 
   const handleLogout = async () => {
     try {
@@ -690,7 +761,7 @@ export function Channels() {
                       )}
 
                       {/* Webhook URL (only shown for webhook mode) */}
-                      {ch.mode === "webhook" && (
+                      {ch.mode === "webhook" && ch.platform !== "discord" && (
                         <div className="mt-3">
                           <label className="mb-1 block text-[11px] text-[var(--ink-3)]">Webhook URL</label>
                           <div
@@ -717,11 +788,10 @@ export function Channels() {
             })()}
           </div>
 
-          {/* Available to connect — platforms without a channel yet */}
+          {/* Available to connect — every platform stays listed; multiple
+              connections per platform are allowed (one per agent). */}
           {(() => {
-            const used = new Set(channels.map((c) => c.platform));
-            const available = PLATFORMS.filter((p) => !used.has(p.value));
-            if (available.length === 0) return null;
+            const available = PLATFORMS;
             return (
               <aside>
                 <p className="mb-2 text-[11px] font-medium uppercase tracking-wider text-ink-faint">
@@ -790,6 +860,7 @@ export function Channels() {
           agentId={agentId}
           setAgentId={setAgentId}
           agents={agents}
+          channels={channels}
           botToken={botToken}
           setBotToken={setBotToken}
           appToken={appToken}
@@ -933,27 +1004,29 @@ function EditChannelModal({
               </div>
             )}
 
-            <div>
-              <label className="mb-1 block text-[12px] text-ink-muted">Webhook Secret</label>
-              <input
-                type="password"
-                value={secret}
-                onChange={(e) => setSecret(e.target.value)}
-                disabled={clearSecret}
-                placeholder={
-                  channel.has_webhook_secret
-                    ? "•••••••• (leave blank to keep current)"
-                    : "Secret token for webhook validation"
-                }
-                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none disabled:opacity-50"
-              />
-              {channel.has_webhook_secret && (
-                <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[12px] text-ink-muted">
-                  <input type="checkbox" checked={clearSecret} onChange={(e) => setClearSecret(e.target.checked)} />
-                  Remove stored webhook secret
-                </label>
-              )}
-            </div>
+            {channel.platform !== "discord" && (
+              <div>
+                <label className="mb-1 block text-[12px] text-ink-muted">Webhook Secret</label>
+                <input
+                  type="password"
+                  value={secret}
+                  onChange={(e) => setSecret(e.target.value)}
+                  disabled={clearSecret}
+                  placeholder={
+                    channel.has_webhook_secret
+                      ? "•••••••• (leave blank to keep current)"
+                      : "Secret token for webhook validation"
+                  }
+                  className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none disabled:opacity-50"
+                />
+                {channel.has_webhook_secret && (
+                  <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-[12px] text-ink-muted">
+                    <input type="checkbox" checked={clearSecret} onChange={(e) => setClearSecret(e.target.checked)} />
+                    Remove stored webhook secret
+                  </label>
+                )}
+              </div>
+            )}
 
             <div>
               <label className="mb-1 block text-[12px] text-ink-muted">Mode</label>
@@ -973,7 +1046,7 @@ function EditChannelModal({
               <p className="mt-1.5 text-[11px] text-ink-faint">
                 {modeNote(channel.platform, mode, channel.supported_modes)}
               </p>
-              {mode === "webhook" && channel.webhook_url && (
+              {mode === "webhook" && channel.platform !== "discord" && channel.webhook_url && (
                 <div className="mt-2">
                   <div className="break-all rounded-lg border border-line bg-surface px-3 py-2 font-mono text-[11px] text-ink-2">
                     {window.location.origin}{channel.webhook_url}
@@ -981,7 +1054,6 @@ function EditChannelModal({
                   <p className="mt-1 text-[11px] text-ink-faint">
                     Set this as your bot's webhook URL
                     {channel.platform === "telegram" ? " via @BotFather → /setwebhook" : ""}
-                    {channel.platform === "discord" ? " in Discord Developer Portal → Webhooks" : ""}
                     {channel.platform === "zalo_oa" ? " in OA Manager → Webhook settings (HTTPS required)" : ""}
                     {channel.platform === "zalo_bot" ? " — CaberOS auto-registers on startup" : ""}
                   </p>
@@ -1010,6 +1082,7 @@ function AddChannelModal({
   agentId,
   setAgentId,
   agents,
+  channels,
   botToken,
   setBotToken,
   appToken,
@@ -1032,6 +1105,7 @@ function AddChannelModal({
   agentId: string;
   setAgentId: (v: string) => void;
   agents: Agent[];
+  channels: ChannelInfo[];
   botToken: string;
   setBotToken: (v: string) => void;
   appToken: string;
@@ -1058,6 +1132,21 @@ function AddChannelModal({
   }, [onClose]);
 
   const info = platformInfo(platform);
+
+  // One channel per (platform, agent) — multi-channel means picking a
+  // different agent, so only agents without this platform are offered.
+  const agentOptions = useMemo(
+    () =>
+      agents.filter(
+        (a) => !channels.some((c) => c.platform === platform && c.agent_id === a.id),
+      ),
+    [agents, channels, platform],
+  );
+  useEffect(() => {
+    if (agentOptions.length > 0 && !agentOptions.some((a) => a.id === agentId)) {
+      setAgentId(agentOptions[0].id);
+    }
+  }, [agentOptions, agentId, setAgentId]);
 
   return (
     <div
@@ -1110,12 +1199,22 @@ function AddChannelModal({
               <p className="mt-1.5 text-[11px] text-ink-faint">{info.hint}</p>
             </div>
 
-            <FieldSelect
-              label="Replies with"
-              value={agentId}
-              options={agents.map((a) => ({ value: a.id, label: a.name }))}
-              onChange={setAgentId}
-            />
+            {agentOptions.length > 0 ? (
+              <FieldSelect
+                label="Replies with"
+                value={agentId}
+                options={agentOptions.map((a) => ({ value: a.id, label: a.name }))}
+                onChange={setAgentId}
+              />
+            ) : (
+              <div>
+                <label className="mb-1 block text-[12px] text-ink-muted">Replies with</label>
+                <p className="rounded-lg border border-line bg-sunken px-3 py-2 text-[12px] text-ink-muted">
+                  Every agent already has a {info.label} channel — remove one first or pick
+                  another platform.
+                </p>
+              </div>
+            )}
 
             <div>
               <label className="mb-1 block text-[12px] text-ink-muted">Bot Token</label>
@@ -1141,18 +1240,20 @@ function AddChannelModal({
               </div>
             )}
 
-            <div>
-              <label className="mb-1 block text-[12px] text-ink-muted">
-                Webhook Secret (optional)
-              </label>
-              <input
-                type="password"
-                value={webhookSecret}
-                onChange={(e) => setWebhookSecret(e.target.value)}
-                placeholder="Secret token for webhook validation"
-                className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
-              />
-            </div>
+            {platform !== "discord" && (
+              <div>
+                <label className="mb-1 block text-[12px] text-ink-muted">
+                  Webhook Secret (optional)
+                </label>
+                <input
+                  type="password"
+                  value={webhookSecret}
+                  onChange={(e) => setWebhookSecret(e.target.value)}
+                  placeholder="Secret token for webhook validation"
+                  className="w-full rounded-lg border border-line bg-surface px-3 py-2 text-[13px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+                />
+              </div>
+            )}
 
             {requiresExplicitAccess(platform) && (
               <div>
@@ -1226,7 +1327,7 @@ function AddChannelModal({
 
         <div className="flex justify-end gap-2 border-t border-line px-5 py-3.5">
           <Button variant="secondary" onClick={onClose}>Cancel</Button>
-          <Button onClick={onSubmit} disabled={saving}>
+          <Button onClick={onSubmit} disabled={saving || agentOptions.length === 0}>
             {saving ? "Saving…" : "Add channel"}
           </Button>
         </div>

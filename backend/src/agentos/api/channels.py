@@ -7,6 +7,7 @@ DELETE /api/channels/{id}                 — remove a channel config
 POST   /api/channels/{id}/test            — send a test message
 """
 
+import asyncio
 import hmac
 import json
 import logging
@@ -15,6 +16,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -158,6 +160,37 @@ async def list_channels(
     result = await db.execute(select(ChannelConfig).order_by(ChannelConfig.platform))
     configs = result.scalars().all()
     return [_config_to_out(c) for c in configs]
+
+
+@router.get("/stream")
+async def channel_lifecycle_stream(_op=Depends(require_operator)) -> StreamingResponse:
+    """SSE fan-out of channel lifecycle transitions.
+
+    Transient UI state only — nothing persisted; a missed frame is safe
+    because GET /api/channels remains the authoritative projection.
+    """
+    from .. import channel_activity
+
+    queue = channel_activity.subscribe()
+
+    async def gen():
+        try:
+            yield f"data: {json.dumps({'type': 'hello'})}\n\n"
+            while True:
+                try:
+                    payload = await asyncio.wait_for(queue.get(), timeout=25.0)
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                yield f"data: {json.dumps(payload)}\n\n"
+        finally:
+            channel_activity.unsubscribe(queue)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("")
@@ -500,6 +533,10 @@ async def webhook_receiver(
 
     if config is None:
         raise HTTPException(404, f"No {platform} channel for agent {agent_id}")
+    if platform == "discord":
+        raise HTTPException(
+            410, "Discord webhook ingress is unsupported; use Gateway mode for messages"
+        )
 
     # Read the exact bytes before authentication: Zalo OA's signature covers
     # the unchanged JSON body, so parsing/re-serializing it would verify the
@@ -559,7 +596,7 @@ async def webhook_receiver(
     ):
         return {"status": "chat_id"}
 
-    if not channel.chat_allowed(inbound.external_user_id):
+    if not await channel.chat_allowed_verified(inbound.external_user_id, channel.allowed_chat_ids):
         return {"status": "ignored", "reason": "chat not in allow list"}
 
     # Decision commands never fire on media — a caption can't authorize.

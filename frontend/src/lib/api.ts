@@ -13,6 +13,7 @@ import type {
   CapabilityInfo,
   ChannelInfo,
   ChannelChat,
+  ChannelLifecycleEvent,
   DashboardStats,
   HealthStatus,
   HeartbeatConfig,
@@ -1757,6 +1758,18 @@ export const api = {
 
   // Channels (external messaging — Telegram, Discord, Zalo, ...)
   listChannels: () => request<ChannelInfo[]>("/api/channels"),
+  // Transient lifecycle frames — connection state fan-out; GET /api/channels
+  // stays the authoritative projection. `hello` marks each (re)subscription so
+  // callers can resync the snapshot without missing the gap.
+  streamChannelLifecycle: async function* (
+    signal?: AbortSignal,
+  ): AsyncGenerator<ChannelLifecycleEvent | { type: "hello" }> {
+    for await (const payload of streamSseFrames("/api/channels/stream", signal)) {
+      if (payload?.type === "channel_lifecycle" || payload?.type === "hello") {
+        yield payload as ChannelLifecycleEvent | { type: "hello" };
+      }
+    }
+  },
   createChannel: (data: {
     platform: string;
     agent_id: string;

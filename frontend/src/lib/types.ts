@@ -1038,6 +1038,15 @@ export interface ChannelInfo {
   lifecycle?: ChannelLifecycle | null;
 }
 
+export interface ChannelLifecycleEvent {
+  type: "channel_lifecycle";
+  /** ChannelConfig row id — matches ChannelInfo.id; null for unattached adapters. */
+  id: string | null;
+  platform: string;
+  agent_id: string;
+  lifecycle: ChannelLifecycle;
+}
+
 export interface ChannelChat {
   chat_id: string;
   /** passes the channel's inbound allow-list policy */

@@ -35,6 +35,7 @@ dependencies = [
     "sqlite-vec>=0.1.9",
     "trafilatura>=2.2.0",
     "uvicorn[standard]>=0.51.0",
+    "websockets==16.1.1",
 ]
 
 [project.optional-dependencies]

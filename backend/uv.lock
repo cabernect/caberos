@@ -42,6 +42,7 @@ dependencies = [
     { name = "sqlite-vec" },
     { name = "trafilatura" },
     { name = "uvicorn", extra = ["standard"] },
+    { name = "websockets" },
 ]
 
 [package.optional-dependencies]
@@ -88,6 +89,7 @@ requires-dist = [
     { name = "sqlite-vec", specifier = ">=0.1.9" },
     { name = "trafilatura", specifier = ">=2.2.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.51.0" },
+    { name = "websockets", specifier = "==16.1.1" },
 ]
 provides-extras = ["postgres"]
 

@@ -1,17 +1,25 @@
-# HANDOFF - v0.2.10 W2 channel foundation
+# HANDOFF - v0.2.10 W2/W3 channel work
 
-Branch: `feat/channels-w2`. W2.1/W2.3-W2.9 are implemented, with PR-review
-hardening through `481bc4a` plus a file-only snapshot delivery follow-up.
-PR #134 is open and updated.
-Plan spec: `docs/plans/v0.2.10/02-channel-foundation.md`.
+Branch: `feat/channels-w3`. W2.1/W2.3-W2.9 are merged through PR #134
+(`366934a`), including PR-review hardening through `481bc4a` and the
+file-only snapshot delivery follow-up `dbe59a7`.
+W3.1-W3.6 Discord Gateway implementation plus review hardening, the
+Discord-required User-Agent fix and the channel-lifecycle SSE stream are
+committed on this branch (PR #136). A partial live round-trip (guild-channel
+text in → agent run → REST reply accepted) was verified on 2026-12-18; the
+remaining W3.7 legs (DM, native thread, attachment, file-out, decision,
+reconnect) stay open.
+Plan specs: `docs/plans/v0.2.10/02-channel-foundation.md` and
+`docs/plans/v0.2.10/03-discord-gateway.md`.
 Progress evidence: `docs/plans/v0.2.10/test_result/2026-12-16-w2.1-w2.4-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.5-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.6-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.7-progress.md`,
 `docs/plans/v0.2.10/test_result/2026-12-16-w2.8-progress.md`,
-`docs/plans/v0.2.10/test_result/2026-12-17-w2.9-progress.md` and
-`docs/plans/v0.2.10/test_result/2026-12-17-w2-pr-review-hardening.md`.
-Start a session with: "Continue v0.2.10 W2 on branch feat/channels-w2 -
+`docs/plans/v0.2.10/test_result/2026-12-17-w2.9-progress.md`,
+`docs/plans/v0.2.10/test_result/2026-12-17-w2-pr-review-hardening.md` and
+`docs/plans/v0.2.10/test_result/2026-12-17-w3-progress.md`.
+Start a session with: "Continue v0.2.10 on branch feat/channels-w3 -
 read HANDOFF.md first, use ponytail."
 Repo rule: **ask before committing or pushing**. Do not commit merely because
 the tree is green.
@@ -264,7 +272,51 @@ the tree is green.
 - Regression coverage uses the real delivery helper and an actually missing
   snapshot file, not a mocked helper result.
 
+## Done in the W3 Discord Gateway commit
+
+- Discord normal-message ingress is Gateway-only. The adapter discovers
+  `/gateway/bot`, honors session-start limits, connects over the v10 JSON
+  websocket, handles HELLO/heartbeat ACK health/IDENTIFY/READY/RESUME,
+  sequence/session tracking, server reconnects, invalid sessions and fatal
+  close codes with bounded jittered reconnect backoff. `websockets==16.1.1`
+  is an explicit backend dependency.
+- Real `op=0/t=MESSAGE_CREATE` dispatch payloads normalize through W2. Own,
+  bot, webhook, system, edit/delete and malformed events drop before access
+  checks, CDN downloads, decision resolution or admission. Native Discord
+  conversation keys are `discord:<config>:<guild-or-dm-scope>:<actual channel
+  or thread id>`; dedup uses the real Discord message id.
+- Restricted thread access is fail-closed and verifies immutable parent
+  channel metadata through `GET /channels/{thread_id}`. Event-claimed parent
+  data is not authority. The verifier is shared by ingress, decision
+  resolution/notification and admission execution/dispatch revalidation.
+- Attachments remain deferred remote refs until access passes; existing
+  media count/size/total bounds and Discord CDN host restrictions apply before
+  materialization. Failures become visible notices.
+- Outbound Discord delivery posts to the actual channel/thread, preserves the
+  first-part message reference, suppresses all mention parsing, splits text at
+  2,000 chars and sends one multipart message per file under the 25 MiB cap.
+  HTTP 4xx is definitive failure; ambiguous transport outcomes are uncertain.
+  429 receives at most one explicit short `Retry-After` retry.
+- Legacy Discord webhook/polling configs fail visibly with migration guidance
+  rather than claiming connectivity. New Discord setup exposes Gateway only,
+  hides webhook URL/secret setup, and explains Message Content Intent plus
+  read/send/attach permissions. EN/VI docs and `docs/TECHNICAL.md` match.
+- PR #136 review hardening rejects Discord public webhook ingress before body
+  parsing/admission, revalidates channel ownership/enabled/access after any
+  awaited platform thread-parent lookup for admission, decision resolution and
+  pending-decision prompts, and closes client-initiated Gateway reconnects with
+  Discord's resumable `4000` code instead of `1000`.
+
+
 ## Verification already green for this slice
+
+W3 synthetic gates are recorded in `2026-12-17-w3-progress.md`: backend
+lint/format passed (**412 files**), the focused channel/gateway matrix passed
+(**285 tests**), the full backend suite passed (**2418 passed, 4 skipped**),
+frontend lint/build passed, website locale/check/build passed, and isolated
+browser QA passed with zero console errors. The PR #136 review-hardening
+slices are committed on this branch. These gates do not include a real
+Discord round-trip.
 
 W2.9 gates are recorded in `2026-12-17-w2.9-progress.md`: backend lint/format
 passed (**411 files**), the focused channel operations matrix passed
@@ -355,6 +407,15 @@ persisted that reply address without composite chat IDs, Edit round-tripped it,
 and a final clean navigation had zero console errors. Temporary screenshot:
 `w27-scheduler-thread-picker.png` under `/tmp/caberos-w25qa/shots/`.
 
+W3 browser QA used the same isolated environment and a synthetic legacy
+Discord row. Add Channel showed the explicit access choice, Gateway-only mode
+and corrected `Enable Message Content Intent` copy. The legacy row showed the
+visible migration error, Edit honestly offered `Webhook (legacy)` plus
+`Gateway`, no misleading Discord webhook URL/callback copy appeared, and the
+browser console/error capture was clean. Temporary screenshots include
+`w3-discord-gateway-add.png`, `w3-discord-legacy-error.png` and
+`w3-discord-legacy-edit.png` under `/tmp/caberos-w25qa/shots/`.
+
 ## Key decisions to not relitigate
 
 - Run linkage crash window: serialized per-conversation execution makes
@@ -376,11 +437,13 @@ and a final clean navigation had zero console errors. Temporary screenshot:
 
 ## Next in order
 
-1. W2 implementation and PR-review hardening are complete. Next is W3
-   Discord Gateway, but W3.7 needs live operator-authorized
-   credentials and W3.6 owns replacing misleading Discord callback guidance.
-   Check unfinished W0.6/W0.9 fixture/planning gates before relying on
-   Slack/Discord transport details.
+1. W3.1-W3.6 are implemented, synthetically verified and committed on
+   `feat/channels-w3`; review/merge the open W3 PR. W3.7 still needs live
+   operator-authorized Discord credentials for DM + guild-channel + thread +
+   attachment + decision + reconnect validation. Until then A11-A13 remain
+   unproven on the real platform.
+2. Next implementation work after W3 is W4 Slack Socket Mode. Check unfinished
+   W0.6/W0.9 fixture/planning gates before relying on Slack transport details.
 
 ## Gotchas
 
