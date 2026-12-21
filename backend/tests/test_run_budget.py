@@ -263,6 +263,72 @@ async def test_run_blocks_dispatch_on_ledger_spend(db):
 
 
 @pytest.mark.asyncio
+async def test_image_call_mid_run_counts_toward_next_gate(db):
+    """W5.12: chat below limit, then an image-kind ledger write (as a
+    tool would produce) pushes settled spend over — the NEXT dispatch
+    is denied even though total_cost never saw the image call."""
+    rid = str(uuid.uuid4())
+
+    class ImageHandler:
+        def __init__(self):
+            self.db = db
+            self.mediated = False
+
+        async def mediate(self, call, **kwargs):
+            if not self.mediated:
+                self.mediated = True
+                # Simulate the image tool's ledger write — attributed to
+                # the run, kind="image", priced.
+                db.add(_call(rid, 0.45, kind="image", purpose="image"))
+                await db.commit()
+            return SyscallResult(output={"ok": True}, allowed=True)
+
+    model = ScriptedModel(
+        [
+            ScriptedResponse(
+                tool_calls=[{"id": "t1", "name": "image_generate", "args": {}}],
+                cost=0.10,
+                cost_source="provider",
+            ),
+            ScriptedResponse(content="never reached"),
+        ]
+    )
+    config = AgentConfig(
+        id="img-budget",
+        name="Img",
+        model=ModelConfig(provider_id="p", name="m"),
+        limits=Limits(max_cost_per_run=0.5),
+    )
+    result = await Harness(model=model).run(
+        agent_config=config,
+        session=None,
+        message="make an image",
+        syscall_handler=ImageHandler(),
+        run_id=rid,
+    )
+    # 0.10 chat + 0.45 image = 0.55 >= 0.5 → second dispatch blocked.
+    assert result.status == "limit_exceeded"
+    assert len(model.seen_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_charged_failed_call_still_counts(db):
+    """W5.12: a provider call that errored AFTER billing (status=error,
+    cost>0) still counts toward settled spend."""
+    rid = str(uuid.uuid4())
+    failed = _call(rid, 0.5)
+    failed.status = "error"
+    db.add(failed)
+    await db.commit()
+
+    harness = Harness(model=ScriptedModel([]))
+    error = await harness._cost_limit_error(
+        _gate_ctx(rid), max_cost=0.4, envelope_ceiling=0.4, is_budget_owner=True
+    )
+    assert error is not None
+
+
+@pytest.mark.asyncio
 async def test_cost_gate_exact_boundary_and_zero_ceiling(db):
     """Spend == ceiling blocks (>=, not >); a zero ceiling blocks any
     billable dispatch outright."""
