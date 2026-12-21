@@ -298,6 +298,8 @@ class SQLiteBackend(DatabaseBackend):
             ("memory_entries", "corrected_by", "VARCHAR(36)"),
             ("memory_entries", "corrected_at", "DATETIME"),
             ("sessions", "learning_receipt", "TEXT"),
+            # v0.2.10/W5 bounded close-retry policy state.
+            ("sessions", "close_retry_state", "TEXT"),
             # v0.2.10/D03 channel provenance + reply-address metadata.
             ("sessions", "channel_config_id", "VARCHAR(36)"),
             ("sessions", "conversation_key", "VARCHAR(512)"),

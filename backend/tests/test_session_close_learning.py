@@ -247,7 +247,7 @@ async def test_close_failure_leaves_open_with_scratch(db, monkeypatch):
         )
     await db.commit()
 
-    adapter = FakeAdapter(["summary v1", "not-json", "summary v2", EXTRACT_OK])
+    adapter = FakeAdapter(["summary v1", "not-json", EXTRACT_OK])
     _fake_registry(monkeypatch, adapter)
 
     with pytest.raises(RuntimeError):
@@ -261,13 +261,14 @@ async def test_close_failure_leaves_open_with_scratch(db, monkeypatch):
     )
     assert len(scratch) == 2  # retained for retry
 
-    # Retry — regenerated summary, FTS replaced, scratch cleared on clean.
-    await close_session(db, cfg, session, "c1")
+    # Retry — the committed summary is reused (no second paid call), the
+    # FTS row stays, scratch clears on the clean extraction.
+    await close_session(db, cfg, session, "c1", force=True)
     await db.refresh(session)
     assert session.closed is True
-    assert session.summary == "summary v2"
+    assert session.summary == "summary v1"
     fts = await db.execute(text("SELECT summary FROM session_summaries_fts WHERE session_id='s1'"))
-    assert fts.scalars().all() == ["summary v2"]
+    assert fts.scalars().all() == ["summary v1"]
     scratch = (
         (await db.execute(select(MemoryEntry).where(MemoryEntry.run_id.isnot(None))))
         .scalars()
@@ -698,13 +699,13 @@ async def test_empty_summary_refuses_close(db, monkeypatch):
 @pytest.mark.asyncio
 async def test_extraction_provider_error_then_retry(db, monkeypatch):
     cfg, session = await _seed_session(db)
-    adapter = FakeAdapter(["summary", RuntimeError("extract down"), "summary", EXTRACT_OK])
+    adapter = FakeAdapter(["summary", RuntimeError("extract down"), EXTRACT_OK])
     _fake_registry(monkeypatch, adapter)
     with pytest.raises(RuntimeError, match="extract down"):
         await close_session(db, cfg, session, "c1")
     await db.refresh(session)
     assert session.closed is False
-    await close_session(db, cfg, session, "c1")
+    await close_session(db, cfg, session, "c1", force=True)
     await db.refresh(session)
     assert session.closed is True
     durable = [
@@ -732,7 +733,7 @@ async def test_core_conflict_then_retry_deduped(db, monkeypatch):
             "core_source_ids": ["run-0-u"],
         }
     )
-    adapter = FakeAdapter(["summary", extract_with_core, "summary", extract_with_core])
+    adapter = FakeAdapter(["summary", extract_with_core, extract_with_core])
     _fake_registry(monkeypatch, adapter)
 
     from agentos.memory import core as core_mod
@@ -752,7 +753,7 @@ async def test_core_conflict_then_retry_deduped(db, monkeypatch):
     await db.refresh(session)
     assert session.closed is False
 
-    await close_session(db, cfg, session, "c1")
+    await close_session(db, cfg, session, "c1", force=True)
     await db.refresh(session)
     assert session.closed is True
     durable = [
@@ -766,7 +767,7 @@ async def test_store_snippet_failure_retry_no_dup(db, monkeypatch):
     """Persistence failure inside extraction → close fails; retry must not
     duplicate the durable entry."""
     cfg, session = await _seed_session(db)
-    adapter = FakeAdapter(["summary", EXTRACT_OK, "summary", EXTRACT_OK])
+    adapter = FakeAdapter(["summary", EXTRACT_OK, EXTRACT_OK])
     _fake_registry(monkeypatch, adapter)
 
     from agentos.memory import recall
@@ -787,7 +788,7 @@ async def test_store_snippet_failure_retry_no_dup(db, monkeypatch):
     await db.refresh(session)
     assert session.closed is False
 
-    await close_session(db, cfg, session, "c1")
+    await close_session(db, cfg, session, "c1", force=True)
     await db.refresh(session)
     assert session.closed is True
     durable = [
@@ -1331,3 +1332,192 @@ async def test_close_summary_uses_rollup_plus_uncovered_tail(db, monkeypatch):
     extract_prompt = adapter.calls[1]["messages"][0]["content"]
     for text_ in ("correction-0", "answer-0", "question-0"):
         assert text_ in extract_prompt, "extract prompt lost " + text_
+
+
+# --- Bounded close-retry policy (v0.2.10/W5.5-W5.8) -------------------------
+
+
+@pytest.mark.asyncio
+async def test_close_failure_persists_backoff_and_gates_retry(db, monkeypatch):
+    """A failed close records attempts/deadline/stage on the session; an
+    immediate automatic retry dispatches nothing, and the same entry point
+    resumes once the deadline passes."""
+    from datetime import UTC, datetime, timedelta
+
+    cfg, session = await _seed_session(db)
+    adapter = FakeAdapter([RuntimeError("provider down"), "summary", EXTRACT_OK])
+    _fake_registry(monkeypatch, adapter)
+
+    with pytest.raises(RuntimeError, match="provider down"):
+        await close_session(db, cfg, session, "c1")
+    await db.refresh(session)
+    assert session.closed is False
+
+    state = json.loads(session.close_retry_state)
+    assert state["attempts"] == 1
+    assert state["exhausted"] is False
+    assert state["next_retry_at"] is not None
+    assert state["last_error"] == {"stage": "summary", "error": "RuntimeError"}
+    assert state["activity_token"]
+    calls_after_fail = len(adapter.calls)
+
+    # Backoff gate — the sweeper/lazy path shares this; no paid call fires.
+    await close_session(db, cfg, session, "c1")
+    assert len(adapter.calls) == calls_after_fail
+
+    # Deadline passed → the next automatic attempt runs and closes.
+    state["next_retry_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    session.close_retry_state = json.dumps(state)
+    await db.commit()
+    await close_session(db, cfg, session, "c1")
+    await db.refresh(session)
+    assert session.closed is True
+    assert session.close_retry_state is None
+
+
+@pytest.mark.asyncio
+async def test_close_retry_reuses_committed_summary(db, monkeypatch):
+    """A failure at extract must not re-pay the summary stage — the
+    committed summary is reused and only the failed stage re-dispatches."""
+    cfg, session = await _seed_session(db)
+    adapter = FakeAdapter(["summary v1", RuntimeError("extract down"), EXTRACT_OK])
+    _fake_registry(monkeypatch, adapter)
+
+    with pytest.raises(RuntimeError, match="extract down"):
+        await close_session(db, cfg, session, "c1")
+    await db.refresh(session)
+    assert session.closed is False
+    assert session.summary == "summary v1"  # committed before extract failed
+    calls_after_fail = len(adapter.calls)  # summary + extract = 2
+
+    await close_session(db, cfg, session, "c1", force=True)
+    await db.refresh(session)
+    assert session.closed is True
+    # Exactly ONE new model call — extraction only, no second summary.
+    assert len(adapter.calls) == calls_after_fail + 1
+    assert session.summary == "summary v1"
+    durable = [
+        e for e in (await db.execute(select(MemoryEntry))).scalars().all() if e.run_id is None
+    ]
+    assert len(durable) == 1
+
+
+@pytest.mark.asyncio
+async def test_close_retry_exhaustion_blocks_until_force(db, monkeypatch):
+    """Exhausted policy: automatic attempts never dispatch; an operator
+    ``force`` retry re-arms and closes."""
+    from agentos.memory import episodic as ep
+
+    cfg, session = await _seed_session(db)
+    adapter = FakeAdapter(["summary", EXTRACT_OK])
+    _fake_registry(monkeypatch, adapter)
+
+    session.close_retry_state = json.dumps(
+        {
+            "attempts": ep._CLOSE_RETRY_MAX_ATTEMPTS,
+            "next_retry_at": None,
+            "exhausted": True,
+            "last_error": {"stage": "extract", "error": "RuntimeError"},
+            "activity_token": ep._activity_token(session),
+            "generation": 3,
+        }
+    )
+    await db.commit()
+
+    await close_session(db, cfg, session, "c1")
+    assert adapter.calls == []  # exhausted — no endless paid calls
+
+    await close_session(db, cfg, session, "c1", force=True)
+    await db.refresh(session)
+    assert session.closed is True
+
+
+@pytest.mark.asyncio
+async def test_close_retry_policy_resets_on_new_activity(db, monkeypatch):
+    """Activity supersession is not a failure — a newer last_activity_at
+    re-arms an exhausted policy without any manual action."""
+    from datetime import UTC, datetime
+
+    from agentos.agent_service import create_agent
+    from agentos.memory import episodic as ep
+
+    cfg = _cfg()
+    await create_agent(db, cfg)
+    db.add(Contact(id="c1", channel="dashboard", bot_id="qa-agent", external_user_id="u1"))
+    await _seed_idle_session(db, "s-act", minutes_ago=60)
+    session = await db.get(Session, "s-act")
+    session.close_retry_state = json.dumps(
+        {
+            "attempts": ep._CLOSE_RETRY_MAX_ATTEMPTS,
+            "next_retry_at": None,
+            "exhausted": True,
+            "last_error": {"stage": "summary", "error": "RuntimeError"},
+            "activity_token": ep._activity_token(session),
+            "generation": 2,
+        }
+    )
+    await db.commit()
+
+    # Same activity → still exhausted, nothing dispatched.
+    adapter = FakeAdapter(["summary", EMPTY_EXTRACT])
+    _fake_registry(monkeypatch, adapter)
+    await close_session(db, cfg, session, "c1")
+    assert adapter.calls == []
+
+    # New activity → policy resets; the next close runs normally.
+    session.last_activity_at = datetime.now(UTC)
+    await db.commit()
+    await close_session(db, cfg, session, "c1")
+    await db.refresh(session)
+    assert session.closed is True
+
+
+@pytest.mark.asyncio
+async def test_overbudget_close_marks_policy_exhausted(db, monkeypatch):
+    """Deterministic failures (evidence can never fit the budget) exhaust
+    immediately instead of burning the full backoff schedule."""
+    from agentos.config_schema import Limits
+    from agentos.memory import episodic as ep
+
+    cfg, session = await _seed_session(db, tail_pad=20000)
+    cfg.limits = Limits(max_context_tokens=128)
+    adapter = FakeAdapter(["summary", EXTRACT_OK])
+    _fake_registry(monkeypatch, adapter)
+
+    with pytest.raises(ep.SessionClosePermanentError, match="input budget"):
+        await close_session(db, cfg, session, "c1")
+    await db.refresh(session)
+    assert session.closed is False
+    state = json.loads(session.close_retry_state)
+    assert state["exhausted"] is True
+    assert state["attempts"] == 1
+    assert state["last_error"]["stage"] == "summary"
+
+    await close_session(db, cfg, session, "c1")
+    assert adapter.calls == []
+
+
+@pytest.mark.asyncio
+async def test_sweeper_honors_close_retry_backoff(db, db_engine, monkeypatch):
+    """_sweep_once skips a session inside its backoff window and wakes at
+    the retry deadline instead of the fallback sleep."""
+    import agentos.main as main_mod
+    from agentos.agent_service import create_agent
+
+    cfg = _cfg()
+    await create_agent(db, cfg)
+    db.add(Contact(id="c1", channel="dashboard_chat", bot_id="qa-agent", external_user_id="u1"))
+    await db.commit()
+    await _seed_idle_session(db, "sw-backoff")
+
+    adapter = FakeAdapter([RuntimeError("provider down"), "summary", EMPTY_EXTRACT])
+    _fake_registry(monkeypatch, adapter)
+
+    await main_mod._sweep_once()  # first pass — close fails, backoff recorded
+    assert len(adapter.calls) == 1
+
+    calls_after_first = len(adapter.calls)
+    wait_seconds = await main_mod._sweep_once()  # inside backoff — must skip
+    assert len(adapter.calls) == calls_after_first
+    # Wakes at the ~60s retry deadline, not the 300s fallback.
+    assert 5.0 <= wait_seconds < 300.0

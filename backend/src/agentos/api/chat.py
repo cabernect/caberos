@@ -721,6 +721,23 @@ async def get_session_learning(
                 }
             )
 
+    # Bounded close-retry policy (W5.8): attempts, next eligible retry,
+    # exhaustion, and the redacted last failure — surfaced so the operator
+    # can see WHY a failed close isn't retrying yet.
+    close_retry = None
+    if session.close_retry_state:
+        try:
+            retry_parsed = _j.loads(session.close_retry_state)
+        except (TypeError, ValueError):
+            retry_parsed = None
+        if isinstance(retry_parsed, dict):
+            close_retry = {
+                "attempts": retry_parsed.get("attempts"),
+                "next_retry_at": retry_parsed.get("next_retry_at"),
+                "exhausted": bool(retry_parsed.get("exhausted")),
+                "last_error": retry_parsed.get("last_error"),
+            }
+
     # Learning receipts — the model calls the close itself made, for
     # trace drill-down (never reconstructed from timestamps).
     receipt_rows = list(
@@ -760,10 +777,46 @@ async def get_session_learning(
         "learning_state": state,
         "summary": session.summary,
         "receipt": receipt,
+        "close_retry": close_retry,
         "contributions": contributions,
         "contributions_truncated": len(contributions) >= 100,
         "receipts": receipts,
     }
+
+
+@router.post("/{agent_id}/sessions/{session_id}/retry-close")
+async def retry_session_close(
+    agent_id: str,
+    session_id: str,
+    operator: Operator = Depends(require_operator),
+) -> dict:
+    """Operator retry for a failed or exhausted session close (W5.8).
+
+    Re-arms the persisted backoff policy (``force``) and runs one close
+    attempt on its own DB session — the active-run and CAS guards inside
+    ``close_session`` still apply, so this can never close under live work.
+    """
+    from ..agent_service import get_active_config
+    from ..db import async_session_factory
+    from ..memory.episodic import close_session, spawn_close_task
+
+    async with async_session_factory() as db:
+        session = await db.get(Session, session_id)
+        if session is None or session.agent_id != agent_id:
+            raise HTTPException(status_code=404, detail="Session not found")
+        if session.closed:
+            raise HTTPException(status_code=409, detail="Session already closed")
+
+        async def _attempt() -> None:
+            async with async_session_factory() as owned:
+                sess = await owned.get(Session, session_id)
+                agent_config = await get_active_config(owned, agent_id)
+                if sess is None or sess.closed or agent_config is None:
+                    return
+                await close_session(owned, agent_config, sess, sess.contact_id, force=True)
+
+        spawn_close_task(_attempt())
+    return {"status": "retry_scheduled"}
 
 
 @router.get("/{agent_id}/session-activity/stream")

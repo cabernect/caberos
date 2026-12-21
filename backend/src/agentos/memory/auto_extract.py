@@ -26,6 +26,7 @@ from ..services import model_ledger
 from ..services.context_capture import capture_scope
 from . import core as core_mod
 from . import recall
+from .episodic import SessionClosePermanentError
 
 TERMINAL_STATUSES = ("completed", "failed", "stopped", "interrupted")
 
@@ -265,7 +266,9 @@ async def auto_extract_memory(
     )["tokens"]
     request_msgs = [{"role": "user", "content": f"{MEMORY_EXTRACTION_PROMPT}\n\n{payload}"}]
     if count_tokens(request_msgs, info["model_str"]) > budget:
-        raise RuntimeError("Memory extraction input exceeds the resolved input budget")
+        raise SessionClosePermanentError(
+            "Memory extraction input exceeds the resolved input budget"
+        )
 
     await db.commit()
     # Session-scoped extraction has no run of its own — link the latest

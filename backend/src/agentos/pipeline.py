@@ -1140,13 +1140,19 @@ class Pipeline:
         """Close one idle session on its own DB session."""
         from .agent_service import get_active_config
         from .db import async_session_factory
-        from .memory.episodic import close_session, session_idle_age_minutes
+        from .memory.episodic import (
+            close_retry_blocked,
+            close_session,
+            session_idle_age_minutes,
+        )
         from .models.session import Session
 
         try:
             async with async_session_factory() as owned:
                 sess = await owned.get(Session, sid)
-                if sess is None:
+                # Persisted backoff/exhaustion — run-start closes share the
+                # sweeper's schedule and cannot bypass it (W5.6).
+                if sess is None or close_retry_blocked(sess):
                     return
                 agent_config = await get_active_config(owned, aid)
                 if agent_config is None:

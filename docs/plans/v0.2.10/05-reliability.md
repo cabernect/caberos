@@ -4,38 +4,78 @@ Status: planned. Depends on W0; D07-D09. Owns A18-A21.
 
 ## Desktop Updates
 
-- [ ] W5.1 Verify the updater baseline shipped in v0.2.9 via merged PR #130:
+- [x] W5.1 Verify the updater baseline shipped in v0.2.9 via merged PR #130:
   emitter `action_path`, app fallback to About and availability-only dismissal.
   Reuse released code/tests; implement only reproduced remaining gaps.
-- [ ] W5.2 Verify query-driven tab changes while Settings is mounted; the
+  Verified: `UpdateChecker` emits `action_path=/settings?tab=about`,
+  `ENTITY_FALLBACK.app` deep-links the same place, and dismissal only
+  suppresses the `available` prompt (covered by updater tests).
+- [x] W5.2 Verify query-driven tab changes while Settings is mounted; the
   initial `useState` value alone is insufficient for subsequent navigation.
-  Cover legacy notifications without action paths and fresh emitted rows.
-- [ ] W5.3 Exercise dismissed availability -> About download -> navigate away
+  Covered legacy notifications without action paths and fresh emitted rows.
+  Gap reproduced and fixed: `ProvidersSettings` now resyncs `activeTab`
+  whenever the `?tab=` param changes; unknown values are ignored. Covered
+  by a mounted-navigation test plus live browser check of `?tab=about`.
+- [x] W5.3 Exercise dismissed availability -> About download -> navigate away
   -> progress/install -> ready -> explicit restart. Check failure visibility,
   retry, shared updater dedup, web mode and update-check polling protection.
   Retain ready state until restart; no automatic restart. Provide accessible
   status feedback and keyboard-operable actions.
+  Fixed gaps found during verification: error state had no retry path and
+  its dismiss button was a no-op — it now offers "Try again", dismissal
+  covers the error prompt per version, the progress bar exposes
+  `role=progressbar`, the message area is `aria-live`, and the dismiss
+  button has an accessible name. Covered by updater store/component tests.
 - [ ] W5.4 Reuse/extend regression tests through the real shared updater store with
   mocked Tauri plugin events, plus a browser UI journey and packaged desktop
   update/restart evidence. Type checking alone cannot prove this behavior.
+  Store/component tests extended (retry, dismissal, ready retention,
+  progressbar). Remaining: packaged desktop update/restart evidence —
+  requires a real released build with a pending update.
 
 ## Session-Close Retry
 
-- [ ] W5.5 Reproduce provider timeout/parse failure/core or summary CAS conflict
+- [x] W5.5 Reproduce provider timeout/parse failure/core or summary CAS conflict
   using fake providers and clocks. Audit sweeper and pipeline lazy-close entry
   points; identify which successful stages can be safely reused.
-- [ ] W5.6 Persist retry generation/count/deadline/exhaustion and redacted
+  Audited: sweeper (`main.py::_sweep_once`) and lazy run-start closes
+  (`pipeline.py::_close_one_idle`) both funnel into `close_session` on
+  dedicated DB sessions; per-session asyncio locks + the
+  `last_activity_at` CAS already serialize concurrent attempts. Reusable
+  stages identified: committed summary (`session.summary` + FTS row) and
+  the extract watermark (`learned_coverage` + `extracted-*` dedup keys).
+  Covered by fake-adapter tests: provider error, invalid JSON, core
+  conflict, persistence failure, CAS supersession.
+- [x] W5.6 Persist retry generation/count/deadline/exhaustion and redacted
   failure metadata. Apply one bounded backoff policy in the close module so
   run-start closures cannot bypass sweeper backoff. Distinguish activity
   supersession from retryable and permanent failure.
-- [ ] W5.7 Make concurrent closes claim/settle only owned work, avoid duplicate
+  Implemented: `sessions.close_retry_state` JSON
+  ({attempts, next_retry_at, exhausted, last_error{stage,error},
+  activity_token, generation}) patched on both backends. Policy lives in
+  `close_session` itself (60s→1h exponential, 6 attempts) so sweeper and
+  lazy closes share it; `close_retry_blocked`/`scheduled_close_retry_at`
+  let callers skip cheaply and the sweeper wakes at retry deadlines.
+  Supersession (CAS miss) records nothing; `SessionClosePermanentError`
+  (input-budget refusals) exhausts immediately; new activity or operator
+  `force` re-arms.
+- [x] W5.7 Make concurrent closes claim/settle only owned work, avoid duplicate
   extraction writes and repeated successful-stage charges, and recover after
   restart. Keep CAS protections: no closed/success claim on failure, no stale
   summary overwriting new activity, no reflection before close commit.
-- [ ] W5.8 Surface failure/next eligible retry/exhaustion in existing session
+  Summary reuse is scoped by `resumable` — only a persisted failure for the
+  CURRENT activity token reuses `session.summary`; a stale summary after
+  close+reopen regenerates (covered by test). Extraction stays incremental
+  via `learned_coverage`/dedup keys. State is persisted, so restart resumes
+  the schedule. CAS untouched.
+- [x] W5.8 Surface failure/next eligible retry/exhaustion in existing session
   details and allow an explicit operator retry. Test one failing session does
   not starve others, policy resets only on defined activity/manual action,
   and exhausted sessions do not trigger endless paid calls.
+  `GET .../learning` returns `close_retry`; `POST .../retry-close` runs a
+  forced attempt on its own DB session; the Conversation learning card shows
+  attempt/next-retry/exhausted and a Retry now button. Tests cover gating,
+  exhaustion, activity reset, sweeper starvation + deadline wake.
 
 ## Run Budget
 
