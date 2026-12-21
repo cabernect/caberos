@@ -78,6 +78,18 @@ _SLACK_FATAL_API_ERRORS = {
     "missing_scope",
 }
 
+# Slack can apply a request partially before failing — these outcomes are
+# ambiguous (the work may have landed), never safe to mark definitively
+# refused. Known ok:false refusals, 4xx and auth errors stay definitive.
+_SLACK_AMBIGUOUS_ERRORS = {
+    "internal_error",
+    "fatal_error",
+    "request_timeout",
+    "service_unavailable",
+    "invalid_response",
+    "unknown_error",
+}
+
 
 class SlackAPIError(RuntimeError):
     """Slack Web API failure. ``definitive`` means Slack processed and
@@ -174,6 +186,10 @@ class SlackChannel(Channel):
             )
         self._socket_stop_requested = False
         self._socket_started_event = asyncio.Event()
+        # Rehydrate thread eligibility before the socket accepts envelopes —
+        # a config reload builds a fresh adapter and must not orphan live
+        # threads or strand pending decision replies.
+        await self._recover_admitted_threads()
         self._socket_ingress_queue = asyncio.Queue(maxsize=SLACK_INGRESS_QUEUE_MAX)
         self._socket_ingress_task = asyncio.create_task(self._socket_ingress_loop())
         self._socket_task = asyncio.create_task(self._socket_loop())
@@ -477,6 +493,55 @@ class SlackChannel(Channel):
         while len(self._admitted_threads) > SLACK_ADMITTED_THREADS_MAX:
             self._admitted_threads.popitem(last=False)
 
+    async def _recover_admitted_threads(self) -> None:
+        """Rehydrate thread eligibility from durable admission provenance.
+
+        ``_admitted_threads`` is only a warm cache — the durable record is
+        the ``channel_admissions`` conversation key, whose thread-scoped
+        form ends ``…:{chat_id}:{thread_ts}``. DM-scoped keys carry no
+        thread segment and are skipped; keys belonging to other connections
+        are filtered by prefix. Failures leave the cache empty rather than
+        blocking the socket — the cost is dropped thread replies, never
+        admitted foreign traffic.
+        """
+        connection = self.channel_config_id or self.agent_id
+        prefix = f"{self.platform}:{connection}:"
+        try:
+            from sqlalchemy import select
+
+            from ..db import async_session_factory
+            from ..models.channel_admission import ChannelAdmission
+
+            async with async_session_factory() as db:
+                keys = (
+                    (
+                        await db.execute(
+                            select(ChannelAdmission.conversation_key)
+                            .where(
+                                ChannelAdmission.platform == self.platform,
+                                ChannelAdmission.agent_id == self.agent_id,
+                                ChannelAdmission.conversation_key.like(f"{prefix}%"),
+                            )
+                            .distinct()
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+        except Exception:
+            log.exception("Slack: admitted-thread recovery failed; starting with an empty cache")
+            return
+        for key in keys:
+            key = str(key)
+            if not key.startswith(prefix):
+                continue
+            rest = key[len(prefix) :].split(":")
+            if len(rest) != 3:
+                continue
+            _team, chat_id, thread_id = rest
+            if chat_id and thread_id:
+                self._remember_thread(chat_id, thread_id)
+
     def _channel_type(self, event: dict[str, Any]) -> str:
         declared = str(event.get("channel_type") or "")
         if declared:
@@ -612,6 +677,17 @@ class SlackChannel(Channel):
         # are dropped before any access check or admission.
         expected_team = str((self.lifecycle_identity or {}).get("team_id") or "")
         if expected_team and team_id and team_id != expected_team:
+            return None
+        # Slack Connect / externally shared traffic is out of scope: shared
+        # channels flag the event itself, and an external sender's user_team
+        # differs from the delivering team even when the flag is absent.
+        # Drop before thread registration, access checks, decisions or
+        # admission — channel_type alone cannot identify shared channels.
+        if event.get("is_ext_shared_channel"):
+            return None
+        user_team = str(event.get("user_team") or "")
+        home_team = team_id or expected_team
+        if user_team and home_team and user_team != home_team:
             return None
         etype = event.get("type")
         channel_id = str(event.get("channel") or "")
@@ -882,7 +958,9 @@ class SlackChannel(Channel):
         if thread_ts:
             complete["thread_ts"] = thread_ts
         if f.caption:
-            complete["initial_comment"] = f.caption[:4000]
+            # Same mrkdwn escaping as message text — a raw caption could
+            # smuggle <!channel> / <@U…> control syntax into the share.
+            complete["initial_comment"] = self.format_text(f.caption)[:4000]
         try:
             resp = await self._call_api("files.completeUploadExternal", complete, form=True)
         except Exception as e:
@@ -969,6 +1047,15 @@ class SlackChannel(Channel):
                     await asyncio.sleep(retry_after or 1)
                     continue
                 data = self._parse_response(method, resp)
+                if resp.status_code >= 500:
+                    # 5xx can follow partial application — ambiguous, not refused.
+                    raise SlackAPIError(
+                        method,
+                        f"HTTP {resp.status_code}: {str(data.get('error') or resp.text[:200])}",
+                        status=resp.status_code,
+                        retry_after=retry_after,
+                        definitive=False,
+                    )
                 if resp.status_code >= 400:
                     raise SlackAPIError(
                         method,
@@ -978,7 +1065,12 @@ class SlackChannel(Channel):
                     )
                 if not data.get("ok"):
                     error = str(data.get("error") or "unknown_error")
-                    exc = SlackAPIError(method, error, status=resp.status_code)
+                    exc = SlackAPIError(
+                        method,
+                        error,
+                        status=resp.status_code,
+                        definitive=error not in _SLACK_AMBIGUOUS_ERRORS,
+                    )
                     exc.slack_error = error
                     raise exc
                 return data
@@ -996,7 +1088,7 @@ class SlackChannel(Channel):
         try:
             data = resp.json()
         except Exception:
-            data = {}
+            return {"ok": False, "error": "invalid_response"}
         return data if isinstance(data, dict) else {"ok": False, "error": "invalid_response"}
 
     def format_text(self, text: str) -> str:

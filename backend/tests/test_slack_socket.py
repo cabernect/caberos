@@ -934,3 +934,222 @@ async def test_call_api_form_mode_sends_urlencoded_body(monkeypatch):
     assert seen["data"]["filename"] == "a.txt"
     assert seen["data"]["length"] == "3"
     assert _json.loads(seen["data"]["files"]) == [{"id": "F1"}]
+
+
+# --- Slack Connect exclusion ---
+
+
+@pytest.mark.asyncio
+async def test_slack_connect_events_are_dropped_before_admission():
+    ch = _channel()
+    await ch.receive(_callback(_mention()))
+
+    shared_mention = await ch.receive(
+        _callback(_mention(ts="1700000000.000700", is_ext_shared_channel=True))
+    )
+    assert shared_mention is None
+
+    foreign_mention = await ch.receive(
+        _callback(_mention(ts="1700000000.000800", user_team="T999"))
+    )
+    assert foreign_mention is None
+
+    # Shared/foreign traffic stays out even inside an admitted thread.
+    assert (
+        await ch.receive(
+            _callback(_channel_message(ts="1700000000.000900", is_ext_shared_channel=True))
+        )
+        is None
+    )
+    assert (
+        await ch.receive(_callback(_channel_message(ts="1700000000.000901", user_team="T999")))
+        is None
+    )
+
+    # A same-workspace user_team does not trip the guard.
+    internal = await ch.receive(
+        _callback(_channel_message(ts="1700000000.000902", user_team="T123"))
+    )
+    assert internal is not None
+
+
+# --- Durable thread recovery ---
+
+
+@pytest.mark.asyncio
+async def test_admitted_threads_recover_from_durable_admissions(db):
+    from agentos.models.channel_admission import ChannelAdmission
+
+    def row(key: str, dedup: str, config: str = "cfg-slack") -> ChannelAdmission:
+        return ChannelAdmission(
+            platform="slack",
+            channel_config_id=config,
+            agent_id="agent-1",
+            conversation_key=key,
+            dedup_key=dedup,
+            payload_json="{}",
+        )
+
+    db.add(row("slack:cfg-slack:T123:C123:1700000000.000100", "d1"))
+    db.add(row("slack:cfg-slack:T123:D123", "d2"))  # DM-scoped: no thread segment
+    db.add(row("slack:cfg-other:T123:C999:1700000000.000777", "d3", config="cfg-other"))
+    await db.commit()
+
+    fresh = _channel()  # a reloaded adapter starts with an empty cache
+    await fresh._recover_admitted_threads()
+
+    assert ("C123", "1700000000.000100") in fresh._admitted_threads
+    assert ("C999", "1700000000.000777") not in fresh._admitted_threads
+    assert all(chat != "D123" for chat, _ in fresh._admitted_threads)
+
+    reply = await fresh.receive(_callback(_channel_message()))
+    assert reply is not None
+    assert reply.conversation_key == "slack:cfg-slack:T123:C123:1700000000.000100"
+
+
+@pytest.mark.asyncio
+async def test_start_socket_recovers_threads_before_connecting(monkeypatch):
+    ch = _channel()
+    calls = []
+
+    async def fake_recover():
+        calls.append("recover")
+
+    async def fake_loop():
+        ch._mark_socket_start_outcome()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(ch, "_recover_admitted_threads", fake_recover)
+    monkeypatch.setattr(ch, "_socket_loop", fake_loop)
+
+    await ch.start_socket()
+    assert calls == ["recover"]
+    await ch.stop_socket()
+
+
+# --- Ambiguous API outcomes ---
+
+
+def _stub_slack_response(monkeypatch, ch, *, status, json_body=None, bad_json=False):
+    class FakeResp:
+        status_code = status
+        headers = {}
+        text = ""
+
+        def json(self):
+            if bad_json:
+                raise ValueError("not json")
+            return json_body
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, data=None, headers=None):
+            return FakeResp()
+
+    monkeypatch.setattr(slack_module.httpx, "AsyncClient", FakeClient)
+
+
+@pytest.mark.asyncio
+async def test_call_api_internal_error_is_ambiguous(monkeypatch):
+    ch = _channel()
+    _stub_slack_response(
+        monkeypatch, ch, status=200, json_body={"ok": False, "error": "internal_error"}
+    )
+
+    with pytest.raises(SlackAPIError) as err:
+        await ch._call_api("chat.postMessage", {"channel": "C1", "text": "x"})
+    assert err.value.definitive_rejection is False
+    assert err.value.slack_error == "internal_error"
+
+
+@pytest.mark.asyncio
+async def test_call_api_http_500_is_ambiguous(monkeypatch):
+    ch = _channel()
+    _stub_slack_response(
+        monkeypatch, ch, status=500, json_body={"ok": False, "error": "internal_error"}
+    )
+
+    with pytest.raises(SlackAPIError) as err:
+        await ch._call_api("chat.postMessage", {"channel": "C1", "text": "x"})
+    assert err.value.definitive_rejection is False
+
+
+@pytest.mark.asyncio
+async def test_call_api_malformed_200_is_ambiguous(monkeypatch):
+    ch = _channel()
+    _stub_slack_response(monkeypatch, ch, status=200, bad_json=True)
+
+    with pytest.raises(SlackAPIError) as err:
+        await ch._call_api("chat.postMessage", {"channel": "C1", "text": "x"})
+    assert err.value.definitive_rejection is False
+    assert err.value.slack_error == "invalid_response"
+
+
+@pytest.mark.asyncio
+async def test_deliver_internal_error_marks_part_uncertain(monkeypatch):
+    from agentos.channels.base import OutboundMessage
+
+    ch = _channel()
+
+    async def fake_api(method, body=None, *, use_app_token=False, form=False):
+        raise SlackAPIError("chat.postMessage", "internal_error", status=200, definitive=False)
+
+    monkeypatch.setattr(ch, "_call_api", fake_api)
+
+    result = await ch.deliver(OutboundMessage(session_id="s1", text="hi", chat_id="C1"))
+
+    assert result["success"] is False
+    assert result["parts"][0]["status"] == "uncertain"
+    assert result["uncertain"] is True
+
+
+# --- File caption escaping ---
+
+
+@pytest.mark.asyncio
+async def test_file_caption_escapes_slack_control_syntax(monkeypatch):
+    from agentos.channels.base import OutboundFile, OutboundMessage
+
+    ch = _channel()
+    completes = []
+
+    async def fake_api(method, body=None, *, use_app_token=False, form=False):
+        if method == "files.getUploadURLExternal":
+            return {"upload_url": "https://files.slack.com/u", "file_id": "F7"}
+        if method == "files.completeUploadExternal":
+            completes.append(body)
+            return {"ok": True}
+        return {"ok": True, "ts": "1700000001.000009"}
+
+    async def fake_upload(url, data, mime):
+        return None
+
+    monkeypatch.setattr(ch, "_call_api", fake_api)
+    monkeypatch.setattr(ch, "_upload_file_bytes", fake_upload)
+
+    await ch.deliver(
+        OutboundMessage(
+            session_id="s1",
+            text="",
+            chat_id="C1",
+            files=[
+                OutboundFile(
+                    id="f",
+                    filename="a.txt",
+                    mime_type="text/plain",
+                    data=b"x",
+                    caption="ping <!channel> and <@U123> **now**",
+                )
+            ],
+        )
+    )
+
+    assert completes[0]["initial_comment"] == "ping &lt;!channel&gt; and &lt;@U123&gt; *now*"
