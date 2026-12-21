@@ -12,7 +12,11 @@ from ..models.run import Run
 async def run_spend(db: AsyncSession, run_id: str) -> dict | None:
     """Project one run's call receipts, preserving unpriced calls and real zeroes."""
     calls = (
-        await db.execute(select(ModelCall.cost, ModelCall.detail).where(ModelCall.run_id == run_id))
+        await db.execute(
+            select(ModelCall.cost, ModelCall.detail).where(
+                or_(ModelCall.run_id == run_id, ModelCall.budget_run_id == run_id)
+            )
+        )
     ).all()
     if not calls:
         return None
@@ -53,18 +57,22 @@ async def runs_ledger_cost(db: AsyncSession, run_ids: list[str]) -> dict[str, tu
     if not run_ids:
         return {}
     operation = ModelCall.detail["operation"].as_string()
+    budget_key = func.coalesce(ModelCall.budget_run_id, ModelCall.run_id)
     rows = (
         await db.execute(
             select(
-                ModelCall.run_id,
+                budget_key,
                 func.coalesce(func.sum(ModelCall.cost), 0.0),
                 func.count(ModelCall.id),
             )
             .where(
-                ModelCall.run_id.in_(run_ids),
+                or_(
+                    ModelCall.run_id.in_(run_ids),
+                    ModelCall.budget_run_id.in_(run_ids),
+                ),
                 or_(operation.is_(None), operation.not_in(SESSION_LIFECYCLE_OPS)),
             )
-            .group_by(ModelCall.run_id)
+            .group_by(budget_key)
         )
     ).all()
     return {rid: (cost or 0.0, True) for rid, cost, _ in rows if rid is not None}

@@ -1191,6 +1191,9 @@ export interface RunDetail {
     system_prompt: number;
     conversation: number;
     tools: number;
+    // W5.11 — billable calls whose cost could not be assessed; the run's
+    // cost ceiling was not fully enforceable.
+    budget_unpriced_calls?: number;
   };
   loaded_capabilities: string[];
   manifest: ManifestOut | null;

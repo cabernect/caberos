@@ -76,6 +76,7 @@ async def record_system_call(
     model_name: str | None = None,
     model_str: str | None = None,
     run_id: str | None = None,
+    budget_run_id: str | None = None,
     session_id: str | None = None,
     agent_id: str | None = None,
     sub_agent_id: str | None = None,
@@ -175,6 +176,7 @@ async def record_system_call(
         row = ModelCall(
             id=getattr(capture_ref, "id", None) or str(_uuid.uuid4()),
             run_id=run_id,
+            budget_run_id=budget_run_id,
             session_id=session_id,
             agent_id=agent_id,
             sub_agent_id=sub_agent_id,
@@ -207,6 +209,7 @@ async def record_system_call(
                 else:
                     for field in (
                         "run_id",
+                        "budget_run_id",
                         "session_id",
                         "agent_id",
                         "sub_agent_id",

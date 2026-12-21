@@ -115,6 +115,7 @@ class PostgresBackend(DatabaseBackend):
             ("model_calls", "purpose", "VARCHAR(20) NOT NULL DEFAULT 'reasoning'"),
             ("model_calls", "thinking_tokens", "INTEGER"),
             ("model_calls", "detail", "JSONB"),
+            ("model_calls", "budget_run_id", "VARCHAR(36)"),
             ("sessions", "title_generated", "BOOLEAN DEFAULT FALSE"),
             ("model_calls", "session_id", "VARCHAR(36)"),
             # W10 correlation columns.
@@ -210,6 +211,7 @@ class PostgresBackend(DatabaseBackend):
             "ON model_calls(kind, created_at)",
             "CREATE INDEX IF NOT EXISTS ix_model_calls_session_created "
             "ON model_calls(session_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_model_calls_budget_run ON model_calls(budget_run_id)",
             "CREATE INDEX IF NOT EXISTS ix_audit_run_call_sub "
             "ON audit_records(run_id, call_id, sub_agent_id)",
             "CREATE INDEX IF NOT EXISTS ix_approval_run_call_sub "

@@ -251,6 +251,9 @@ class SQLiteBackend(DatabaseBackend):
             ("model_calls", "purpose", "VARCHAR(20) NOT NULL DEFAULT 'reasoning'"),
             ("model_calls", "thinking_tokens", "INTEGER"),
             ("model_calls", "detail", "JSON"),
+            # W5.9 — budget envelope attribution: which run's cost ceiling
+            # this call counts against (NULL → run_id).
+            ("model_calls", "budget_run_id", "VARCHAR(36)"),
             # W10 correlation — call_id links tool events to their domain
             # rows; sub_agent_id scopes them. NULL on legacy rows.
             ("approval_requests", "call_id", "VARCHAR(255)"),
@@ -331,6 +334,7 @@ class SQLiteBackend(DatabaseBackend):
             "ON model_calls(kind, created_at)",
             "CREATE INDEX IF NOT EXISTS ix_model_calls_session_created "
             "ON model_calls(session_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_model_calls_budget_run ON model_calls(budget_run_id)",
             # W10 correlation indexes — after the additive columns above.
             "CREATE INDEX IF NOT EXISTS ix_audit_run_call_sub "
             "ON audit_records(run_id, call_id, sub_agent_id)",

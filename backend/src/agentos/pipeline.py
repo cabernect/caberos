@@ -906,11 +906,29 @@ class Pipeline:
                 result.final_answer,
             )
 
-        # Close the Run
+        # Close the Run. W5.9 — cost comes from the call ledger (the single
+        # spend authority: reasoning + image/media + sub-agent + compaction),
+        # not the harness-local counter which only saw reasoning responses.
+        # Runs with no ledger rows at all (pre-ledger or ledger-less tests)
+        # keep the recorded total as fallback.
         run.status = result.status
         run.tokens_in = result.tokens_in
         run.tokens_out = result.tokens_out
-        run.cost = result.total_cost
+        try:
+            from .db import async_session_factory
+            from .services import run_budget
+
+            async with async_session_factory() as budget_db:
+                spend = await run_budget.settled_run_spend(budget_db, run.id)
+            if spend.calls:
+                run.cost = spend.known
+                unpriced_calls = spend.unpriced_calls
+            else:
+                run.cost = result.total_cost
+                unpriced_calls = result.budget_unpriced_calls
+        except Exception:
+            run.cost = result.total_cost
+            unpriced_calls = result.budget_unpriced_calls
         run.completed_at = datetime.now(UTC)
         run.latency_ms = (
             int((run.completed_at - run.started_at).total_seconds() * 1000) if run.started_at else 0
@@ -918,11 +936,16 @@ class Pipeline:
         if result.error:
             run.error = result.error
 
-        # Context and capability metadata for the run trace
+        # Context and capability metadata for the run trace. An unpriced
+        # billable call means the cost ceiling was not fully enforceable —
+        # disclose the count alongside the token breakdown (W5.11).
         run.context_tokens = result.context_tokens
         run.max_context_tokens = result.max_context_tokens
         run.compacted = result.compacted
-        run.context_breakdown = json.dumps(result.context_breakdown)
+        breakdown = dict(result.context_breakdown)
+        if unpriced_calls:
+            breakdown["budget_unpriced_calls"] = unpriced_calls
+        run.context_breakdown = json.dumps(breakdown)
         run.loaded_capabilities = json.dumps(result.loaded_capabilities)
 
         # Update session activity

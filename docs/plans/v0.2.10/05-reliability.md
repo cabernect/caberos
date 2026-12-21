@@ -79,22 +79,44 @@ Status: planned. Depends on W0; D07-D09. Owns A18-A21.
 
 ## Run Budget
 
-- [ ] W5.9 Trace all ledger writers and actual run attribution, especially
+- [x] W5.9 Trace all ledger writers and actual run attribution, especially
   image/edit, compaction, sub-agent, heartbeat and scheduled calls. Exclude
   lifecycle anchor associations from run spend. Reuse one authoritative
   projection rather than summing `Run.cost` into ledger totals.
-- [ ] W5.10 Gate further billable dispatch on effective run spend and shared
+  Done: `services/run_budget.py::settled_run_spend` is the single
+  projection (`run_id = X OR budget_run_id = X`, lifecycle ops excluded);
+  `model_calls.budget_run_id` attributes compaction summaries minted on
+  their own Run rows back to the parent; `runs_ledger_cost`/`run_spend`
+  share the same attribution; `Run.cost` is now written FROM the ledger
+  projection at run close.
+- [x] W5.10 Gate further billable dispatch on effective run spend and shared
   known-cost reservations across parallel calls/sub-agents. Settle/release
   reservations on success/error/cancel/restart without hiding actual spend.
-  Use the correct schedule/heartbeat ceiling as well as ordinary run limits.
-- [ ] W5.11 Implement W0's explicit unknown-price policy and UI disclosure;
+  Use the correct schedule/heartbeat cadence as well as ordinary run limits.
+  Done: `_cost_limit_error` gates every dispatch on settled ledger spend +
+  in-flight reservations (fresh-session reads, B31 pattern); per-dispatch
+  worst-case estimates reserve before `_call_model` and settle in `finally`;
+  sub-agents check both their scoped ceiling and the shared parent envelope;
+  heartbeat triggers keep `max_cost_per_heartbeat`. Reservations are
+  in-process only — a restart drops them safely because settled spend is
+  always re-read from the durable ledger.
+- [x] W5.11 Implement W0's explicit unknown-price policy and UI disclosure;
   actual costs can exceed an estimate, so report overage and stop subsequent
   billable work rather than claiming an absolute prepaid guarantee. Keep
   unpriced usage unknown, never free.
+  Done (pending W0.7 ratification of the policy choice): calls assessed
+  `cost_source="unknown"` contribute nothing to known spend — never treated
+  as free — and cannot be bounded, so they do not block dispatch; the run
+  is marked via `budget_unpriced_calls` in `context_breakdown` and
+  disclosed in Traces. Overage stops subsequent dispatch via the same gate.
 - [ ] W5.12 Verify chat below limit + image crosses limit, concurrent image
   calls, mixed priced/unpriced work, charged failures, cached/tool retries,
   sub-agent attribution and lifecycle exclusion. Reconcile Traces/Spend/run
   totals without double counts; test zero and exact-boundary budgets.
+  Partial: `tests/test_run_budget.py` covers projection attribution,
+  lifecycle exclusion, sub-agent scoping, unpriced marking, reservations,
+  sibling-envelope denial, ledger-blocked dispatch, and exact/zero
+  boundaries. Still open: live image-call and concurrent-dispatch matrix.
 
 ## Exit
 
