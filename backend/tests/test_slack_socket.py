@@ -342,7 +342,7 @@ async def test_socket_connect_waits_for_hello_then_ready(monkeypatch):
     ws = FakeWebSocket([{"type": "hello", "num_connections": 1}])
     urls = []
 
-    async def fake_open(method, body=None, *, use_app_token=False):
+    async def fake_open(method, body=None, *, use_app_token=False, form=False):
         assert method == "apps.connections.open"
         assert use_app_token is True
         return {"url": "wss://wss-primary.slack.com/link?t=abc"}
@@ -377,7 +377,7 @@ async def test_socket_disconnect_requests_reconnect(monkeypatch):
         ]
     )
 
-    async def fake_open(method, body=None, *, use_app_token=False):
+    async def fake_open(method, body=None, *, use_app_token=False, form=False):
         return {"url": "wss://wss-primary.slack.com/link?t=abc"}
 
     monkeypatch.setattr(ch, "_call_api", fake_open)
@@ -392,7 +392,7 @@ async def test_socket_rejects_non_hello_first_frame(monkeypatch):
     ch = _channel()
     ws = FakeWebSocket([{"type": "events_api", "envelope_id": "env-x"}])
 
-    async def fake_open(method, body=None, *, use_app_token=False):
+    async def fake_open(method, body=None, *, use_app_token=False, form=False):
         return {"url": "wss://wss-primary.slack.com/link?t=abc"}
 
     monkeypatch.setattr(ch, "_call_api", fake_open)
@@ -457,7 +457,7 @@ async def test_deliver_posts_threaded_chat_post_message(monkeypatch):
     ch = _channel()
     calls = []
 
-    async def fake_api(method, body=None, *, use_app_token=False):
+    async def fake_api(method, body=None, *, use_app_token=False, form=False):
         calls.append((method, body))
         return {"ok": True, "ts": "1700000001.000001", "channel": "C123"}
 
@@ -488,7 +488,7 @@ async def test_deliver_without_thread_posts_to_channel_root(monkeypatch):
     ch = _channel()
     calls = []
 
-    async def fake_api(method, body=None, *, use_app_token=False):
+    async def fake_api(method, body=None, *, use_app_token=False, form=False):
         calls.append((method, body))
         return {"ok": True, "ts": "1700000001.000002"}
 
@@ -506,7 +506,7 @@ async def test_deliver_api_rejection_marks_part_failed(monkeypatch):
 
     ch = _channel()
 
-    async def fake_api(method, body=None, *, use_app_token=False):
+    async def fake_api(method, body=None, *, use_app_token=False, form=False):
         raise SlackAPIError("chat.postMessage", "channel_not_found", status=200)
 
     monkeypatch.setattr(ch, "_call_api", fake_api)
@@ -526,8 +526,8 @@ async def test_file_delivery_uses_external_upload_flow(monkeypatch):
     calls = []
     uploads = []
 
-    async def fake_api(method, body=None, *, use_app_token=False):
-        calls.append((method, body))
+    async def fake_api(method, body=None, *, use_app_token=False, form=False):
+        calls.append((method, body, form))
         if method == "files.getUploadURLExternal":
             return {
                 "ok": True,
@@ -563,11 +563,13 @@ async def test_file_delivery_uses_external_upload_flow(monkeypatch):
     )
 
     assert result["success"] is True
-    methods = [m for m, _ in calls]
+    methods = [m for m, _, _ in calls]
     assert methods == [
         "files.getUploadURLExternal",
         "files.completeUploadExternal",
     ]
+    # Slack's files.* external-upload methods reject JSON bodies.
+    assert all(form for _, _, form in calls)
     complete = calls[1][1]
     assert complete["channel_id"] == "C123"
     assert complete["thread_ts"] == "1700000000.000100"
@@ -586,7 +588,7 @@ async def test_file_delivery_never_uses_retired_files_upload(monkeypatch):
     ch = _channel()
     methods = []
 
-    async def fake_api(method, body=None, *, use_app_token=False):
+    async def fake_api(method, body=None, *, use_app_token=False, form=False):
         methods.append(method)
         if method == "files.getUploadURLExternal":
             return {"upload_url": "https://files.slack.com/u", "file_id": "F1"}
@@ -616,7 +618,7 @@ async def test_complete_upload_transport_error_is_uncertain(monkeypatch):
 
     ch = _channel()
 
-    async def fake_api(method, body=None, *, use_app_token=False):
+    async def fake_api(method, body=None, *, use_app_token=False, form=False):
         if method == "files.getUploadURLExternal":
             return {"upload_url": "https://files.slack.com/u", "file_id": "F9"}
         raise RuntimeError("connection reset")
@@ -887,3 +889,48 @@ async def test_call_api_raises_on_ok_false(monkeypatch):
     with pytest.raises(SlackAPIError, match="channel_not_found") as err:
         await ch._call_api("chat.postMessage", {"channel": "C1", "text": "x"})
     assert err.value.definitive_rejection is True
+
+
+@pytest.mark.asyncio
+async def test_call_api_form_mode_sends_urlencoded_body(monkeypatch):
+    """files.* methods require form encoding; complex values are JSON strings."""
+    import json as _json
+
+    ch = _channel()
+    seen = {}
+
+    class FakeResp:
+        status_code = 200
+        headers = {}
+        text = ""
+
+        def json(self):
+            return {"ok": True, "upload_url": "https://files.slack.com/u", "file_id": "F1"}
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None, data=None, headers=None):
+            seen["json"] = json
+            seen["data"] = data
+            return FakeResp()
+
+    monkeypatch.setattr(slack_module.httpx, "AsyncClient", FakeClient)
+
+    await ch._call_api(
+        "files.getUploadURLExternal",
+        {"filename": "a.txt", "length": 3, "files": [{"id": "F1"}]},
+        form=True,
+    )
+
+    assert seen["json"] is None
+    assert seen["data"]["filename"] == "a.txt"
+    assert seen["data"]["length"] == "3"
+    assert _json.loads(seen["data"]["files"]) == [{"id": "F1"}]

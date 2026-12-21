@@ -853,6 +853,7 @@ class SlackChannel(Channel):
             stage1 = await self._call_api(
                 "files.getUploadURLExternal",
                 {"filename": filename, "length": len(f.data)},
+                form=True,
             )
         except Exception as e:
             status, _ = self._error_part_status(e)
@@ -883,7 +884,7 @@ class SlackChannel(Channel):
         if f.caption:
             complete["initial_comment"] = f.caption[:4000]
         try:
-            resp = await self._call_api("files.completeUploadExternal", complete)
+            resp = await self._call_api("files.completeUploadExternal", complete, form=True)
         except Exception as e:
             log.error("Slack file complete failed (%s): %s", filename, self._redact_exception(e))
             if isinstance(e, SlackAPIError) and e.definitive_rejection:
@@ -939,14 +940,30 @@ class SlackChannel(Channel):
         body: dict[str, Any] | None = None,
         *,
         use_app_token: bool = False,
+        form: bool = False,
     ) -> dict[str, Any]:
-        """Call a Slack Web API method; one explicit 429 retry at most."""
+        """Call a Slack Web API method; one explicit 429 retry at most.
+
+        ``form=True`` sends ``application/x-www-form-urlencoded`` — required
+        by the ``files.*`` external-upload methods, which reject JSON bodies
+        with ``invalid_arguments``. Complex values are JSON-stringified per
+        Slack's form-encoding convention.
+        """
         token = self.app_token if use_app_token else self.bot_token
         url = f"{SLACK_API_BASE}/{method}"
         headers = {"Authorization": f"Bearer {token}"}
+        payload: dict[str, Any] | None = None
+        if form:
+            payload = {
+                key: json.dumps(value) if isinstance(value, (dict, list)) else str(value)
+                for key, value in (body or {}).items()
+            }
         async with httpx.AsyncClient(timeout=30, verify=SSL_CERT_PATH) as client:
             for attempt in range(2):
-                resp = await client.post(url, json=body or {}, headers=headers)
+                if form:
+                    resp = await client.post(url, data=payload, headers=headers)
+                else:
+                    resp = await client.post(url, json=body or {}, headers=headers)
                 retry_after = self._retry_after(resp)
                 if resp.status_code == 429 and attempt == 0 and (retry_after or 1) <= 30:
                     await asyncio.sleep(retry_after or 1)
