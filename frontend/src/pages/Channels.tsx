@@ -30,7 +30,7 @@ const PLATFORMS: PlatformMeta[] = [
   { value: "discord", label: "Discord", letter: "D", tileBg: "#ece7fb", tileFg: "#6a5acd", subtitle: "Bot token", hint: "Create a bot at discord.com/developers/applications, enable Message Content Intent, add bot to your server" },
   { value: "zalo_oa", label: "Zalo OA", letter: "Z", tileBg: "#e0f2ea", tileFg: "#2c8a5f", subtitle: "Webhook", hint: "Register OA at oa.zalo.me, create an App, OAuth login to get access_token" },
   { value: "zalo_bot", label: "Zalo Bot", letter: "Z", tileBg: "#e3efff", tileFg: "#2f6bd8", subtitle: "Bot token", hint: "Search 'Zalo Bot Manager' in Zalo app, create a bot, paste the bot token" },
-  { value: "slack", label: "Slack", letter: "S", tileBg: "#f0e4f7", tileFg: "#7b3794", subtitle: "Socket Mode", hint: "Create a Slack app with Socket Mode enabled, install it to one workspace, paste the bot and app-level tokens" },
+  { value: "slack", label: "Slack", letter: "S", tileBg: "#f0e4f7", tileFg: "#7b3794", subtitle: "Socket Mode", hint: "Create a Slack app at api.slack.com/apps with Socket Mode enabled, add bot scopes + app_mention/message events, install to one workspace, paste both tokens" },
 ];
 
 const PLATFORM_MODES: Record<string, string[]> = {
@@ -73,7 +73,7 @@ function modeNote(platform: string, mode: string, supported?: string[]): string 
     return "Discord Gateway runs locally from this machine — no public callback URL. Enable Message Content Intent and invite the bot with channel read/send permissions.";
   }
   if (mode === "socket") {
-    return "Socket Mode uses both the Slack bot token and app-level token. The listener lands in W4; until then identity is verified but no Slack messages are accepted.";
+    return "Socket Mode needs both the Slack bot token (xoxb-…) and an app-level token (xapp-…) with connections:write — no public callback URL. The app needs bot scopes app_mentions:read, chat:write, im:history, channels:history, groups:history, files:read, files:write and event subscriptions app_mention + message.channels/groups/im; reinstall the app after scope changes.";
   }
   if (mode === "webhook") {
     return "Platform pushes updates to your public URL. Lower latency, but needs ngrok/cloudflare tunnel or a public server.";

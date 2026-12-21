@@ -1,6 +1,6 @@
 ---
 title: External channels
-description: Connect Telegram, Discord, Zalo OA, and Zalo Bot to an agent.
+description: Connect Telegram, Discord, Slack, Zalo OA, and Zalo Bot to an agent.
 sidebar:
   order: 6
 ---
@@ -15,6 +15,7 @@ A channel changes transport, not authority. The same agent capabilities, memory 
 | --- | --- | --- | --- | --- | --- | --- |
 | Telegram | Polling or webhook | Photos, documents | Photos, documents | Markdown | 4,096 characters per message | Yes |
 | Discord | Gateway | Attachments | Files up to 25 MiB each | Markdown | 2,000 characters per message | No |
+| Slack | Socket Mode | Files (images inline) | Files | mrkdwn | 4,000 characters per message | No |
 | Zalo OA | Webhook | Images, files | Images ≤1 MB, PDF/DOC/DOCX/CSV ≤5 MB | Plain text | No hard limit configured for customer-service messages | No |
 | Zalo Bot Platform | Polling or webhook | Photos, files | Photos, files | Markdown | 2,000 characters per message | Yes |
 
@@ -124,6 +125,19 @@ Gateway mode receives normal human messages and attachments in allowed guild cha
 
 **Media.** Message attachments (images and files) are downloaded from Discord's CDN only after the chat passes the allow-list, then stored like dashboard uploads. Selected files go back through Discord's multipart message upload — each file becomes its own message, and images render inline. Discord caps uploads at 25 MiB per file on unboosted servers; larger selections fail visibly per file.
 
+## Slack
+
+1. Create an app at [api.slack.com/apps](https://api.slack.com/apps), enable **Socket Mode**, and create an app-level token (`xapp-…`) with the `connections:write` scope.
+2. Under **OAuth & Permissions**, add the bot scopes `app_mentions:read`, `chat:write`, `im:history`, `channels:history`, `groups:history`, `files:read` and `files:write`, then install the app to one workspace and copy the bot token (`xoxb-…`).
+3. Under **Event Subscriptions**, enable events and subscribe to `app_mention`, `message.channels`, `message.groups` and `message.im`. Reinstall the app after changing scopes or events.
+4. Add a Slack channel in CaberOS — the mode is fixed to Socket Mode — paste both tokens, and explicitly choose open access or an allowed-chat-ID list.
+
+Socket Mode needs no public callback URL: the backend holds an outbound WebSocket to Slack. For every connection it fetches a fresh socket URL through `apps.connections.open`, answers Slack's `hello`/`disconnect` control frames, and acknowledges each event envelope only after the message is durably admitted or deliberately ignored. Slack retries unacknowledged envelopes; admission deduplication makes a retry safe, and socket URLs/tickets are never logged.
+
+The first slice receives `@`-mentions in channels the bot belongs to, replies inside threads that already produced an admitted mention, and one-to-one DMs. A root mention opens a thread-scoped conversation — replies land in that thread and a second root mention stays isolated. Group DMs, Slack Connect/shared channels, slash commands and interactive payloads are acknowledged and ignored. Bot-authored, edited, deleted and system messages are dropped before access checks.
+
+**Media.** Files shared in an admitted conversation are downloaded from Slack's file hosts only after the chat passes the allow-list. The bot token is sent only to `*.slack.com` hops, so a foreign redirect is refused before credentials can leak; external/link-mode files get a visible "can't be downloaded" notice. Selected files go back through Slack's external-upload flow (`files.getUploadURLExternal` → byte upload → `files.completeUploadExternal`) with the channel and thread on completion — each file keeps its own receipt, and an ambiguous completion is marked *uncertain* rather than resent.
+
 ## Zalo OA
 
 1. Create or select a Zalo Official Account and application.
@@ -184,7 +198,7 @@ Reply "approve a1b2c3d4" or "reject a1b2c3d4".
 
 Questions work the same way with `answer <ref> <your answer>`. The commands are parsed deterministically — the model never interprets whether a message counts as consent. Resolution uses the same lifecycle as the dashboard: whichever valid response arrives first wins, a second response reports the recorded outcome, and an expired or already-decided request cannot be revived. Channel approvals cannot create session-wide grants.
 
-This works on any channel that can receive text messages — Telegram, Zalo Bot (polling), Discord (Gateway), and Zalo OA (webhook). Channels that only send notifications cannot accept decisions.
+This works on any channel that can receive text messages — Telegram, Zalo Bot (polling), Discord (Gateway), Slack (Socket Mode), and Zalo OA (webhook). Channels that only send notifications cannot accept decisions.
 
 To find a chat ID, message the bot `chatid` (or `/chatid`, `myid`) — it replies with that chat's ID, even if the chat is not on the allow-list yet. The ID is only echoed back to the sender, so it is safe to use for onboarding.
 
@@ -235,6 +249,10 @@ For polling, confirm the gateway remains running and no competing webhook is reg
 ### Discord Gateway does not connect
 
 Confirm the bot token, Message Content Intent, server/channel permissions and network access. Revoked tokens and disallowed intents appear as channel connection errors; transient socket/heartbeat failures enter reconnecting state with bounded backoff. Legacy webhook mode cannot receive normal Discord messages — switch the same channel config to Gateway instead.
+
+### Slack Socket Mode does not connect
+
+Confirm both tokens, the `connections:write` app-level scope, the event subscriptions listed above, that the app is installed in the workspace, and network access to `slack.com` and Slack's socket hosts. Auth failures (`invalid_auth`, `token_revoked`, missing scopes) appear as channel errors; transient socket drops enter reconnecting state with bounded backoff.
 
 ### Zalo OA polling does not work
 
