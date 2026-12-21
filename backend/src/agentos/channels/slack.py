@@ -145,8 +145,13 @@ class SlackChannel(Channel):
         self._socket_ingress_task: asyncio.Task | None = None
         # Threads that already produced an admitted mention/reply. Channel
         # thread continuations are accepted only inside this set so unrelated
-        # channel traffic never reaches the agent. Bounded FIFO.
+        # channel traffic never reaches the agent. Bounded FIFO — a warm
+        # cache only; durable admission provenance is the authority on
+        # misses, so eviction degrades to a DB lookup, never a drop.
         self._admitted_threads: OrderedDict[tuple[str, str], None] = OrderedDict()
+        # Threads proven NOT admitted — bounds repeat DB lookups for busy
+        # channels whose threads never mentioned the bot.
+        self._unadmitted_threads: OrderedDict[tuple[str, str], None] = OrderedDict()
 
     async def handshake(self) -> dict[str, Any]:
         body = await self._call_api("auth.test")
@@ -384,10 +389,16 @@ class SlackChannel(Channel):
             if etype == "events_api":
                 payload = envelope.get("payload") or {}
                 event = payload.get("event")
-                if payload.get("type") != "event_callback" or not isinstance(event, dict):
+                # is_ext_shared_channel rides on the event_callback wrapper,
+                # not inside event — Slack Connect traffic ACKs and drops.
+                if (
+                    payload.get("type") != "event_callback"
+                    or not isinstance(event, dict)
+                    or payload.get("is_ext_shared_channel")
+                ):
                     await self._send_socket_ack(envelope_id)
                     return
-                inbound = self._receive_event(event, str(payload.get("team_id") or ""))
+                inbound = await self._receive_event(event, str(payload.get("team_id") or ""))
                 if inbound is None:
                     await self._send_socket_ack(envelope_id)
                     return
@@ -490,8 +501,58 @@ class SlackChannel(Channel):
         key = (channel_id, thread_id)
         self._admitted_threads[key] = None
         self._admitted_threads.move_to_end(key)
+        self._unadmitted_threads.pop(key, None)
         while len(self._admitted_threads) > SLACK_ADMITTED_THREADS_MAX:
             self._admitted_threads.popitem(last=False)
+
+    def _mark_thread_unadmitted(self, channel_id: str, thread_id: str) -> None:
+        key = (channel_id, thread_id)
+        self._unadmitted_threads[key] = None
+        self._unadmitted_threads.move_to_end(key)
+        while len(self._unadmitted_threads) > SLACK_ADMITTED_THREADS_MAX:
+            self._unadmitted_threads.popitem(last=False)
+
+    async def _thread_is_admitted(self, *, channel_id: str, thread_id: str, team_id: str) -> bool:
+        """Thread eligibility: warm cache first, durable provenance on miss.
+
+        The bounded cache is a hint, never authoritative — a thread evicted
+        by the 1,024 cap or unknown after a reload is re-verified against
+        ``channel_admissions`` before its reply is dropped. Negative results
+        are cached too so busy channels don't hit the DB per message.
+        """
+        key = (channel_id, thread_id)
+        if key in self._admitted_threads:
+            return True
+        if key in self._unadmitted_threads:
+            return False
+        connection = self.channel_config_id or self.agent_id
+        conversation_key = ":".join(
+            [self.platform, connection, str(team_id or "workspace"), channel_id, thread_id]
+        )
+        try:
+            from sqlalchemy import select
+
+            from ..db import async_session_factory
+            from ..models.channel_admission import ChannelAdmission
+
+            async with async_session_factory() as db:
+                found = await db.scalar(
+                    select(ChannelAdmission.id)
+                    .where(
+                        ChannelAdmission.platform == self.platform,
+                        ChannelAdmission.agent_id == self.agent_id,
+                        ChannelAdmission.conversation_key == conversation_key,
+                    )
+                    .limit(1)
+                )
+        except Exception:
+            log.exception("Slack: durable thread lookup failed for %s/%s", channel_id, thread_id)
+            return False
+        if found is None:
+            self._mark_thread_unadmitted(channel_id, thread_id)
+            return False
+        self._remember_thread(channel_id, thread_id)
+        return True
 
     async def _recover_admitted_threads(self) -> None:
         """Rehydrate thread eligibility from durable admission provenance.
@@ -507,31 +568,34 @@ class SlackChannel(Channel):
         connection = self.channel_config_id or self.agent_id
         prefix = f"{self.platform}:{connection}:"
         try:
-            from sqlalchemy import select
+            from sqlalchemy import func, select
 
             from ..db import async_session_factory
             from ..models.channel_admission import ChannelAdmission
 
             async with async_session_factory() as db:
-                keys = (
-                    (
-                        await db.execute(
-                            select(ChannelAdmission.conversation_key)
-                            .where(
-                                ChannelAdmission.platform == self.platform,
-                                ChannelAdmission.agent_id == self.agent_id,
-                                ChannelAdmission.conversation_key.like(f"{prefix}%"),
-                            )
-                            .distinct()
+                # Oldest activity first: _remember_thread evicts from the
+                # front, so the most recently active threads are inserted
+                # last and survive the 1,024 cap.
+                rows = (
+                    await db.execute(
+                        select(
+                            ChannelAdmission.conversation_key,
+                            func.max(ChannelAdmission.created_at),
                         )
+                        .where(
+                            ChannelAdmission.platform == self.platform,
+                            ChannelAdmission.agent_id == self.agent_id,
+                            ChannelAdmission.conversation_key.like(f"{prefix}%"),
+                        )
+                        .group_by(ChannelAdmission.conversation_key)
+                        .order_by(func.max(ChannelAdmission.created_at))
                     )
-                    .scalars()
-                    .all()
-                )
+                ).all()
         except Exception:
             log.exception("Slack: admitted-thread recovery failed; starting with an empty cache")
             return
-        for key in keys:
+        for key, _last_activity in rows:
             key = str(key)
             if not key.startswith(prefix):
                 continue
@@ -661,13 +725,13 @@ class SlackChannel(Channel):
             ),
         )
 
-    def _receive_event(self, event: dict[str, Any], team_id: str) -> InboundMessage | None:
+    async def _receive_event(self, event: dict[str, Any], team_id: str) -> InboundMessage | None:
         """Normalize one Slack Events API payload into InboundMessage.
 
         ``app_mention`` admits a channel thread (or DM); ``message`` admits
         only DM traffic and replies inside already-admitted threads. Bot,
-        edit/delete/system, group-DM and unrelated channel traffic drop
-        before access checks, downloads or admission.
+        edit/delete/system, group-DM, Slack Connect and unrelated channel
+        traffic drop before access checks, downloads or admission.
         """
         if not isinstance(event, dict):
             return None
@@ -751,9 +815,13 @@ class SlackChannel(Channel):
                     attachments=attachments,
                     notice=notice,
                 )
-            # Channel traffic: only replies inside an admitted thread.
+            # Channel traffic: only replies inside an admitted thread. The
+            # bounded cache is a hint — misses re-verify durable admission
+            # provenance before the reply is ignored.
             thread_id = str(event.get("thread_ts") or "")
-            if not thread_id or (channel_id, thread_id) not in self._admitted_threads:
+            if not thread_id or not await self._thread_is_admitted(
+                channel_id=channel_id, thread_id=thread_id, team_id=team_id
+            ):
                 return None
             return self._inbound_from_event(
                 event=event,
@@ -774,10 +842,13 @@ class SlackChannel(Channel):
         """Parse a Slack event_callback (or bare event) into InboundMessage."""
         if not isinstance(raw_payload, dict):
             return None
+        # The shared-channel flag lives on the event_callback wrapper.
+        if raw_payload.get("is_ext_shared_channel"):
+            return None
         event = raw_payload.get("event")
         if isinstance(event, dict):
-            return self._receive_event(event, str(raw_payload.get("team_id") or ""))
-        return self._receive_event(raw_payload, "")
+            return await self._receive_event(event, str(raw_payload.get("team_id") or ""))
+        return await self._receive_event(raw_payload, "")
 
     async def materialize_attachments(self, inbound: InboundMessage) -> None:
         """Download staged Slack files after access is confirmed."""

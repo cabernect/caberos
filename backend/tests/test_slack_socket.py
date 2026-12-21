@@ -41,13 +41,16 @@ class FakeWebSocket:
         self.close_code = code
 
 
-def _callback(event, *, team_id="T123"):
+def _callback(event, *, team_id="T123", is_ext_shared=False):
     """The Events API payload inside a Socket Mode envelope."""
-    return {
+    payload = {
         "type": "event_callback",
         "team_id": team_id,
         "event": event,
     }
+    if is_ext_shared:
+        payload["is_ext_shared_channel"] = True
+    return payload
 
 
 def _event_payload(event, *, team_id="T123"):
@@ -944,8 +947,9 @@ async def test_slack_connect_events_are_dropped_before_admission():
     ch = _channel()
     await ch.receive(_callback(_mention()))
 
+    # The shared-channel flag lives on the event_callback wrapper.
     shared_mention = await ch.receive(
-        _callback(_mention(ts="1700000000.000700", is_ext_shared_channel=True))
+        _callback(_mention(ts="1700000000.000700"), is_ext_shared=True)
     )
     assert shared_mention is None
 
@@ -956,13 +960,17 @@ async def test_slack_connect_events_are_dropped_before_admission():
 
     # Shared/foreign traffic stays out even inside an admitted thread.
     assert (
-        await ch.receive(
-            _callback(_channel_message(ts="1700000000.000900", is_ext_shared_channel=True))
-        )
+        await ch.receive(_callback(_channel_message(ts="1700000000.000900"), is_ext_shared=True))
         is None
     )
     assert (
         await ch.receive(_callback(_channel_message(ts="1700000000.000901", user_team="T999")))
+        is None
+    )
+
+    # An event-level flag is still honored as a backstop.
+    assert (
+        await ch.receive(_callback(_mention(ts="1700000000.000950", is_ext_shared_channel=True)))
         is None
     )
 
@@ -971,6 +979,26 @@ async def test_slack_connect_events_are_dropped_before_admission():
         _callback(_channel_message(ts="1700000000.000902", user_team="T123"))
     )
     assert internal is not None
+
+
+@pytest.mark.asyncio
+async def test_shared_channel_envelope_is_acked_without_admission(monkeypatch):
+    ch = _channel()
+    ch._socket_ws = FakeWebSocket()
+    admitted = []
+
+    async def fake_admit_and_drain(**kwargs):
+        admitted.append(kwargs)
+
+    monkeypatch.setattr(admission, "admit_and_drain", fake_admit_and_drain)
+
+    envelope = _event_payload(_mention())
+    envelope["payload"]["is_ext_shared_channel"] = True
+    await ch._process_envelope(envelope)
+
+    assert admitted == []
+    assert ch._socket_ws.sent == [{"envelope_id": "env-1"}]
+    assert ch._admitted_threads == {}
 
 
 # --- Durable thread recovery ---
@@ -1025,6 +1053,72 @@ async def test_start_socket_recovers_threads_before_connecting(monkeypatch):
     await ch.start_socket()
     assert calls == ["recover"]
     await ch.stop_socket()
+
+
+@pytest.mark.asyncio
+async def test_thread_reply_consults_durable_provenance_on_cache_miss(db):
+    """A cache miss must not drop a reply whose thread has durable admissions."""
+    from agentos.models.channel_admission import ChannelAdmission
+
+    db.add(
+        ChannelAdmission(
+            platform="slack",
+            channel_config_id="cfg-slack",
+            agent_id="agent-1",
+            conversation_key="slack:cfg-slack:T123:C123:1700000000.000100",
+            dedup_key="d-provenance",
+            payload_json="{}",
+        )
+    )
+    await db.commit()
+
+    ch = _channel()  # empty cache — post-eviction or pre-recovery miss
+    reply = await ch.receive(_callback(_channel_message()))
+
+    assert reply is not None
+    assert reply.conversation_key == "slack:cfg-slack:T123:C123:1700000000.000100"
+    assert ("C123", "1700000000.000100") in ch._admitted_threads
+
+
+@pytest.mark.asyncio
+async def test_thread_reply_without_provenance_is_dropped_and_negative_cached(db):
+    ch = _channel()
+
+    assert await ch.receive(_callback(_channel_message())) is None
+    assert await ch.receive(_callback(_channel_message(ts="1700000000.000201"))) is None
+
+    assert ("C123", "1700000000.000100") in ch._unadmitted_threads
+    assert ch._admitted_threads == {}
+
+
+@pytest.mark.asyncio
+async def test_evicted_thread_recovers_via_durable_provenance(db):
+    """The reviewer's scenario: >1,024 threads push an active one out of the
+    bounded cache — its next reply must still reach durable provenance."""
+    from agentos.models.channel_admission import ChannelAdmission
+
+    db.add(
+        ChannelAdmission(
+            platform="slack",
+            channel_config_id="cfg-slack",
+            agent_id="agent-1",
+            conversation_key="slack:cfg-slack:T123:C123:1700000000.000100",
+            dedup_key="d-evicted",
+            payload_json="{}",
+        )
+    )
+    await db.commit()
+
+    ch = _channel()
+    ch._remember_thread("C123", "1700000000.000100")
+    for i in range(slack_module.SLACK_ADMITTED_THREADS_MAX + 1):
+        ch._remember_thread("C999", f"1700001000.{i:06d}")
+    assert ("C123", "1700000000.000100") not in ch._admitted_threads
+
+    reply = await ch.receive(_callback(_channel_message()))
+
+    assert reply is not None
+    assert ("C123", "1700000000.000100") in ch._admitted_threads
 
 
 # --- Ambiguous API outcomes ---
