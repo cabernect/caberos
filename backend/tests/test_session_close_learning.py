@@ -1521,3 +1521,74 @@ async def test_sweeper_honors_close_retry_backoff(db, db_engine, monkeypatch):
     assert len(adapter.calls) == calls_after_first
     # Wakes at the ~60s retry deadline, not the 300s fallback.
     assert 5.0 <= wait_seconds < 300.0
+
+
+@pytest.mark.asyncio
+async def test_failed_summary_regen_never_reuses_stale(db, monkeypatch):
+    """A persisted failure AT the summary stage means session.summary may
+    be stale from a previous close cycle — the retry must regenerate,
+    not close on old evidence (W5 review)."""
+    from agentos.memory import episodic as ep
+
+    cfg, session = await _seed_session(db)
+    session.summary = "stale summary from an older cycle"
+    session.close_retry_state = json.dumps(
+        {
+            "attempts": 1,
+            "next_retry_at": None,
+            "exhausted": False,
+            "last_error": {"stage": "summary", "error": "RuntimeError"},
+            "activity_token": ep._activity_token(session),
+            "generation": 1,
+        }
+    )
+    await db.commit()
+
+    adapter = FakeAdapter(["fresh summary", EXTRACT_OK])
+    _fake_registry(monkeypatch, adapter)
+    await close_session(db, cfg, session, "c1")
+    await db.refresh(session)
+    assert session.closed is True
+    assert session.summary == "fresh summary"
+    # Summary regenerated + extract — the stale value was never reused.
+    assert len(adapter.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_persistence_failure_still_records_retry_schedule(db, monkeypatch):
+    """When the post-summary commit fails the session transaction is dead —
+    the retry schedule must still persist (rollback first, then write in a
+    fresh transaction), or close_retry_state stays NULL and retries are
+    unbounded (W5 review)."""
+    cfg, session = await _seed_session(db)
+    adapter = FakeAdapter(["summary1", "summary2", EXTRACT_OK])
+    _fake_registry(monkeypatch, adapter)
+
+    real_commit = db.commit
+    failed = {"done": False}
+
+    async def flaky_commit():
+        # Fail the first commit AFTER the summary model call — that is the
+        # FTS/summary flush. Later commits (the retry-state write) pass.
+        if adapter.calls and not failed["done"]:
+            failed["done"] = True
+            raise RuntimeError("sqlite locked")
+        return await real_commit()
+
+    monkeypatch.setattr(db, "commit", flaky_commit)
+
+    with pytest.raises(RuntimeError, match="sqlite locked"):
+        await close_session(db, cfg, session, "c1")
+    await db.refresh(session)
+    assert session.closed is False
+    state = json.loads(session.close_retry_state)
+    assert state["attempts"] == 1
+    assert state["last_error"] == {"stage": "summary", "error": "RuntimeError"}
+    assert state["next_retry_at"] is not None
+
+    # The persisted schedule governs the retry: summary stage failed, so
+    # the next attempt regenerates (never reuses the rolled-back summary).
+    await close_session(db, cfg, session, "c1", force=True)
+    await db.refresh(session)
+    assert session.closed is True
+    assert session.summary == "summary2"

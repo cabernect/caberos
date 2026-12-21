@@ -468,6 +468,11 @@ async def close_session(
 
         if rows:
             _CLOSING.add(session.id)
+            # Captured before the try — the failure path rolls back, which
+            # expires ORM attributes; id/agent_id must stay readable for
+            # broadcast + cleanup without triggering a lazy refresh.
+            close_sid = session.id
+            close_aid = session.agent_id
             session_activity.broadcast_close(session.id, session.agent_id, "started")
             learn_stage = "setup"
             try:
@@ -481,11 +486,22 @@ async def close_session(
                 learn_stage = "summary"
                 # Reuse a summary committed by an earlier attempt OF THIS
                 # close cycle — a retry must not re-pay a successful stage
-                # (W5.7). A stale summary from a previous close+reopen does
-                # NOT qualify: `resumable` is only true while a persisted
-                # failure exists for the current activity window. The FTS
-                # upsert stays either way: idempotent.
-                if session.summary and eff["resumable"]:
+                # (W5.7). Reuse requires proof the summary stage completed
+                # in the current close cycle: the persisted failure must be
+                # for THIS activity window AND at a stage after summary
+                # ("extract"). A failure during setup/summary means
+                # session.summary may be stale from a prior close+reopen —
+                # it must regenerate rather than close on old evidence. The
+                # raw state is read directly so an operator `force` retry
+                # keeps the same provenance rules. The FTS upsert stays
+                # either way: idempotent.
+                _raw_retry = _parse_retry_state(session.close_retry_state)
+                _summary_reusable = (
+                    bool(session.summary)
+                    and _raw_retry.get("activity_token") == _activity_token(session)
+                    and ((_raw_retry.get("last_error") or {}).get("stage") == "extract")
+                )
+                if _summary_reusable:
                     summary = session.summary
                 else:
                     summary = await _generate_session_summary(
@@ -561,32 +577,44 @@ async def close_session(
                     if exhausted
                     else failed_at + timedelta(seconds=_close_retry_delay(attempts))
                 )
+                # Roll back BEFORE writing retry metadata — a persistence
+                # failure leaves the session in a failed-transaction state,
+                # so committing retry state on it would be discarded and
+                # close_retry_state would stay NULL (unbounded retries).
+                # The owned failure schedule is persisted in a fresh
+                # transaction on a re-fetched row instead.
                 try:
-                    session.learning_receipt = json.dumps(
-                        {"status": "failed", "stage": learn_stage}
-                    )
-                    session.close_retry_state = json.dumps(
-                        {
-                            "attempts": attempts,
-                            "next_retry_at": next_at.isoformat() if next_at else None,
-                            "exhausted": exhausted,
-                            "last_error": {
-                                "stage": learn_stage,
-                                "error": type(exc).__name__,
-                            },
-                            "activity_token": eff["activity_token"],
-                            "generation": eff["generation"],
-                        }
-                    )
-                    await db.commit()
+                    await db.rollback()
+                except Exception:
+                    pass
+                try:
+                    fresh = await db.get(Session, close_sid, populate_existing=True)
+                    if fresh is not None:
+                        fresh.learning_receipt = json.dumps(
+                            {"status": "failed", "stage": learn_stage}
+                        )
+                        fresh.close_retry_state = json.dumps(
+                            {
+                                "attempts": attempts,
+                                "next_retry_at": next_at.isoformat() if next_at else None,
+                                "exhausted": exhausted,
+                                "last_error": {
+                                    "stage": learn_stage,
+                                    "error": type(exc).__name__,
+                                },
+                                "activity_token": eff["activity_token"],
+                                "generation": eff["generation"],
+                            }
+                        )
+                        await db.commit()
                 except Exception:
                     await db.rollback()
-                session_activity.broadcast_close(session.id, session.agent_id, "failed")
+                session_activity.broadcast_close(close_sid, close_aid, "failed")
                 raise
             else:
                 session_activity.broadcast_close(session.id, session.agent_id, "finished")
             finally:
-                _CLOSING.discard(session.id)
+                _CLOSING.discard(close_sid)
 
         # Final conditional close — refuse if the session gained activity or
         # an in-flight run appeared while the model calls ran.
