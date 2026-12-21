@@ -109,22 +109,13 @@ async def test_settled_spend_counts_unpriced_without_treating_as_free(db):
 
 @pytest.mark.asyncio
 async def test_estimate_call_cost_uses_frozen_rates():
-    accounting = SimpleNamespace(
-        pricing_json=json.dumps({"input": 3.0, "output": 15.0})
-    )
+    accounting = SimpleNamespace(pricing_json=json.dumps({"input": 3.0, "output": 15.0}))
     # $3/1M input, $15/1M output: 1000 in + 500 out bound.
-    estimate = run_budget.estimate_call_cost(
-        accounting, input_tokens=1000, max_output_tokens=500
-    )
+    estimate = run_budget.estimate_call_cost(accounting, input_tokens=1000, max_output_tokens=500)
     assert estimate == pytest.approx(1000 * 3e-6 + 500 * 15e-6)
 
     # No rate authority → unbounded → no reservation.
-    assert (
-        run_budget.estimate_call_cost(
-            None, input_tokens=1000, max_output_tokens=500
-        )
-        is None
-    )
+    assert run_budget.estimate_call_cost(None, input_tokens=1000, max_output_tokens=500) is None
     assert (
         run_budget.estimate_call_cost(
             SimpleNamespace(pricing_json="null"),
@@ -402,9 +393,7 @@ async def test_run_reports_unpriced_calls(db):
         async def mediate(self, call, **kwargs):
             return SyscallResult(output={"ok": True}, allowed=True)
 
-    model = ScriptedModel(
-        [ScriptedResponse(content="done", cost=0.01, cost_source="unknown")]
-    )
+    model = ScriptedModel([ScriptedResponse(content="done", cost=0.01, cost_source="unknown")])
     config = AgentConfig(
         id="unpriced-test",
         name="Unpriced",
