@@ -53,13 +53,13 @@ export function UpdateChecker() {
       .catch(() => {});
   }, [updater.info?.available, updater.info?.latestVersion]);
 
-  // Dismissal only suppresses the "available" prompt — once a download is
-  // in flight or installed, the popup must surface again (the ready state
-  // carries the Restart action and has no dismiss button).
+  // Dismissal only suppresses the "available" prompt and its error state —
+  // once a download is in flight or installed, the popup must surface again
+  // (the ready state carries the Restart action and has no dismiss button).
+  const dismissible = updater.status === "available" || updater.status === "error";
   if (
     !updater.info?.available ||
-    (updater.status === "available" &&
-      dismissedVersion === updater.info.latestVersion)
+    (dismissible && dismissedVersion === updater.info.latestVersion)
   )
     return null;
 
@@ -94,7 +94,7 @@ export function UpdateChecker() {
       >
         {updater.status === "ready" ? <RotateCcw className="h-4 w-4 text-white" /> : <Download className="h-4 w-4 text-white" />}
       </div>
-      <div className="flex-1">
+      <div className="flex-1" role="status" aria-live="polite">
         <p className="text-[13px] font-semibold" style={{ color: "var(--ink)" }}>
           {updater.status === "ready" ? "Update installed" : "New update available"}
         </p>
@@ -110,7 +110,15 @@ export function UpdateChecker() {
         )}
         {isBusy && (
           <div className="mt-2">
-            <div className="h-1.5 w-full overflow-hidden rounded-full" style={{ background: "var(--surface)" }}>
+            <div
+              className="h-1.5 w-full overflow-hidden rounded-full"
+              style={{ background: "var(--surface)" }}
+              role="progressbar"
+              aria-label="Update download progress"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={updater.status === "installing" ? 100 : (pct ?? 0)}
+            >
               <div
                 className="h-full rounded-full transition-all"
                 style={{ width: updater.status === "installing" ? "100%" : `${pct ?? 0}%`, background: "var(--accent)" }}
@@ -154,9 +162,25 @@ export function UpdateChecker() {
             </button>
           </div>
         )}
+        {updater.status === "error" && updater.info?.available && (
+          <div className="mt-2 flex gap-2">
+            <button
+              onClick={handleUpdate}
+              className="rounded-md px-3 py-1 text-[12px] font-medium text-white"
+              style={{ background: "var(--accent)" }}
+            >
+              Try again
+            </button>
+          </div>
+        )}
       </div>
       {!isBusy && updater.status !== "ready" && (
-        <button onClick={() => setDismissedVersion(updater.info?.latestVersion ?? null)} className="rounded p-0.5" style={{ color: "var(--ink-3)" }}>
+        <button
+          onClick={() => setDismissedVersion(updater.info?.latestVersion ?? null)}
+          className="rounded p-0.5"
+          style={{ color: "var(--ink-3)" }}
+          aria-label="Dismiss update prompt"
+        >
           <X className="h-3.5 w-3.5" />
         </button>
       )}
