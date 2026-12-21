@@ -244,6 +244,13 @@ class _RunState:
     # same ledger pool; reservations are keyed the same way.
     budget_run_id: str = ""
     last_unpriced_calls: int = 0
+    # Effective ceilings for this run — reused by the billable-tool gate in
+    # _mediate_tool_calls so tool dispatch checks the same envelope as
+    # reasoning dispatch. Defaults are unbounded so hand-built states never
+    # deny calls.
+    budget_max_cost: float = float("inf")
+    budget_envelope: float = float("inf")
+    budget_owner: bool = True
 
 
 class Harness:
@@ -330,8 +337,16 @@ class Harness:
         ctx.budget_run_id = getattr(ctx.syscall_handler, "_parent_run_id", None) or ctx.run_id
         is_budget_owner = getattr(ctx.syscall_handler, "_sub_agent_id", None) is None
         envelope_ceiling = (
-            max_cost if is_budget_owner else ctx.parent_config.limits.max_cost_per_run
+            max_cost
+            if is_budget_owner
+            else (
+                getattr(ctx.syscall_handler, "_parent_cost_ceiling", None)
+                or ctx.parent_config.limits.max_cost_per_run
+            )
         )
+        ctx.budget_max_cost = max_cost
+        ctx.budget_envelope = envelope_ceiling
+        ctx.budget_owner = is_budget_owner
 
         # Steps 8-11: the loop
         while result.total_turns < max_turns:
@@ -377,64 +392,79 @@ class Harness:
             )
             reservation = 0.0
             if estimate:
-                pre_error = await self._cost_limit_error(
-                    ctx,
-                    max_cost=max_cost,
-                    envelope_ceiling=envelope_ceiling,
-                    is_budget_owner=is_budget_owner,
-                    extra=estimate,
-                )
-                if pre_error:
-                    result.status = "limit_exceeded"
-                    result.error = pre_error
-                    break
-                run_budget.reserve(ctx.budget_run_id, ctx.run_id, estimate)
-                reservation = estimate
+                # Check+reserve must be atomic against sibling dispatches
+                # sharing this envelope (parallel sub-agents) — the gate's
+                # ledger read awaits, so an unenclosed pair can both pass.
+                async with run_budget.envelope_lock(ctx.budget_run_id):
+                    pre_error = await self._cost_limit_error(
+                        ctx,
+                        max_cost=max_cost,
+                        envelope_ceiling=envelope_ceiling,
+                        is_budget_owner=is_budget_owner,
+                        extra=estimate,
+                    )
+                    if pre_error:
+                        result.status = "limit_exceeded"
+                        result.error = pre_error
+                        break
+                    run_budget.reserve(ctx.budget_run_id, ctx.run_id, estimate)
+                    reservation = estimate
 
-            # Step 8: Call model
+            # Step 8: Call model. The reservation stays held until the
+            # ledger write below is durable — releasing it at response
+            # time leaves a window where settled spend and outstanding
+            # reservations both understate real spend, letting parallel
+            # dispatches pass a ceiling they should not (W5 review).
             try:
                 response = await self._call_model(ctx)
+            except BaseException:
+                if reservation:
+                    run_budget.settle(ctx.budget_run_id, ctx.run_id, reservation)
+                raise
+            try:
+                if response is None:
+                    outcome = ctx.turn_outcome
+                    ctx.turn_outcome = None
+                    if outcome == "abort":
+                        return result
+                    if outcome == "retry":
+                        continue
+                    break  # "stop" — compaction persist failure already recorded
+
+                # Accumulate tokens/cost
+                result.tokens_in += response.tokens_in
+                result.tokens_out += response.tokens_out
+                result.cached_tokens = response.cached_tokens
+                if response.thinking_tokens is not None:
+                    result.thinking_tokens = (
+                        result.thinking_tokens or 0
+                    ) + response.thinking_tokens
+                result.total_cost += response.cost
+
+                # Per-model-call accounting (v0.2 foundations)
+                await self._record_model_call(
+                    ctx.syscall_handler,
+                    run_id=ctx.run_id,
+                    agent_config=ctx.agent_config,
+                    session_id=getattr(ctx.session, "id", None),
+                    purpose=_call_purpose(ctx.trigger),
+                    turn=result.total_turns,
+                    model_str=ctx.model_str,
+                    streamed=ctx.streamed_call,
+                    latency_ms=int((time.monotonic() - ctx.call_started) * 1000),
+                    status="ok",
+                    tokens_in=response.tokens_in,
+                    tokens_out=response.tokens_out,
+                    cached_tokens=response.cached_tokens,
+                    thinking_tokens=response.thinking_tokens,
+                    cost=response.cost,
+                    cost_source=response.cost_source,
+                    cost_receipt=getattr(response, "cost_receipt", None),
+                    capture_ref=ctx.capture_ref or getattr(response, "request_capture", None),
+                )
             finally:
                 if reservation:
                     run_budget.settle(ctx.budget_run_id, ctx.run_id, reservation)
-            if response is None:
-                outcome = ctx.turn_outcome
-                ctx.turn_outcome = None
-                if outcome == "abort":
-                    return result
-                if outcome == "retry":
-                    continue
-                break  # "stop" — compaction persist failure already recorded
-
-            # Accumulate tokens/cost
-            result.tokens_in += response.tokens_in
-            result.tokens_out += response.tokens_out
-            result.cached_tokens = response.cached_tokens
-            if response.thinking_tokens is not None:
-                result.thinking_tokens = (result.thinking_tokens or 0) + response.thinking_tokens
-            result.total_cost += response.cost
-
-            # Per-model-call accounting (v0.2 foundations)
-            await self._record_model_call(
-                ctx.syscall_handler,
-                run_id=ctx.run_id,
-                agent_config=ctx.agent_config,
-                session_id=getattr(ctx.session, "id", None),
-                purpose=_call_purpose(ctx.trigger),
-                turn=result.total_turns,
-                model_str=ctx.model_str,
-                streamed=ctx.streamed_call,
-                latency_ms=int((time.monotonic() - ctx.call_started) * 1000),
-                status="ok",
-                tokens_in=response.tokens_in,
-                tokens_out=response.tokens_out,
-                cached_tokens=response.cached_tokens,
-                thinking_tokens=response.thinking_tokens,
-                cost=response.cost,
-                cost_source=response.cost_source,
-                cost_receipt=getattr(response, "cost_receipt", None),
-                capture_ref=ctx.capture_ref or getattr(response, "request_capture", None),
-            )
 
             # Step 9: Process tool calls, or Step 10/11: final answer
             if response.tool_calls:
@@ -1322,28 +1352,65 @@ class Harness:
         )
 
         async def _mediate_one(call: ToolCall) -> SyscallResult:
-            if _gate is not None:
-                async with _gate:
-                    return await syscall_handler.mediate(
-                        call=call,
-                        session=session,
-                        agent_config=agent_config,
-                        run_id=run_id,
-                        event_emitter=event_emitter,
-                        capability_catalog=ctx.capability_catalog,
-                        approval_batch=approval_batch,
-                        trigger=trigger,
+            # W5.12/D09 — billable capability calls (image_generate,
+            # image_edit, …) spend outside the reasoning path, so each one
+            # is gated and reserved against the same ledger envelope
+            # BEFORE execution. The estimate is a conservative per-dispatch
+            # reservation; the actual cost settles via the ledger inside
+            # the mediated call, so it is safe to release on return.
+            from ..capabilities.registry import registry
+
+            cap = registry.get(call.name)
+            billable = cap is not None and cap.cost_bearing
+            estimate = (cap.estimated_cost_usd or 0.0) if billable else 0.0
+            reserved = False
+            if billable:
+                # Same atomic check+reserve as reasoning dispatch — sibling
+                # tool calls in this batch share the envelope lock.
+                async with run_budget.envelope_lock(ctx.budget_run_id):
+                    gate_err = await self._cost_limit_error(
+                        ctx,
+                        max_cost=ctx.budget_max_cost,
+                        envelope_ceiling=ctx.budget_envelope,
+                        is_budget_owner=ctx.budget_owner,
+                        extra=estimate,
                     )
-            return await syscall_handler.mediate(
-                call=call,
-                session=session,
-                agent_config=agent_config,
-                run_id=run_id,
-                event_emitter=event_emitter,
-                capability_catalog=ctx.capability_catalog,
-                approval_batch=approval_batch,
-                trigger=trigger,
-            )
+                    if gate_err:
+                        return SyscallResult(
+                            allowed=False,
+                            status="denied",
+                            denied_reason="budget_exhausted",
+                            output=f"{call.name} was not dispatched: {gate_err}",
+                        )
+                    if estimate and ctx.budget_run_id:
+                        run_budget.reserve(ctx.budget_run_id, ctx.run_id, estimate)
+                        reserved = True
+            try:
+                if _gate is not None:
+                    async with _gate:
+                        return await syscall_handler.mediate(
+                            call=call,
+                            session=session,
+                            agent_config=agent_config,
+                            run_id=run_id,
+                            event_emitter=event_emitter,
+                            capability_catalog=ctx.capability_catalog,
+                            approval_batch=approval_batch,
+                            trigger=trigger,
+                        )
+                return await syscall_handler.mediate(
+                    call=call,
+                    session=session,
+                    agent_config=agent_config,
+                    run_id=run_id,
+                    event_emitter=event_emitter,
+                    capability_catalog=ctx.capability_catalog,
+                    approval_batch=approval_batch,
+                    trigger=trigger,
+                )
+            finally:
+                if reserved:
+                    run_budget.settle(ctx.budget_run_id, ctx.run_id, estimate)
 
         syscall_results = await asyncio.gather(*[_mediate_one(c) for c in calls])
 

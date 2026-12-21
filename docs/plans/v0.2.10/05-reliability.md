@@ -63,9 +63,13 @@ Status: planned. Depends on W0; D07-D09. Owns A18-A21.
   extraction writes and repeated successful-stage charges, and recover after
   restart. Keep CAS protections: no closed/success claim on failure, no stale
   summary overwriting new activity, no reflection before close commit.
-  Summary reuse is scoped by `resumable` — only a persisted failure for the
-  CURRENT activity token reuses `session.summary`; a stale summary after
-  close+reopen regenerates (covered by test). Extraction stays incremental
+  Summary reuse requires provenance, not just retry state: the persisted
+  failure must be for the CURRENT activity token AND at a stage after
+  summary ("extract") — a failure during summary/setup means
+  `session.summary` may be stale and must regenerate (review fix). The
+  failure path rolls back BEFORE persisting `close_retry_state` in a
+  fresh transaction, so a persistence failure cannot silently discard
+  the schedule and leave retries unbounded. Extraction stays incremental
   via `learned_coverage`/dedup keys. State is persisted, so restart resumes
   the schedule. CAS untouched.
 - [x] W5.8 Surface failure/next eligible retry/exhaustion in existing session
@@ -95,11 +99,18 @@ Status: planned. Depends on W0; D07-D09. Owns A18-A21.
   Use the correct schedule/heartbeat cadence as well as ordinary run limits.
   Done: `_cost_limit_error` gates every dispatch on settled ledger spend +
   in-flight reservations (fresh-session reads, B31 pattern); per-dispatch
-  worst-case estimates reserve before `_call_model` and settle in `finally`;
-  sub-agents check both their scoped ceiling and the shared parent envelope;
-  heartbeat triggers keep `max_cost_per_heartbeat`. Reservations are
-  in-process only — a restart drops them safely because settled spend is
-  always re-read from the durable ledger.
+  worst-case estimates reserve before `_call_model` and settle only after
+  the ledger write is durable; check+reserve runs under a per-envelope
+  `asyncio.Lock` so sibling dispatches cannot both pass the same stale
+  read; sub-agents check both their scoped ceiling and the shared parent
+  envelope (which now carries the parent's effective ceiling — a
+  heartbeat parent's `max_cost_per_heartbeat`, not the regular run
+  limit); billable capability calls (`cost_bearing` defs — currently
+  `image_generate`/`image_edit` with a conservative $0.25 per-dispatch
+  reservation) are gated and reserved BEFORE the tool body executes,
+  denying with `budget_exhausted` instead of running unbudgeted spend.
+  Reservations are in-process only — a restart drops them safely because
+  settled spend is always re-read from the durable ledger.
 - [x] W5.11 Implement W0's explicit unknown-price policy and UI disclosure;
   actual costs can exceed an estimate, so report overage and stop subsequent
   billable work rather than claiming an absolute prepaid guarantee. Keep
@@ -113,11 +124,14 @@ Status: planned. Depends on W0; D07-D09. Owns A18-A21.
   calls, mixed priced/unpriced work, charged failures, cached/tool retries,
   sub-agent attribution and lifecycle exclusion. Reconcile Traces/Spend/run
   totals without double counts; test zero and exact-boundary budgets.
-  Done: `tests/test_run_budget.py` (14 tests) covers projection attribution,
+  Done: `tests/test_run_budget.py` (18 tests) covers projection attribution,
   lifecycle exclusion, sub-agent scoping, unpriced marking, single +
   parallel-owner reservations sharing one envelope, sibling-envelope
   denial, ledger-blocked dispatch, mid-run image spend crossing the limit,
-  charged-failure accounting, and exact/zero boundaries. Live-verified on
+  billable-tool denial before execution, parallel billable calls sharing
+  one reservation, reservation-held-until-ledger-write, heartbeat-ceiling
+  propagation to sub-agents, charged-failure accounting, and exact/zero
+  boundaries. Live-verified on
   dev: real provider call assessed $0.0021 → `limit_exceeded`, `run.cost`
   written from the ledger. Remaining caveat: literal concurrent-provider
   dispatch is covered at the reservation layer, not with live parallel

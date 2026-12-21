@@ -19,6 +19,7 @@ cannot be bounded, so it does not block dispatch. The run is marked
 disclose that the ceiling was not fully enforceable.
 """
 
+import asyncio
 import json
 import logging
 import math
@@ -134,6 +135,30 @@ def outstanding_for(budget_run_id: str, owner: str) -> float:
 
 def clear_run(budget_run_id: str) -> None:
     _RESERVATIONS.pop(budget_run_id, None)
+    lock = _ENVELOPE_LOCKS.get(budget_run_id)
+    # Only drop an idle lock — a held lock must stay canonical or a second
+    # lock could let two dispatches check+reserve concurrently. The
+    # get/check/pop sequence has no await, so it is atomic in the loop.
+    if lock is not None and not lock.locked():
+        _ENVELOPE_LOCKS.pop(budget_run_id, None)
+
+
+# Check-then-reserve is NOT atomic on its own: the gate reads settled
+# spend through an awaited DB query, so two sibling dispatches (parallel
+# sub-agents, an image batch) could both observe headroom before either
+# reserves. Reservations are in-process state, so a per-envelope
+# asyncio.Lock makes the read-check-reserve section atomic within this
+# process. Cross-process spend is arbitrated by the durable ledger,
+# which every gate re-reads while holding the lock.
+_ENVELOPE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def envelope_lock(budget_run_id: str) -> asyncio.Lock:
+    lock = _ENVELOPE_LOCKS.get(budget_run_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ENVELOPE_LOCKS[budget_run_id] = lock
+    return lock
 
 
 # --- Pre-dispatch estimate ----------------------------------------------

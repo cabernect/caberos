@@ -408,3 +408,177 @@ async def test_run_reports_unpriced_calls(db):
     )
     assert result.status == "completed"
     assert result.budget_unpriced_calls >= 1
+
+
+@pytest.mark.asyncio
+async def test_billable_tool_denied_before_execution(db):
+    """W5.12/D09 (review): a cost-bearing capability is gated BEFORE the
+    tool body runs — settled spend + its per-dispatch estimate vs the
+    ceiling produces a denied result, not an executed call."""
+    from agentos.capabilities.builtin import register_builtin_capabilities
+
+    register_builtin_capabilities()
+    rid = str(uuid.uuid4())
+    db.add(_call(rid, 0.30))
+    await db.commit()
+
+    class Handler:
+        def __init__(self):
+            self.db = db
+            self.mediated = False
+
+        async def mediate(self, call, **kwargs):
+            self.mediated = True
+            return SyscallResult(output={"ok": True}, allowed=True)
+
+    handler = Handler()
+    model = ScriptedModel(
+        [
+            ScriptedResponse(
+                tool_calls=[{"id": "t1", "name": "image_generate", "args": {}}],
+                cost=0.001,
+                cost_source="provider",
+            ),
+            ScriptedResponse(content="done", cost=0.001, cost_source="provider"),
+        ]
+    )
+    config = AgentConfig(
+        id="billable-gate",
+        name="Billable",
+        model=ModelConfig(provider_id="p", name="m"),
+        limits=Limits(max_cost_per_run=0.40),
+    )
+    result = await Harness(model=model).run(
+        agent_config=config,
+        session=None,
+        message="make an image",
+        syscall_handler=handler,
+        run_id=rid,
+    )
+    # 0.30 settled + 0.25 image estimate = 0.55 >= 0.40 → denied pre-exec.
+    assert result.status == "completed"
+    assert handler.mediated is False
+    assert result.tool_calls_made[0]["allowed"] is False
+    assert result.tool_calls_made[0]["status"] == "denied"
+
+
+@pytest.mark.asyncio
+async def test_parallel_billable_calls_share_one_reservation(db):
+    """Two image calls in ONE batch: the first holds a 0.25 reservation,
+    the second sees it as outstanding spend and is denied — the batch
+    cannot overshoot the envelope."""
+    from agentos.capabilities.builtin import register_builtin_capabilities
+
+    register_builtin_capabilities()
+    rid = str(uuid.uuid4())
+
+    class Handler:
+        def __init__(self):
+            self.db = db
+            self.mediated = 0
+
+        async def mediate(self, call, **kwargs):
+            self.mediated += 1
+            # Like the real image tool: the charge lands in the ledger
+            # inside the mediated call, before it returns.
+            db.add(_call(rid, 0.20, kind="image", purpose="image"))
+            await db.commit()
+            return SyscallResult(output={"ok": True}, allowed=True)
+
+    handler = Handler()
+    model = ScriptedModel(
+        [
+            ScriptedResponse(
+                tool_calls=[
+                    {"id": "a", "name": "image_generate", "args": {}},
+                    {"id": "b", "name": "image_generate", "args": {}},
+                ],
+                cost=0.001,
+                cost_source="provider",
+            ),
+            ScriptedResponse(content="done", cost=0.001, cost_source="provider"),
+        ]
+    )
+    config = AgentConfig(
+        id="billable-batch",
+        name="Batch",
+        model=ModelConfig(provider_id="p", name="m"),
+        limits=Limits(max_cost_per_run=0.30),
+    )
+    result = await Harness(model=model).run(
+        agent_config=config,
+        session=None,
+        message="two images",
+        syscall_handler=handler,
+        run_id=rid,
+    )
+    # First: 0.001 + 0 + 0.25 < 0.30 → executes, settles $0.20. Second sees
+    # either the held reservation or the settled charge — both put it over
+    # 0.30 → denied. Exactly one billable dispatch reached the tool.
+    assert handler.mediated == 1
+    statuses = sorted(t["status"] for t in result.tool_calls_made)
+    assert statuses == ["denied", "ok"]
+
+
+@pytest.mark.asyncio
+async def test_reservation_held_until_ledger_write(db, monkeypatch):
+    """The estimate reservation must still be outstanding while
+    _record_model_call writes the ledger — releasing it at response time
+    opens a phantom-headroom window for parallel dispatches."""
+    monkeypatch.setattr(run_budget, "estimate_call_cost", lambda *a, **k: 0.10)
+    rid = str(uuid.uuid4())
+
+    class Handler:
+        def __init__(self):
+            self.db = db
+
+        async def mediate(self, call, **kwargs):
+            return SyscallResult(output={"ok": True}, allowed=True)
+
+    harness = Harness(
+        model=ScriptedModel([ScriptedResponse(content="done", cost=0.01, cost_source="provider")])
+    )
+    seen: dict[str, float] = {}
+    orig = harness._record_model_call
+
+    async def spy(*args, **kwargs):
+        seen["outstanding"] = run_budget.outstanding(rid)
+        return await orig(*args, **kwargs)
+
+    harness._record_model_call = spy
+    await harness.run(
+        agent_config=AgentConfig(
+            id="reserve-hold",
+            name="Reserve",
+            model=ModelConfig(provider_id="p", name="m"),
+        ),
+        session=None,
+        message="go",
+        syscall_handler=Handler(),
+        run_id=rid,
+    )
+    assert seen["outstanding"] == pytest.approx(0.10)
+    assert run_budget.outstanding(rid) == 0.0
+
+
+def test_parent_cost_ceiling_uses_effective_parent_limit():
+    """A heartbeat parent's heartbeat ceiling — not the regular per-run
+    limit — bounds delegated spend; nested sub-agents inherit the
+    tightest ceiling up the chain."""
+    from agentos.capabilities.tools.subagent import _parent_cost_ceiling
+    from agentos.config_schema import HeartbeatConfig
+
+    cfg = AgentConfig(
+        id="ceil",
+        name="Ceil",
+        model=ModelConfig(provider_id="p", name="m"),
+        limits=Limits(max_cost_per_run=1.0),
+        heartbeat=HeartbeatConfig(max_cost_per_heartbeat=0.03),
+    )
+    assert _parent_cost_ceiling(cfg, "heartbeat", None) == 0.03
+    assert _parent_cost_ceiling(cfg, "user_message", None) == 1.0
+
+    class _Handler:
+        _parent_cost_ceiling = 0.02
+
+    assert _parent_cost_ceiling(cfg, "user_message", _Handler()) == 0.02
