@@ -18,7 +18,11 @@ const UPDATE_POLL_MS = 60 * 60 * 1000;
 
 export function UpdateChecker() {
   const updater = useUpdater();
-  const [dismissedVersion, setDismissedVersion] = useState<string | null>(null);
+  // Availability and error dismissal are tracked separately (D07): "Later"
+  // on the availability prompt must not hide a later download failure —
+  // the error state and its "Try again" action stay visible.
+  const [dismissedAvailable, setDismissedAvailable] = useState<string | null>(null);
+  const [dismissedError, setDismissedError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!isDesktopMode()) return;
@@ -53,14 +57,14 @@ export function UpdateChecker() {
       .catch(() => {});
   }, [updater.info?.available, updater.info?.latestVersion]);
 
-  // Dismissal only suppresses the "available" prompt and its error state —
-  // once a download is in flight or installed, the popup must surface again
+  // Dismissal only suppresses the state it was made on — "available" hides
+  // behind dismissedAvailable, "error" behind dismissedError. Once a
+  // download is in flight or installed, the popup must surface again
   // (the ready state carries the Restart action and has no dismiss button).
   const dismissible = updater.status === "available" || updater.status === "error";
-  if (
-    !updater.info?.available ||
-    (dismissible && dismissedVersion === updater.info.latestVersion)
-  )
+  const dismissed =
+    updater.status === "error" ? dismissedError : dismissedAvailable;
+  if (!updater.info?.available || (dismissible && dismissed === updater.info.latestVersion))
     return null;
 
   const handleUpdate = async () => {
@@ -147,7 +151,7 @@ export function UpdateChecker() {
         {updater.status === "available" && (
           <div className="mt-2 flex gap-2">
             <button
-              onClick={() => setDismissedVersion(updater.info?.latestVersion ?? null)}
+              onClick={() => setDismissedAvailable(updater.info?.latestVersion ?? null)}
               className="rounded-md border px-3 py-1 text-[12px]"
               style={{ borderColor: "var(--border)", color: "var(--ink-2)" }}
             >
@@ -176,7 +180,11 @@ export function UpdateChecker() {
       </div>
       {!isBusy && updater.status !== "ready" && (
         <button
-          onClick={() => setDismissedVersion(updater.info?.latestVersion ?? null)}
+          onClick={() =>
+            updater.status === "error"
+              ? setDismissedError(updater.info?.latestVersion ?? null)
+              : setDismissedAvailable(updater.info?.latestVersion ?? null)
+          }
           className="rounded p-0.5"
           style={{ color: "var(--ink-3)" }}
           aria-label="Dismiss update prompt"

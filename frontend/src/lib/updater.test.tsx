@@ -177,6 +177,25 @@ describe("update polling", () => {
     expect(screen.getByText(/v0\.2\.5 is ready/)).toBeInTheDocument();
   });
 
+  it("keeps a download failure visible after the availability prompt was dismissed", async () => {
+    const update = available();
+    update.downloadAndInstall.mockRejectedValue(new Error("network lost"));
+    mocks.check.mockResolvedValue(update);
+    render(<UpdateChecker />);
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    fireEvent.click(screen.getByRole("button", { name: "Later" }));
+    expect(screen.queryByText("New update available")).not.toBeInTheDocument();
+
+    // The download can still be started (e.g. from Settings → About) —
+    // D07 requires the failure to surface even though availability was
+    // dismissed.
+    await act(async () => {
+      await expect(downloadAndInstallUpdate()).rejects.toThrow("network lost");
+    });
+    expect(screen.getByText(/network lost/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+  });
+
   it("retains the ready state across remounts", async () => {
     const update = available();
     mocks.check.mockResolvedValue(update);
