@@ -208,6 +208,43 @@ async def test_cost_gate_counts_in_flight_reservations(db):
 
 
 @pytest.mark.asyncio
+async def test_parallel_owners_share_one_envelope(db):
+    """W5.12: two in-flight dispatches (e.g. parallel sub-agents) hold
+    reservations against the SAME budget pool — the second cannot pass
+    the gate on spend the first hasn't settled yet."""
+    rid = str(uuid.uuid4())
+    try:
+        run_budget.reserve(rid, "owner-a", 0.30)
+        run_budget.reserve(rid, "owner-b", 0.30)
+        harness = Harness(model=ScriptedModel([]))
+        ctx = _gate_ctx(rid, owner="owner-c")
+        # 0.6 outstanding + 0.1 estimate >= 0.65 ceiling → denied even
+        # though settled ledger spend is zero.
+        error = await harness._cost_limit_error(
+            ctx,
+            max_cost=0.65,
+            envelope_ceiling=0.65,
+            is_budget_owner=True,
+            extra=0.1,
+        )
+        assert error is not None
+        # After owner-a settles, owner-b's reservation alone fits.
+        run_budget.settle(rid, "owner-a", 0.30)
+        assert (
+            await harness._cost_limit_error(
+                ctx,
+                max_cost=0.65,
+                envelope_ceiling=0.65,
+                is_budget_owner=True,
+                extra=0.1,
+            )
+            is None
+        )
+    finally:
+        run_budget.clear_run(rid)
+
+
+@pytest.mark.asyncio
 async def test_cost_gate_sub_agent_envelope_includes_siblings(db):
     """A sub-agent's dispatch is denied when the PARENT pool (its own +
     sibling spend) reaches the parent ceiling, even under its own cap."""

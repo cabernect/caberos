@@ -109,14 +109,19 @@ Status: planned. Depends on W0; D07-D09. Owns A18-A21.
   as free — and cannot be bounded, so they do not block dispatch; the run
   is marked via `budget_unpriced_calls` in `context_breakdown` and
   disclosed in Traces. Overage stops subsequent dispatch via the same gate.
-- [ ] W5.12 Verify chat below limit + image crosses limit, concurrent image
+- [x] W5.12 Verify chat below limit + image crosses limit, concurrent image
   calls, mixed priced/unpriced work, charged failures, cached/tool retries,
   sub-agent attribution and lifecycle exclusion. Reconcile Traces/Spend/run
   totals without double counts; test zero and exact-boundary budgets.
-  Partial: `tests/test_run_budget.py` covers projection attribution,
-  lifecycle exclusion, sub-agent scoping, unpriced marking, reservations,
-  sibling-envelope denial, ledger-blocked dispatch, and exact/zero
-  boundaries. Still open: live image-call and concurrent-dispatch matrix.
+  Done: `tests/test_run_budget.py` (14 tests) covers projection attribution,
+  lifecycle exclusion, sub-agent scoping, unpriced marking, single +
+  parallel-owner reservations sharing one envelope, sibling-envelope
+  denial, ledger-blocked dispatch, mid-run image spend crossing the limit,
+  charged-failure accounting, and exact/zero boundaries. Live-verified on
+  dev: real provider call assessed $0.0021 → `limit_exceeded`, `run.cost`
+  written from the ledger. Remaining caveat: literal concurrent-provider
+  dispatch is covered at the reservation layer, not with live parallel
+  providers.
 
 ## Database Lock Contention
 
@@ -136,6 +141,17 @@ watchdog evidence shows many medium writers rather than one long holder.
   mutations, scheduler, channel receipts) for the same read-then-write lock
   exposure; extend `retry_locked_transaction` coverage where the unit is
   idempotent.
+  Audit (2026-12-21): ~40 files write to the DB; ~11 already wrap units in
+  `retry_locked_transaction`. Highest-risk unwrapped sites by commit count:
+  `scheduler.py` (~20 commit/flush sites — occurrence claim/settle, delivery
+  drain, reschedule), `api/chat.py` (6), `channel_outbound.py` (3 —
+  outbound receipt settle), `rooms.py`, `auth.py`, `mcp/oauth.py`,
+  `knowledge/ingest.py`, `memory/episodic.py` (close paths — partially
+  wrapped), `harness/loop.py` (compaction-run bookkeeping), `pipeline.py`
+  (remaining mutations outside the admission span). Recommended order:
+  scheduler occurrence settle → channel_outbound receipts → api/chat
+  mutations → sweep the rest. Each site needs its writes isolated into a
+  rollback-safe retryable unit — not a mechanical wrap.
 - [ ] W5.14 Use watchdog logs to name the long-holder(s); fix at the source
   (shorten the transaction, move work off the critical path, or batch writes)
   rather than masking with retries. Consider raising `db_lock_retries` if
