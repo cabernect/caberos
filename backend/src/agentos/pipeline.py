@@ -500,26 +500,67 @@ class Pipeline:
         # first keeps the pending row out of its own evidence check, and
         # admission failures can't leave NULL-root rows that would read as
         # unknown historical runs on the next attempt.
-        agent_config = await get_active_config(self.db, message.bot_id)
-        wm = WorkspaceManager()
-        try:
-            workspace_path = await wm.resolve_session_root(
-                self.db,
-                session,
-                message.bot_id,
-                agent_config.workspace if agent_config else None,
-            )
-        except WorkspaceAmbiguousError as e:
+        #
+        # The whole resolve→persist→commit span runs inside
+        # retry_locked_transaction: a competing writer can hold the SQLite
+        # write lock past busy_timeout, and this section is idempotent —
+        # rollback drops the uncommitted run/message and the retry re-reads
+        # and rewrites them. Event emission stays OUTSIDE so a retried
+        # attempt can't phantom-emit a rolled-back run id.
+        from .db import retry_locked_transaction
+
+        # Plain ids survive rollback() — it expires every ORM attribute, and
+        # expired access in async context raises MissingGreenlet.
+        session_id = session.id
+        contact_id = contact.id
+
+        async def _persist_admission():
+            agent_config = await get_active_config(self.db, message.bot_id)
+            # Identity-map refresh: heals the outer `session` reference too.
+            sess = await self.db.get(Session, session_id, populate_existing=True)
+            wm = WorkspaceManager()
+            try:
+                workspace_path = await wm.resolve_session_root(
+                    self.db,
+                    sess,
+                    message.bot_id,
+                    agent_config.workspace if agent_config else None,
+                )
+            except WorkspaceAmbiguousError as e:
+                run = Run(
+                    id=str(uuid.uuid4()),
+                    session_id=session_id,
+                    contact_id=contact_id,
+                    agent_id=message.bot_id,
+                    status="failed",
+                    trigger=trigger,
+                    message_id=message.message_id,
+                    is_test=is_test or message.is_test,
+                    error=str(e),
+                    channel_config_id=message.channel_config_id,
+                    actor_id=message.actor_id,
+                    event_id=message.event_id,
+                    conversation_key=message.conversation_key,
+                    reply_address=(
+                        json.dumps(message.reply_address) if message.reply_address else None
+                    ),
+                )
+                self.db.add(run)
+                await self.db.commit()
+                return run, agent_config, None, None, None, None
+            if not sess.workspace_path:
+                sess.workspace_path = str(workspace_path)
+
+            # Step 3: Persist and acknowledge — create Run row with valid FKs
             run = Run(
                 id=str(uuid.uuid4()),
-                session_id=session.id,
-                contact_id=contact.id,
+                session_id=session_id,
+                contact_id=contact_id,
                 agent_id=message.bot_id,
-                status="failed",
+                status="pending",
                 trigger=trigger,
                 message_id=message.message_id,
                 is_test=is_test or message.is_test,
-                error=str(e),
                 channel_config_id=message.channel_config_id,
                 actor_id=message.actor_id,
                 event_id=message.event_id,
@@ -529,46 +570,71 @@ class Pipeline:
                 ),
             )
             self.db.add(run)
+            await self.db.flush()
+
+            # Apply input guardrails — redact secrets, detect prompt injection (D2)
+            input_guardrail = apply_input_guardrails(message.text)
+            guardrailed_text = input_guardrail.content  # DB + frontend + model
+
+            # Store the user message (with secrets redacted, if any).
+            # Attachment metadata is populated after uploads are stored —
+            # the storer resolves the real workspace paths (deduped), and
+            # persisting guesses would point preview chips at the wrong
+            # file on collisions.
+            user_msg = Message(
+                id=str(uuid.uuid4()),
+                run_id=run.id,
+                role="user",
+                content=guardrailed_text,
+                seq=0,
+                attachments=None,
+            )
+            self.db.add(user_msg)
+            await self.db.flush()
+
+            # Index in messages FTS5 (episodic — exact recall via search_history)
+            from .memory.episodic import index_message
+
+            await index_message(
+                self.db, user_msg.id, run.id, session_id, message.bot_id, guardrailed_text
+            )
+
+            # Set a temporary title from the first user message if untitled.
+            # This gets replaced with an LLM-generated title 3 minutes after
+            # the session starts (see title check below).
+            if not sess.title:
+                sess.title = guardrailed_text[:60].strip() or "New conversation"
+                await self.db.flush()
+
+            # Commit the initial writes (run, user message, session title)
+            # so the SQLite write lock is released before the long-running
+            # harness loop starts. Without this, the write lock is held for
+            # the entire run duration, blocking all other DB operations.
             await self.db.commit()
-            # Admission still emits run_started — start_run()'s startup
-            # contract resolves on it; the failed row carries the
-            # workspace-mapping error to the timeline.
-            if event_emitter:
-                result_emit = event_emitter(
-                    "run_started",
-                    {
-                        "run_id": run.id,
-                        "session_id": session.id,
-                        "agent_id": message.bot_id,
-                    },
-                )
-                if hasattr(result_emit, "__await__"):
-                    await result_emit
-            return run
-        if not session.workspace_path:
-            session.workspace_path = str(workspace_path)
+            return (
+                run,
+                agent_config,
+                workspace_path,
+                user_msg,
+                guardrailed_text,
+                input_guardrail.warnings,
+            )
 
-        # Step 3: Persist and acknowledge — create Run row with valid FKs
-        run = Run(
-            id=str(uuid.uuid4()),
-            session_id=session.id,
-            contact_id=contact.id,
-            agent_id=message.bot_id,
-            status="pending",
-            trigger=trigger,
-            message_id=message.message_id,
-            is_test=is_test or message.is_test,
-            channel_config_id=message.channel_config_id,
-            actor_id=message.actor_id,
-            event_id=message.event_id,
-            conversation_key=message.conversation_key,
-            reply_address=(json.dumps(message.reply_address) if message.reply_address else None),
-        )
-        self.db.add(run)
-        await self.db.flush()
+        (
+            run,
+            agent_config,
+            workspace_path,
+            user_msg,
+            guardrailed_text,
+            guardrail_warnings,
+        ) = await retry_locked_transaction(_persist_admission, self.db, "handle_inbound admit")
+        wm = WorkspaceManager()
 
-        # Emit run_started after the run is created so we have the run_id
-        # (needed for run manager to register the RunContext before any other events fire)
+        # Emit run_started once the run row is durable — emitting inside the
+        # retried unit could phantom-emit a rolled-back run id. Admission
+        # still emits it for the workspace-ambiguous failure: start_run()'s
+        # startup contract resolves on it; the failed row carries the
+        # workspace-mapping error to the timeline.
         if event_emitter:
             result_emit = event_emitter(
                 "run_started",
@@ -576,56 +642,17 @@ class Pipeline:
             )
             if hasattr(result_emit, "__await__"):
                 await result_emit
-
-        # Apply input guardrails — redact secrets, detect prompt injection (D2)
-        input_guardrail = apply_input_guardrails(message.text)
-        guardrailed_text = input_guardrail.content  # DB + frontend + model
+        if user_msg is None:
+            return run
 
         # Emit input guardrail warnings (if any) so the operator sees them live
-        if input_guardrail.warnings and event_emitter:
+        if guardrail_warnings and event_emitter:
             result_emit = event_emitter(
                 "guardrail_warning",
-                {"warnings": input_guardrail.warnings, "direction": "input"},
+                {"warnings": guardrail_warnings, "direction": "input"},
             )
             if hasattr(result_emit, "__await__"):
                 await result_emit
-
-        # Store the user message (with secrets redacted, if any). Attachment
-        # metadata is populated after uploads are stored — the storer resolves
-        # the real workspace paths (deduped), and persisting guesses would
-        # point preview chips at the wrong file on collisions.
-        attachment_meta = None
-
-        user_msg = Message(
-            id=str(uuid.uuid4()),
-            run_id=run.id,
-            role="user",
-            content=guardrailed_text,
-            seq=0,
-            attachments=attachment_meta,
-        )
-        self.db.add(user_msg)
-        await self.db.flush()
-
-        # Index in messages FTS5 (episodic — exact recall via search_history)
-        from .memory.episodic import index_message
-
-        await index_message(
-            self.db, user_msg.id, run.id, session.id, message.bot_id, guardrailed_text
-        )
-
-        # Set a temporary title from the first user message if untitled.
-        # This gets replaced with an LLM-generated title 3 minutes after
-        # the session starts (see title check below).
-        if not session.title:
-            session.title = guardrailed_text[:60].strip() or "New conversation"
-            await self.db.flush()
-
-        # Commit the initial writes (run, user message, session title)
-        # so the SQLite write lock is released before the long-running
-        # harness loop starts. Without this, the write lock is held for
-        # the entire run duration, blocking all other DB operations.
-        await self.db.commit()
 
         # Step 6: Serialize — acquire per-Session lock
         # Different sessions for the same agent run concurrently.

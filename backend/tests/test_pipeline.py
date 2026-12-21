@@ -534,3 +534,64 @@ async def test_keyed_thread_conversations_do_not_merge_on_thread_native_channels
     assert first.session_id != second.session_id
     assert first.conversation_key.endswith("thread-1")
     assert second.conversation_key.endswith("thread-2")
+
+
+@pytest.mark.asyncio
+async def test_admission_retries_once_on_database_lock(db, workspace, monkeypatch):
+    """A transient 'database is locked' during run/message persistence must
+    retry the whole idempotent admit section instead of failing the run —
+    and run_started must emit exactly once (never for a rolled-back id)."""
+    import sqlite3 as _sqlite3
+
+    from sqlalchemy.exc import OperationalError
+
+    config = AgentConfig(
+        id="lock-retry-agent",
+        name="Lock Retry",
+        model=ModelConfig(provider_id="test", name="scripted"),
+    )
+    await create_agent(db, config)
+
+    fired = {"hit": False}
+    real_flush = db.flush
+
+    async def flaky_flush(*args, **kwargs):
+        # Fire once, on the flush that first carries a pending Run row —
+        # the observed production failure point.
+        if not fired["hit"] and any(isinstance(obj, Run) for obj in db.new):
+            fired["hit"] = True
+            raise OperationalError(
+                "INSERT INTO runs", {}, _sqlite3.OperationalError("database is locked")
+            )
+        return await real_flush(*args, **kwargs)
+
+    monkeypatch.setattr(db, "flush", flaky_flush)
+
+    events: list[str] = []
+
+    async def emitter(event_type: str, payload: dict) -> None:
+        events.append(event_type)
+
+    pipeline = Pipeline(
+        db=db, harness=Harness(model=ScriptedModel([ScriptedResponse(content="ok")]))
+    )
+    run = await pipeline.handle_inbound(
+        InboundMessage(
+            channel="test",
+            bot_id="lock-retry-agent",
+            external_user_id="user-1",
+            text="hello",
+            message_id=str(uuid.uuid4()),
+        ),
+        trigger="user_message",
+        is_test=True,
+        event_emitter=emitter,
+    )
+
+    assert fired["hit"] is True
+    assert run.status == "completed"
+    # Exactly one durable run + one run_started — the retried attempt's
+    # rolled-back run id was never emitted.
+    runs = list((await db.scalars(select(Run).where(Run.message_id == run.message_id))).all())
+    assert len(runs) == 1
+    assert events.count("run_started") == 1

@@ -118,6 +118,34 @@ Status: planned. Depends on W0; D07-D09. Owns A18-A21.
   sibling-envelope denial, ledger-blocked dispatch, and exact/zero
   boundaries. Still open: live image-call and concurrent-dispatch matrix.
 
+## Database Lock Contention
+
+Observed on the desktop gateway: recurring `database is locked` failures
+(`SQLITE_BUSY` past `busy_timeout`, incl. run admission). WAL already
+serializes writers file-wide across processes; `busy_timeout` cannot cover
+holders that exceed it. An in-process write queue only serializes within one
+process and cannot arbitrate cross-process contention — evaluate it only if
+watchdog evidence shows many medium writers rather than one long holder.
+
+- [x] Wrap `handle_inbound`'s resolve-workspace → run/message/title persist →
+  commit span in `retry_locked_transaction`; emit `run_started`/
+  `guardrail_warning` only after commit so retries cannot phantom-emit.
+- [x] Add a SQLite backend watchdog logging write transactions held ≥5s to
+  identify the actual lock holder before designing a queue.
+- [ ] W5.13 Audit remaining unwrapped write paths (delivery-drain settle, API
+  mutations, scheduler, channel receipts) for the same read-then-write lock
+  exposure; extend `retry_locked_transaction` coverage where the unit is
+  idempotent.
+- [ ] W5.14 Use watchdog logs to name the long-holder(s); fix at the source
+  (shorten the transaction, move work off the critical path, or batch writes)
+  rather than masking with retries. Consider raising `db_lock_retries` if
+  evidence supports it.
+- [ ] W5.15 If contention persists after W5.13/W5.14, evaluate a bounded
+  serialized-write queue per process: measure queue wait added to writes,
+  re-entrancy/deadlock safety for nested write paths, and cross-process limits
+  (queue cannot help against other gateway/dev processes). Adopt only with
+  metrics showing net improvement over retry coverage.
+
 ## Exit
 
 A18-A21 evidence and focused EN/VI docs. These fixes do not add audio/video
