@@ -807,6 +807,26 @@ async def retry_session_close(
         if session.closed:
             raise HTTPException(status_code=409, detail="Session already closed")
 
+        # Only retry closes that were actually warranted: a persisted
+        # failed/exhausted attempt, or a session already past the agent's
+        # idle timeout (the sweeper would close it anyway). An active
+        # conversation is never close-eligible through this endpoint.
+        agent_config = await get_active_config(db, agent_id)
+        idle_min = (
+            agent_config.limits.session_idle_timeout_min if agent_config is not None else None
+        )
+        idle_eligible = False
+        last_activity = session.last_activity_at
+        if last_activity is not None and idle_min is not None:
+            if last_activity.tzinfo is None:
+                last_activity = last_activity.replace(tzinfo=UTC)
+            idle_eligible = (datetime.now(UTC) - last_activity).total_seconds() >= idle_min * 60
+        if not session.close_retry_state and not idle_eligible:
+            raise HTTPException(
+                status_code=409,
+                detail="Session is not close-eligible",
+            )
+
         async def _attempt() -> None:
             async with async_session_factory() as owned:
                 sess = await owned.get(Session, session_id)
