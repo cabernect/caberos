@@ -4,13 +4,22 @@ Uses aiosqlite as the async driver. Enables WAL mode + busy timeout for
 concurrent read/write support. FTS5 for semantic recall.
 """
 
+import logging
 import re
+import time
 from typing import Any
 
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from .base import DatabaseBackend
+
+log = logging.getLogger(__name__)
+
+# Warn when a single write transaction holds the SQLite writer lock this
+# long — busy_timeout is 15s, so anything past ~5s is already starving
+# every other writer in the process.
+_LONG_WRITE_TXN_WARN_SECONDS = 5.0
 
 
 class SQLiteBackend(DatabaseBackend):
@@ -43,6 +52,39 @@ class SQLiteBackend(DatabaseBackend):
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.execute("PRAGMA busy_timeout=15000")
             cursor.close()
+
+        # Long-write-transaction watchdog: SELECTs run in autocommit on
+        # aiosqlite, so the writer lock is only held from the first DML/DDL
+        # statement until commit/rollback. Track that span per pooled
+        # connection and warn when it exceeds the threshold — the warning's
+        # timestamp correlates with whatever task held the lock.
+        _write_txn_started: dict[int, float] = {}
+
+        @event.listens_for(engine.sync_engine, "before_cursor_execute")
+        def _mark_write_txn_start(conn, _cursor, statement, _parameters, _context, _executemany):
+            head = statement.lstrip()[:6].upper()
+            if head in ("INSERT", "UPDATE", "DELETE") or head.startswith(
+                ("CREATE", "DROP", "ALTER")
+            ):
+                _write_txn_started.setdefault(id(conn), time.monotonic())
+
+        def _end_write_txn(conn):
+            started = _write_txn_started.pop(id(conn), None)
+            if started is not None:
+                held = time.monotonic() - started
+                if held >= _LONG_WRITE_TXN_WARN_SECONDS:
+                    log.warning(
+                        "SQLite write transaction held the writer lock for %.1fs",
+                        held,
+                    )
+
+        event.listen(engine.sync_engine, "commit", _end_write_txn)
+        event.listen(engine.sync_engine, "rollback", _end_write_txn)
+        event.listen(
+            engine.sync_engine,
+            "close",
+            lambda conn, _record: _write_txn_started.pop(id(conn), None),
+        )
 
         return engine
 
