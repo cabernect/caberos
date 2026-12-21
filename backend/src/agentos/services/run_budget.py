@@ -161,6 +161,23 @@ def envelope_lock(budget_run_id: str) -> asyncio.Lock:
     return lock
 
 
+async def settle_guarded(budget_run_id: str, owner: str, amount: float) -> None:
+    """Release a reservation under the envelope lock.
+
+    Settlement must be serialized with check+reserve: a gate holding the
+    lock reads settled spend and outstanding reservations as one pair —
+    if a sibling could release its reservation mid-read, the gate could
+    observe stale settled spend together with zero reservations and
+    dispatch over the ceiling (W5 review)."""
+    async with envelope_lock(budget_run_id):
+        settle(budget_run_id, owner, amount)
+
+
+async def release_owner_guarded(budget_run_id: str, owner: str) -> None:
+    async with envelope_lock(budget_run_id):
+        release_owner(budget_run_id, owner)
+
+
 # --- Pre-dispatch estimate ----------------------------------------------
 
 

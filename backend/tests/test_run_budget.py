@@ -414,7 +414,8 @@ async def test_run_reports_unpriced_calls(db):
 async def test_billable_tool_denied_before_execution(db):
     """W5.12/D09 (review): a cost-bearing capability is gated BEFORE the
     tool body runs — settled spend + its per-dispatch estimate vs the
-    ceiling produces a denied result, not an executed call."""
+    ceiling marks the call budget_denial, and the mediator produces the
+    terminal denied result (barrier + audit intact, no execution)."""
     from agentos.capabilities.builtin import register_builtin_capabilities
 
     register_builtin_capabilities()
@@ -425,10 +426,21 @@ async def test_billable_tool_denied_before_execution(db):
     class Handler:
         def __init__(self):
             self.db = db
-            self.mediated = False
+            self.mediated = 0
+            self.denial_seen = None
 
         async def mediate(self, call, **kwargs):
-            self.mediated = True
+            self.mediated += 1
+            # Emulate the mediator's budget_denial path: terminal denied
+            # result, never executes the capability body.
+            if call.budget_denial:
+                self.denial_seen = call.budget_denial
+                return SyscallResult(
+                    allowed=False,
+                    status="denied",
+                    denied_reason=call.budget_denial,
+                    output=call.budget_denial,
+                )
             return SyscallResult(output={"ok": True}, allowed=True)
 
     handler = Handler()
@@ -455,9 +467,12 @@ async def test_billable_tool_denied_before_execution(db):
         syscall_handler=handler,
         run_id=rid,
     )
-    # 0.30 settled + 0.25 image estimate = 0.55 >= 0.40 → denied pre-exec.
+    # 0.30 settled + 0.001 turn + 0.25 image estimate = 0.551 >= 0.40 →
+    # denied. The call still reaches mediate (marked) so the approval
+    # barrier and audit path stay intact.
     assert result.status == "completed"
-    assert handler.mediated is False
+    assert handler.mediated == 1
+    assert handler.denial_seen is not None
     assert result.tool_calls_made[0]["allowed"] is False
     assert result.tool_calls_made[0]["status"] == "denied"
 
@@ -479,6 +494,13 @@ async def test_parallel_billable_calls_share_one_reservation(db):
 
         async def mediate(self, call, **kwargs):
             self.mediated += 1
+            if call.budget_denial:
+                return SyscallResult(
+                    allowed=False,
+                    status="denied",
+                    denied_reason=call.budget_denial,
+                    output=call.budget_denial,
+                )
             # Like the real image tool: the charge lands in the ledger
             # inside the mediated call, before it returns.
             db.add(_call(rid, 0.20, kind="image", purpose="image"))
@@ -514,8 +536,9 @@ async def test_parallel_billable_calls_share_one_reservation(db):
     )
     # First: 0.001 + 0 + 0.25 < 0.30 → executes, settles $0.20. Second sees
     # either the held reservation or the settled charge — both put it over
-    # 0.30 → denied. Exactly one billable dispatch reached the tool.
-    assert handler.mediated == 1
+    # 0.30 → denied via the mediator path. Both calls reach mediate; only
+    # one billable dispatch actually executes.
+    assert handler.mediated == 2
     statuses = sorted(t["status"] for t in result.tool_calls_made)
     assert statuses == ["denied", "ok"]
 
@@ -582,3 +605,33 @@ def test_parent_cost_ceiling_uses_effective_parent_limit():
         _parent_cost_ceiling = 0.02
 
     assert _parent_cost_ceiling(cfg, "user_message", _Handler()) == 0.02
+
+
+@pytest.mark.asyncio
+async def test_spawn_context_carries_parent_trigger(db):
+    """run_subagent derives the parent's effective ceiling from the spawn
+    context — the harness must publish its real trigger there (the
+    mediator does not inject kwargs['trigger'] for tool calls)."""
+
+    class Handler:
+        def __init__(self):
+            self.db = db
+            self._spawn_context = {}
+
+        async def mediate(self, call, **kwargs):
+            return SyscallResult(output={"ok": True}, allowed=True)
+
+    handler = Handler()
+    await Harness(model=ScriptedModel([ScriptedResponse(content="done", cost=0.001)])).run(
+        agent_config=AgentConfig(
+            id="spawn-ctx",
+            name="Spawn",
+            model=ModelConfig(provider_id="p", name="m"),
+        ),
+        session=None,
+        message="go",
+        syscall_handler=handler,
+        run_id=str(uuid.uuid4()),
+        trigger="heartbeat",
+    )
+    assert handler._spawn_context["trigger"] == "heartbeat"

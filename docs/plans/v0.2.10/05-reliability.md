@@ -104,11 +104,16 @@ Status: planned. Depends on W0; D07-D09. Owns A18-A21.
   `asyncio.Lock` so sibling dispatches cannot both pass the same stale
   read; sub-agents check both their scoped ceiling and the shared parent
   envelope (which now carries the parent's effective ceiling — a
-  heartbeat parent's `max_cost_per_heartbeat`, not the regular run
-  limit); billable capability calls (`cost_bearing` defs — currently
+  heartbeat parent's `max_cost_per_heartbeat`, propagated via the spawn
+  context's `trigger` field, not the regular run limit); billable
+  capability calls (`cost_bearing` defs — currently
   `image_generate`/`image_edit` with a conservative $0.25 per-dispatch
-  reservation) are gated and reserved BEFORE the tool body executes,
-  denying with `budget_exhausted` instead of running unbudgeted spend.
+  reservation) are gated and reserved BEFORE the tool body executes —
+  a denied call is marked `budget_denial` on the ToolCall and still
+  crosses the mediator, so the approval barrier settles and the denial
+  is audited rather than deadlocking admitted siblings. Reservation
+  release is serialized under the same envelope lock as check+reserve,
+  so a gate never observes stale settled spend with zero reservations.
   Reservations are in-process only — a restart drops them safely because
   settled spend is always re-read from the durable ledger.
 - [x] W5.11 Implement W0's explicit unknown-price policy and UI disclosure;

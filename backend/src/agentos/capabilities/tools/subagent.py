@@ -248,7 +248,12 @@ async def _execute_subagent(
     )
 
     parent_ceiling = _parent_cost_ceiling(
-        parent_config, kwargs.get("trigger"), parent_syscall_handler
+        parent_config,
+        # The spawn context is written by the running harness itself, so
+        # it carries the parent run's real trigger; kwargs["trigger"] is
+        # only a fallback for callers that bypass the loop.
+        spawn_context.get("trigger") or kwargs.get("trigger"),
+        parent_syscall_handler,
     )
 
     sub_syscall = _SubAgentSyscallHandler(

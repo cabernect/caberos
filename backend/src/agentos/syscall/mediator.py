@@ -177,6 +177,14 @@ class SyscallHandler:
             if approval_batch is not None:
                 await approval_batch.arrive(call.id, approved)
 
+        # A pre-dispatch gate (run budget) already denied this call — it
+        # still goes through the normal terminal path so the approval
+        # barrier settles and the denial is audited like any other.
+        budget_denial = getattr(call, "budget_denial", None)
+        if budget_denial:
+            await _arrive(False)
+            return await self._deny(run_id, call, agent_config, budget_denial, start, sub_agent_id)
+
         # 1. Resolve capability
         cap = registry.get(call.name)
         if cap is None:

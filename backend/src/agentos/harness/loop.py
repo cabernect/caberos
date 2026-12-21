@@ -321,6 +321,9 @@ class Harness:
                 "run_id": ctx.run_id,
                 "event_emitter": ctx.event_emitter,
                 "syscall_handler": ctx.syscall_handler,
+                # The parent run's own trigger — run_subagent uses it to
+                # derive the effective cost ceiling (heartbeat vs run).
+                "trigger": ctx.trigger,
             }
 
         max_turns = ctx.agent_config.limits.max_turns_per_run
@@ -419,7 +422,7 @@ class Harness:
                 response = await self._call_model(ctx)
             except BaseException:
                 if reservation:
-                    run_budget.settle(ctx.budget_run_id, ctx.run_id, reservation)
+                    await run_budget.settle_guarded(ctx.budget_run_id, ctx.run_id, reservation)
                 raise
             try:
                 if response is None:
@@ -464,7 +467,7 @@ class Harness:
                 )
             finally:
                 if reservation:
-                    run_budget.settle(ctx.budget_run_id, ctx.run_id, reservation)
+                    await run_budget.settle_guarded(ctx.budget_run_id, ctx.run_id, reservation)
 
             # Step 9: Process tool calls, or Step 10/11: final answer
             if response.tool_calls:
@@ -511,7 +514,7 @@ class Harness:
 
         # W5.11 — surface unpriced-call count for run-detail disclosure.
         result.budget_unpriced_calls = ctx.last_unpriced_calls
-        run_budget.release_owner(ctx.budget_run_id, ctx.run_id)
+        await run_budget.release_owner_guarded(ctx.budget_run_id, ctx.run_id)
 
         # Note: message_complete is emitted by runner.py after the pipeline
         # finishes, with full context metadata (context_tokens, max_context_tokens,
@@ -1366,7 +1369,12 @@ class Harness:
             reserved = False
             if billable:
                 # Same atomic check+reserve as reasoning dispatch — sibling
-                # tool calls in this batch share the envelope lock.
+                # tool calls in this batch share the envelope lock. A
+                # denied call is NOT short-circuited here: it still goes
+                # through the mediator (marked on the ToolCall) so the
+                # approval barrier settles and the denial is audited —
+                # bypassing mediate would hang admitted siblings waiting
+                # on the batch (W5 review).
                 async with run_budget.envelope_lock(ctx.budget_run_id):
                     gate_err = await self._cost_limit_error(
                         ctx,
@@ -1376,13 +1384,8 @@ class Harness:
                         extra=estimate,
                     )
                     if gate_err:
-                        return SyscallResult(
-                            allowed=False,
-                            status="denied",
-                            denied_reason="budget_exhausted",
-                            output=f"{call.name} was not dispatched: {gate_err}",
-                        )
-                    if estimate and ctx.budget_run_id:
+                        call.budget_denial = gate_err
+                    elif estimate and ctx.budget_run_id:
                         run_budget.reserve(ctx.budget_run_id, ctx.run_id, estimate)
                         reserved = True
             try:
@@ -1410,7 +1413,7 @@ class Harness:
                 )
             finally:
                 if reserved:
-                    run_budget.settle(ctx.budget_run_id, ctx.run_id, estimate)
+                    await run_budget.settle_guarded(ctx.budget_run_id, ctx.run_id, estimate)
 
         syscall_results = await asyncio.gather(*[_mediate_one(c) for c in calls])
 
