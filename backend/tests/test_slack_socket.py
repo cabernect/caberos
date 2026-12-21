@@ -1121,6 +1121,25 @@ async def test_evicted_thread_recovers_via_durable_provenance(db):
     assert ("C123", "1700000000.000100") in ch._admitted_threads
 
 
+@pytest.mark.asyncio
+async def test_thread_lookup_failure_leaves_envelope_unacked(monkeypatch):
+    """A transient provenance-lookup error must propagate so the envelope is
+    retried by Slack — never ACKed as intentionally ignored."""
+    import agentos.db as db_module
+
+    ch = _channel()
+    ch._socket_ws = FakeWebSocket()
+
+    def broken_factory():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(db_module, "async_session_factory", broken_factory)
+
+    await ch._process_envelope(_event_payload(_channel_message()))
+
+    assert ch._socket_ws.sent == []
+
+
 # --- Ambiguous API outcomes ---
 
 

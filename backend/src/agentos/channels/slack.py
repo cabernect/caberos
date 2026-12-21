@@ -529,25 +529,23 @@ class SlackChannel(Channel):
         conversation_key = ":".join(
             [self.platform, connection, str(team_id or "workspace"), channel_id, thread_id]
         )
-        try:
-            from sqlalchemy import select
+        from sqlalchemy import select
 
-            from ..db import async_session_factory
-            from ..models.channel_admission import ChannelAdmission
+        from ..db import async_session_factory
+        from ..models.channel_admission import ChannelAdmission
 
-            async with async_session_factory() as db:
-                found = await db.scalar(
-                    select(ChannelAdmission.id)
-                    .where(
-                        ChannelAdmission.platform == self.platform,
-                        ChannelAdmission.agent_id == self.agent_id,
-                        ChannelAdmission.conversation_key == conversation_key,
-                    )
-                    .limit(1)
+        # Lookup errors propagate: _process_envelope then leaves the envelope
+        # unacked so Slack retries — only a successful miss may drop+ACK.
+        async with async_session_factory() as db:
+            found = await db.scalar(
+                select(ChannelAdmission.id)
+                .where(
+                    ChannelAdmission.platform == self.platform,
+                    ChannelAdmission.agent_id == self.agent_id,
+                    ChannelAdmission.conversation_key == conversation_key,
                 )
-        except Exception:
-            log.exception("Slack: durable thread lookup failed for %s/%s", channel_id, thread_id)
-            return False
+                .limit(1)
+            )
         if found is None:
             self._mark_thread_unadmitted(channel_id, thread_id)
             return False
