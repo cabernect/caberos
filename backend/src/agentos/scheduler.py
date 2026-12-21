@@ -418,35 +418,47 @@ async def _migrate_heartbeats() -> None:
     from .models.agent import Agent
 
     async with _db_module.async_session_factory() as db:
-        result = await db.execute(select(Agent).where(Agent.enabled))
-        for agent in result.scalars().all():
-            config = await get_active_config(db, agent.id)
-            if config is None:
-                continue
-            # Every agent gets a managed heartbeat projection (disabled rows
-            # included) — the Schedules surface lists all agents, matching the
-            # heartbeat tab's mental model. Sync is content-hash-gated: a no-op
-            # when unchanged, so the persisted next_fire_at survives for the
-            # missed-run sweep.
-            await sync_heartbeat_schedule(db, agent.id)
-        await db.commit()
+
+        async def _op() -> None:
+            result = await db.execute(select(Agent).where(Agent.enabled))
+            for agent in result.scalars().all():
+                config = await get_active_config(db, agent.id)
+                if config is None:
+                    continue
+                # Every agent gets a managed heartbeat projection (disabled rows
+                # included) — the Schedules surface lists all agents, matching the
+                # heartbeat tab's mental model. Sync is content-hash-gated: a no-op
+                # when unchanged, so the persisted next_fire_at survives for the
+                # missed-run sweep.
+                await sync_heartbeat_schedule(db, agent.id)
+            await db.commit()
+
+        await _db_module.retry_locked_transaction(_op, db, "migrate heartbeats")
 
 
 async def _reconcile_stale_occurrences() -> None:
     """A dead process leaves running occurrences orphaned — close them honestly."""
     async with _db_module.async_session_factory() as db:
-        result = await db.execute(
-            select(ScheduleOccurrence).where(ScheduleOccurrence.status == "running")
+
+        async def _op() -> int:
+            result = await db.execute(
+                select(ScheduleOccurrence).where(ScheduleOccurrence.status == "running")
+            )
+            stale = result.scalars().all()
+            for occ in stale:
+                occ.status = "cancelled"
+                occ.finished_at = _now()
+                restart_reason = "Gateway restarted during execution"
+                occ.error = f"{occ.error}; {restart_reason}" if occ.error else restart_reason
+            if stale:
+                await db.commit()
+            return len(stale)
+
+        reconciled = await _db_module.retry_locked_transaction(
+            _op, db, "reconcile stale occurrences"
         )
-        stale = result.scalars().all()
-        for occ in stale:
-            occ.status = "cancelled"
-            occ.finished_at = _now()
-            restart_reason = "Gateway restarted during execution"
-            occ.error = f"{occ.error}; {restart_reason}" if occ.error else restart_reason
-        if stale:
-            await db.commit()
-            log.info("Reconciled %d stale running occurrence(s)", len(stale))
+        if reconciled:
+            log.info("Reconciled %d stale running occurrence(s)", reconciled)
 
 
 async def _loop() -> None:
@@ -463,39 +475,47 @@ async def _loop() -> None:
 async def _tick(now: datetime) -> None:
     # Two-phase: mutate + commit first, then spawn run tasks — _execute reads
     # its occurrence in a fresh session, so the rows must be committed first.
-    launch_ids: list[str] = []
+    # The whole mutation runs inside one lock-retried transaction; the
+    # launch list is built inside the op and returned, so a retry can never
+    # double-append an occurrence.
     async with _db_module.async_session_factory() as db:
-        # 1. Drain due queued occurrences whose schedule has no running work.
-        #    Retries queue with a future scheduled_for (backoff) — the time
-        #    filter keeps them parked until their instant arrives.
-        result = await db.execute(
-            select(ScheduleOccurrence)
-            .where(
-                ScheduleOccurrence.status == "queued",
-                ScheduleOccurrence.scheduled_for <= now,
-            )
-            .order_by(ScheduleOccurrence.scheduled_for)
-        )
-        for occ in result.scalars().all():
-            if await _running_occurrence(db, occ.schedule_id) is not None:
-                continue
-            occ.status = "running"
-            occ.started_at = now
-            launch_ids.append(occ.id)
 
-        # 2. Fire due schedules
-        result = await db.execute(
-            select(Schedule).where(
-                Schedule.enabled.is_(True),
-                Schedule.next_fire_at.is_not(None),
-                Schedule.next_fire_at <= now,
+        async def _op() -> list[str]:
+            launch_ids: list[str] = []
+            # 1. Drain due queued occurrences whose schedule has no running
+            #    work. Retries queue with a future scheduled_for (backoff) —
+            #    the time filter keeps them parked until their instant.
+            result = await db.execute(
+                select(ScheduleOccurrence)
+                .where(
+                    ScheduleOccurrence.status == "queued",
+                    ScheduleOccurrence.scheduled_for <= now,
+                )
+                .order_by(ScheduleOccurrence.scheduled_for)
             )
-        )
-        for sched in result.scalars().all():
-            occ = await _fire_due(db, sched, now)
-            if occ is not None:
+            for occ in result.scalars().all():
+                if await _running_occurrence(db, occ.schedule_id) is not None:
+                    continue
+                occ.status = "running"
+                occ.started_at = now
                 launch_ids.append(occ.id)
-        await db.commit()
+
+            # 2. Fire due schedules
+            result = await db.execute(
+                select(Schedule).where(
+                    Schedule.enabled.is_(True),
+                    Schedule.next_fire_at.is_not(None),
+                    Schedule.next_fire_at <= now,
+                )
+            )
+            for sched in result.scalars().all():
+                occ = await _fire_due(db, sched, now)
+                if occ is not None:
+                    launch_ids.append(occ.id)
+            await db.commit()
+            return launch_ids
+
+        launch_ids = await _db_module.retry_locked_transaction(_op, db, "scheduler tick")
 
     for occ_id in launch_ids:
         _launch(occ_id)
@@ -729,32 +749,41 @@ async def _execute(occurrence_id: str, *, is_test: bool = False) -> None:
     finally:
         _running_tasks.pop(occurrence_id, None)
 
-    # Phase 2 — persist outcome, counters, retry/notification on a fresh session.
+    # Phase 2 — persist outcome, counters, retry/notification on a fresh
+    # session, inside one lock-retried transaction (occurrence outcome +
+    # schedule counters + retry row + notification rows commit together).
     try:
         async with _db_module.async_session_factory() as db:
-            occ = await db.get(ScheduleOccurrence, occurrence_id)
-            sched = await db.get(Schedule, schedule_id)
-            if occ is not None:
-                occ.run_id = run_id
-                occ.status = occ_status
-                # Preserve a materialization note (e.g. "N earlier occurrence(s)
-                # skipped" from run_once) when the run itself has no error.
-                occ.error = occ_error or occ.error
-                occ.finished_at = _now()
-            if sched is not None:
-                sched.last_status = occ_status
-                sched.last_error = occ_error or (occ.error if occ else None)
-                if occ_status == "completed":
-                    sched.consecutive_failures = 0
-                    if sched.managed != "heartbeat" and not is_test and occ is not None:
-                        await _notify_completion(db, sched, occ)
-                else:
-                    sched.consecutive_failures += 1
-                    if occ is not None:
-                        await _maybe_retry(db, sched, occ, cfg)
-                    if not is_test:
-                        await _notify_failure(db, sched)
-            await db.commit()
+
+            async def _op() -> None:
+                # populate_existing: a lock-retry rolls back and expires these
+                # rows — force a fresh SELECT so mutations never read stale
+                # expired attributes.
+                occ = await db.get(ScheduleOccurrence, occurrence_id, populate_existing=True)
+                sched = await db.get(Schedule, schedule_id, populate_existing=True)
+                if occ is not None:
+                    occ.run_id = run_id
+                    occ.status = occ_status
+                    # Preserve a materialization note (e.g. "N earlier occurrence(s)
+                    # skipped" from run_once) when the run itself has no error.
+                    occ.error = occ_error or occ.error
+                    occ.finished_at = _now()
+                if sched is not None:
+                    sched.last_status = occ_status
+                    sched.last_error = occ_error or (occ.error if occ else None)
+                    if occ_status == "completed":
+                        sched.consecutive_failures = 0
+                        if sched.managed != "heartbeat" and not is_test and occ is not None:
+                            await _notify_completion(db, sched, occ)
+                    else:
+                        sched.consecutive_failures += 1
+                        if occ is not None:
+                            await _maybe_retry(db, sched, occ, cfg)
+                        if not is_test:
+                            await _notify_failure(db, sched)
+                await db.commit()
+
+            await _db_module.retry_locked_transaction(_op, db, "occurrence outcome")
     except Exception:
         log.exception("Failed to persist occurrence outcome (%s)", occurrence_id)
 
@@ -820,15 +849,21 @@ async def _deliver_result(occurrence_id: str, *, resend: bool = False) -> None:
                 if resend
                 else ScheduleOccurrence.delivery_status.is_(None)
             )
-            claim = await db.execute(
-                update(ScheduleOccurrence)
-                .where(ScheduleOccurrence.id == occurrence_id, claim_cond)
-                .values(delivery_status="sending", delivery_error=None)
-            )
-            if claim.rowcount != 1:
+
+            async def _claim() -> bool:
+                claim = await db.execute(
+                    update(ScheduleOccurrence)
+                    .where(ScheduleOccurrence.id == occurrence_id, claim_cond)
+                    .values(delivery_status="sending", delivery_error=None)
+                )
+                if claim.rowcount != 1:
+                    return False
+                await db.commit()
+                return True
+
+            if not await _db_module.retry_locked_transaction(_claim, db, "delivery claim"):
                 return
             claimed = True
-            await db.commit()
             await db.refresh(occ)
 
             sched = await db.get(Schedule, occ.schedule_id)
@@ -839,9 +874,13 @@ async def _deliver_result(occurrence_id: str, *, resend: bool = False) -> None:
                 or not channel_cfg.enabled
                 or channel_cfg.agent_id != sched.agent_id
             ):
-                occ.delivery_status = "failed"
-                occ.delivery_error = "destination channel is disabled or no longer valid"
-                await db.commit()
+
+                async def _mark_invalid() -> None:
+                    occ.delivery_status = "failed"
+                    occ.delivery_error = "destination channel is disabled or no longer valid"
+                    await db.commit()
+
+                await _db_module.retry_locked_transaction(_mark_invalid, db, "delivery fail mark")
                 return
 
             # Send-time revalidation: creation-time validation is not enough —
@@ -849,16 +888,22 @@ async def _deliver_result(occurrence_id: str, *, resend: bool = False) -> None:
             # channel's current access policy is authoritative at dispatch.
             from .channels.decisions import schedule_chat_may_deliver
 
+            platform = channel_cfg.platform
             if not schedule_chat_may_deliver(
-                channel_cfg.platform, channel_cfg.extra_config, str(dest.get("chat_id") or "")
+                platform, channel_cfg.extra_config, str(dest.get("chat_id") or "")
             ):
-                occ.delivery_status = "failed"
-                occ.delivery_error = (
+                delivery_error = (
                     "slack destination requires an explicitly allowed chat_id"
-                    if channel_cfg.platform == "slack"
+                    if platform == "slack"
                     else "destination chat is no longer on the channel allow-list"
                 )
-                await db.commit()
+
+                async def _mark_denied() -> None:
+                    occ.delivery_status = "failed"
+                    occ.delivery_error = delivery_error
+                    await db.commit()
+
+                await _db_module.retry_locked_transaction(_mark_denied, db, "delivery fail mark")
                 return
 
             # W6: files only flow when the pinned revision explicitly opted
@@ -983,18 +1028,22 @@ async def _settle_interrupted_delivery(occurrence_id: str) -> None:
     waiting for the next restart reconciliation."""
     try:
         async with _db_module.async_session_factory() as db:
-            await db.execute(
-                update(ScheduleOccurrence)
-                .where(
-                    ScheduleOccurrence.id == occurrence_id,
-                    ScheduleOccurrence.delivery_status == "sending",
+
+            async def _op() -> None:
+                await db.execute(
+                    update(ScheduleOccurrence)
+                    .where(
+                        ScheduleOccurrence.id == occurrence_id,
+                        ScheduleOccurrence.delivery_status == "sending",
+                    )
+                    .values(
+                        delivery_status="uncertain",
+                        delivery_error="delivery interrupted before outcome was recorded",
+                    )
                 )
-                .values(
-                    delivery_status="uncertain",
-                    delivery_error="delivery interrupted before outcome was recorded",
-                )
-            )
-            await db.commit()
+                await db.commit()
+
+            await _db_module.retry_locked_transaction(_op, db, "settle interrupted delivery")
     except Exception:
         log.exception("Failed to settle interrupted delivery %s", occurrence_id)
 
@@ -1003,12 +1052,16 @@ async def _mark_occurrence_failed(occurrence_id: str, error: str) -> None:
     """Best-effort failure mark when _execute dies before its run starts."""
     try:
         async with _db_module.async_session_factory() as db:
-            occ = await db.get(ScheduleOccurrence, occurrence_id)
-            if occ is not None and occ.status == "running":
-                occ.status = "failed"
-                occ.error = error
-                occ.finished_at = _now()
-                await db.commit()
+
+            async def _op() -> None:
+                occ = await db.get(ScheduleOccurrence, occurrence_id, populate_existing=True)
+                if occ is not None and occ.status == "running":
+                    occ.status = "failed"
+                    occ.error = error
+                    occ.finished_at = _now()
+                    await db.commit()
+
+            await _db_module.retry_locked_transaction(_op, db, "mark occurrence failed")
     except Exception:
         log.exception("Failed to mark occurrence %s as failed", occurrence_id)
 
@@ -1133,16 +1186,20 @@ async def _sweep_missed(now: datetime | None = None) -> None:
     """
     now = now or _now()
     async with _db_module.async_session_factory() as db:
-        result = await db.execute(
-            select(Schedule).where(
-                Schedule.enabled.is_(True),
-                Schedule.next_fire_at.is_not(None),
-                Schedule.next_fire_at < now,
+
+        async def _op() -> None:
+            result = await db.execute(
+                select(Schedule).where(
+                    Schedule.enabled.is_(True),
+                    Schedule.next_fire_at.is_not(None),
+                    Schedule.next_fire_at < now,
+                )
             )
-        )
-        for sched in result.scalars().all():
-            await _sweep_schedule(db, sched, now)
-        await db.commit()
+            for sched in result.scalars().all():
+                await _sweep_schedule(db, sched, now)
+            await db.commit()
+
+        await _db_module.retry_locked_transaction(_op, db, "missed-run sweep")
 
 
 async def _sweep_schedule(db: AsyncSession, sched: Schedule, now: datetime) -> None:
@@ -1207,24 +1264,28 @@ async def _sweep_schedule(db: AsyncSession, sched: Schedule, now: datetime) -> N
 async def run_now(schedule_id: str, *, is_test: bool = False) -> dict:
     """Materialize an ad-hoc occurrence and run it immediately."""
     async with _db_module.async_session_factory() as db:
-        sched = await db.get(Schedule, schedule_id)
-        if sched is None or sched.archived_at is not None:
-            raise ValueError("Schedule not found")
-        rev = await current_revision(db, sched)
-        if rev is None:
-            raise ValueError("Schedule has no revision")
-        if not str(_rev_config(rev).get("task_prompt") or "").strip():
-            raise ValueError("Schedule has no task prompt")
-        occ = await _record_occurrence(
-            db,
-            sched,
-            rev,
-            _now(),
-            status="running",
-        )
-        occ.started_at = _now()
-        await db.commit()
-        occ_id = occ.id
+
+        async def _op() -> str:
+            sched = await db.get(Schedule, schedule_id, populate_existing=True)
+            if sched is None or sched.archived_at is not None:
+                raise ValueError("Schedule not found")
+            rev = await current_revision(db, sched)
+            if rev is None:
+                raise ValueError("Schedule has no revision")
+            if not str(_rev_config(rev).get("task_prompt") or "").strip():
+                raise ValueError("Schedule has no task prompt")
+            occ = await _record_occurrence(
+                db,
+                sched,
+                rev,
+                _now(),
+                status="running",
+            )
+            occ.started_at = _now()
+            await db.commit()
+            return occ.id
+
+        occ_id = await _db_module.retry_locked_transaction(_op, db, "run_now occurrence")
 
     await _execute(occ_id, is_test=is_test)
     async with _db_module.async_session_factory() as db:
@@ -1301,20 +1362,28 @@ async def get_alerts(db: AsyncSession) -> list[SchedulerAlert]:
 
 
 async def clear_alert(db: AsyncSession, agent_id: str) -> None:
-    await db.execute(
-        update(Schedule).where(Schedule.agent_id == agent_id).values(consecutive_failures=0)
-    )
-    await db.commit()
+    async def _op() -> None:
+        await db.execute(
+            update(Schedule).where(Schedule.agent_id == agent_id).values(consecutive_failures=0)
+        )
+        await db.commit()
+
+    await _db_module.retry_locked_transaction(_op, db, "clear schedule alert")
 
 
 async def fire_now(agent_id: str) -> dict:
     """Heartbeat facade — run the managed schedule immediately."""
     async with _db_module.async_session_factory() as db:
-        config = await get_active_config(db, agent_id)
-        if config is None:
-            raise ValueError(f"Agent not found: {agent_id}")
-        if not config.heartbeat.task_prompt.strip():
-            raise ValueError("No task prompt configured for heartbeat")
-        sched = await sync_heartbeat_schedule(db, agent_id)
-        await db.commit()
-    return await run_now(sched.id)
+
+        async def _op() -> str:
+            config = await get_active_config(db, agent_id)
+            if config is None:
+                raise ValueError(f"Agent not found: {agent_id}")
+            if not config.heartbeat.task_prompt.strip():
+                raise ValueError("No task prompt configured for heartbeat")
+            sched = await sync_heartbeat_schedule(db, agent_id)
+            await db.commit()
+            return sched.id
+
+        schedule_id = await _db_module.retry_locked_transaction(_op, db, "fire_now sync")
+    return await run_now(schedule_id)

@@ -171,6 +171,20 @@ watchdog evidence shows many medium writers rather than one long holder.
   scheduler occurrence settle → channel_outbound receipts → api/chat
   mutations → sweep the rest. Each site needs its writes isolated into a
   rollback-safe retryable unit — not a mechanical wrap.
+  Wrap pass 1 (2026-12-21): top-3 hot paths done. `scheduler.py` — tick
+  drain+fire, heartbeat migration, stale-occurrence reconcile, missed-run
+  sweep, occurrence outcome persist, delivery claim/fail-marks/settle,
+  run_now/fire_now/clear_alert all run inside `retry_locked_transaction`;
+  retried ops re-SELECT (`populate_existing`) or rebuild launch lists so a
+  rollback can't double-fire or read expired attrs. The `_deliver_result`
+  final commit stays unwrapped deliberately — it shares a transaction with
+  the `channel.deliver` network call, and its failure path already settles
+  `uncertain` honestly. `api/chat.py` — compact pin-core/run-row/fail/
+  complete commits, session create (contact+session atomic), session delete
+  wrapped. `channel_outbound.py` — all three `deliver_run_reply` commits
+  wrapped; receipt ops re-apply row mutations inside the retry. Remaining:
+  long tail (~150 sites / ~50 files — rooms, auth, mcp/oauth, knowledge,
+  episodic, loop, pipeline residual, API CRUD) — continue in audit order.
 - [ ] W5.14 Use watchdog logs to name the long-holder(s); fix at the source
   (shorten the transaction, move work off the critical path, or batch writes)
   rather than masking with retries. Consider raising `db_lock_retries` if
