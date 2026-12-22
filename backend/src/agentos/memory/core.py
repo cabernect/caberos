@@ -29,6 +29,7 @@ from typing import Any
 from sqlalchemy import select
 
 from ..config import settings
+from ..db import retry_locked_transaction
 from ..models.core import CoreRevision
 from ..models.session import Session
 from ..services.context_capture import capture_scope
@@ -364,20 +365,29 @@ async def _publish(
                 current_curated=(split_core(disk)[2] if disk else ""),
             )
 
-        candidate = CoreRevision(
-            id=uuid.uuid4().hex,
-            agent_id=agent_id,
-            content=whole,
-            curated_content=curated,
-            content_hash=_sha256(whole),
-            identity_source_version_id=version_id,
-            source_refs=json.dumps(source_refs or []),
-            published=False,
-        )
-        db.add(candidate)
-        # Candidate + original evidence must be durable before the swap —
-        # an interrupt leaves the on-disk bytes matching a recorded revision.
-        await db.commit()
+        async def _commit_evidence() -> CoreRevision:
+            # Re-stage inside the retried op — a lock rollback discards the
+            # original snapshot rows and the pending candidate revision.
+            if disk:
+                await _record_original_snapshot(db, config, disk, version_id)
+            cand = CoreRevision(
+                id=uuid.uuid4().hex,
+                agent_id=agent_id,
+                content=whole,
+                curated_content=curated,
+                content_hash=_sha256(whole),
+                identity_source_version_id=version_id,
+                source_refs=json.dumps(source_refs or []),
+                published=False,
+            )
+            db.add(cand)
+            # Candidate + original evidence must be durable before the swap —
+            # an interrupt leaves the on-disk bytes matching a recorded
+            # revision.
+            await db.commit()
+            return cand
+
+        candidate = await retry_locked_transaction(_commit_evidence, db, "core publish evidence")
 
         # Re-verify right before replace — an external editor that doesn't
         # take our lock could have landed between commit and swap.
@@ -396,8 +406,16 @@ async def _publish(
         landed = _read_disk(path)
         if _sha256(landed) != candidate.content_hash:
             raise CoreConflict("Core file was replaced externally during publish")
-        candidate.published = True
-        await db.commit()
+
+        async def _mark_published() -> None:
+            # Re-fetch inside the retried op — a lock rollback expires ORM
+            # state (db.get returns the same identity-mapped candidate).
+            row = await db.get(CoreRevision, candidate.id, populate_existing=True)
+            if row is not None:
+                row.published = True
+                await db.commit()
+
+        await retry_locked_transaction(_mark_published, db, "core publish mark")
     return _snapshot(candidate, whole, curated)
 
 
@@ -487,8 +505,16 @@ async def load_or_pin_core(
         and (existing.published or _sha256(disk) == existing.content_hash)
     ):
         if not existing.published:
-            existing.published = True
-            await db.commit()
+
+            async def _mark_published() -> CoreRevision:
+                row = await db.get(CoreRevision, existing.id, populate_existing=True)
+                if row is not None:
+                    row.published = True
+                    await db.commit()
+                    return row
+                return existing
+
+            existing = await retry_locked_transaction(_mark_published, db, "pin core publish")
         session.core_revision_id = existing.id
         await db.flush()
         return _snapshot(
@@ -574,19 +600,24 @@ async def update_core(
     whole = incoming
     if core_token_count(whole) > config.limits.core_max_tokens:
         # Preserve the rejected candidate as evidence before any cleanup.
-        db.add(
-            CoreRevision(
-                id=uuid.uuid4().hex,
-                agent_id=config.id,
-                content=whole,
-                curated_content=incoming,
-                content_hash=_sha256(whole),
-                identity_source_version_id=version_id,
-                source_refs=json.dumps(source_refs or []),
-                published=False,
+        async def _commit_rejected() -> None:
+            # Re-stage inside the retried op — a lock rollback discards the
+            # pending rejected-candidate revision.
+            db.add(
+                CoreRevision(
+                    id=uuid.uuid4().hex,
+                    agent_id=config.id,
+                    content=whole,
+                    curated_content=incoming,
+                    content_hash=_sha256(whole),
+                    identity_source_version_id=version_id,
+                    source_refs=json.dumps(source_refs or []),
+                    published=False,
+                )
             )
-        )
-        await db.commit()
+            await db.commit()
+
+        await retry_locked_transaction(_commit_rejected, db, "core rejected evidence")
         if not cleanup:
             raise CoreConflict(
                 "Core update exceeds the ceiling — run cleanup or narrow the edit",
@@ -652,27 +683,36 @@ async def cleanup_core(
     if agent is None:
         raise CoreConflict(f"Agent {config.id} not found")
     version_id = await _active_version_id(db, config)
-    base_revision = await _record_original_snapshot(db, config, disk, version_id)
     proposed_whole = proposal
-    proposal_revision = await db.scalar(
-        select(CoreRevision).where(
-            CoreRevision.agent_id == config.id,
-            CoreRevision.content_hash == _sha256(proposed_whole),
+
+    async def _commit_evidence() -> tuple[CoreRevision | None, CoreRevision]:
+        # Re-stage inside the retried op — a lock rollback discards the
+        # original snapshot and the pending proposal revision.
+        base = await _record_original_snapshot(db, config, disk, version_id)
+        prop = await db.scalar(
+            select(CoreRevision).where(
+                CoreRevision.agent_id == config.id,
+                CoreRevision.content_hash == _sha256(proposed_whole),
+            )
         )
+        if prop is None or prop.content != proposed_whole:
+            prop = CoreRevision(
+                id=uuid.uuid4().hex,
+                agent_id=config.id,
+                content=proposed_whole,
+                curated_content=proposal,
+                content_hash=_sha256(proposed_whole),
+                identity_source_version_id=version_id,
+                source_refs=json.dumps([base.id] if base else []),
+                published=False,
+            )
+            db.add(prop)
+        await db.commit()
+        return base, prop
+
+    base_revision, proposal_revision = await retry_locked_transaction(
+        _commit_evidence, db, "core cleanup evidence"
     )
-    if proposal_revision is None or proposal_revision.content != proposed_whole:
-        proposal_revision = CoreRevision(
-            id=uuid.uuid4().hex,
-            agent_id=config.id,
-            content=proposed_whole,
-            curated_content=proposal,
-            content_hash=_sha256(proposed_whole),
-            identity_source_version_id=version_id,
-            source_refs=json.dumps([base_revision.id] if base_revision else []),
-            published=False,
-        )
-        db.add(proposal_revision)
-    await db.commit()
     try:
         adapter = await ProviderRegistry(db).for_model(config.model.provider_id)
     except Exception as exc:

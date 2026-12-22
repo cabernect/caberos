@@ -182,9 +182,18 @@ watchdog evidence shows many medium writers rather than one long holder.
   `uncertain` honestly. `api/chat.py` — compact pin-core/run-row/fail/
   complete commits, session create (contact+session atomic), session delete
   wrapped. `channel_outbound.py` — all three `deliver_run_reply` commits
-  wrapped; receipt ops re-apply row mutations inside the retry. Remaining:
-  long tail (~150 sites / ~50 files — rooms, auth, mcp/oauth, knowledge,
-  episodic, loop, pipeline residual, API CRUD) — continue in audit order.
+  wrapped; receipt ops re-apply row mutations inside the retry.
+  Wrap pass 2 (2026-12-21): long tail swept — ~60+ commit sites across
+  ~30 more files (rooms, auth, mcp/oauth+registry, knowledge ingest/
+  indexing safe parts, memory core/episodic/auto_extract residual,
+  pipeline residual, harness loop/conversation, reflection, run_manager,
+  event_persistence, terminal/registry, seed, services, all API CRUD).
+  Every remaining bare commit is either inside a retried op or a
+  documented deliberate skip: transactions interleaving paid embedding
+  calls or channel/network side effects (non-replayable), read-txn
+  release commits, and helper/migration internals. Full suite green.
+  W5.13 coverage is now effectively complete — residual risk lives in
+  the deliberate skips, which W5.14 watchdog evidence can re-triage.
 - [ ] W5.14 Use watchdog logs to name the long-holder(s); fix at the source
   (shorten the transaction, move work off the critical path, or batch writes)
   rather than masking with retries. Consider raising `db_lock_retries` if

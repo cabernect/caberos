@@ -34,7 +34,7 @@ from mcp.client.auth.utils import (
     validate_metadata_issuer,
 )
 
-from ..db import async_session_factory
+from ..db import async_session_factory, retry_locked_transaction
 from ..models.mcp import McpServer
 from . import credentials as mcp_creds
 from .client import _ensure_user_agent
@@ -163,16 +163,22 @@ class EncryptedTokenStorage:
             "refresh_token": tokens.refresh_token,
         }
         async with async_session_factory() as db:
-            # Remove existing oauth_token credentials for this server
-            creds = await mcp_creds.list_credentials(db, self.server_id)
-            for cred in creds:
-                if cred.credential_type == "oauth_token":
-                    await mcp_creds.delete_credential(db, cred.id)
-            # Store the new token
-            await mcp_creds.store_credential(
-                db, self.server_id, "oauth_token", token_dict, label="OAuth token"
-            )
-            await db.commit()
+
+            async def _op() -> None:
+                # Re-list inside the retried op — a lock rollback expires
+                # ORM state, and the delete+store must re-derive from fresh
+                # rows on every attempt.
+                creds = await mcp_creds.list_credentials(db, self.server_id)
+                for cred in creds:
+                    if cred.credential_type == "oauth_token":
+                        await mcp_creds.delete_credential(db, cred.id)
+                # Store the new token
+                await mcp_creds.store_credential(
+                    db, self.server_id, "oauth_token", token_dict, label="OAuth token"
+                )
+                await db.commit()
+
+            await retry_locked_transaction(_op, db, "store oauth token")
 
     async def get_client_info(self):
         """Retrieve stored OAuth client info (for token refresh across restarts)."""
@@ -203,15 +209,18 @@ class EncryptedTokenStorage:
             log.warning("Failed to serialize OAuth client info for %s", self.server_id)
             return
         async with async_session_factory() as db:
-            # Remove existing client_info credentials for this server
-            creds = await mcp_creds.list_credentials(db, self.server_id)
-            for cred in creds:
-                if cred.credential_type == "oauth_client_info":
-                    await mcp_creds.delete_credential(db, cred.id)
-            await mcp_creds.store_credential(
-                db, self.server_id, "oauth_client_info", info_dict, label="OAuth client info"
-            )
-            await db.commit()
+
+            async def _op() -> None:
+                creds = await mcp_creds.list_credentials(db, self.server_id)
+                for cred in creds:
+                    if cred.credential_type == "oauth_client_info":
+                        await mcp_creds.delete_credential(db, cred.id)
+                await mcp_creds.store_credential(
+                    db, self.server_id, "oauth_client_info", info_dict, label="OAuth client info"
+                )
+                await db.commit()
+
+            await retry_locked_transaction(_op, db, "store oauth client info")
 
     async def get_oauth_metadata(self):
         """Retrieve stored OAuth authorization-server metadata."""
@@ -242,14 +251,18 @@ class EncryptedTokenStorage:
             log.warning("Failed to serialize OAuth metadata for %s", self.server_id)
             return
         async with async_session_factory() as db:
-            creds = await mcp_creds.list_credentials(db, self.server_id)
-            for cred in creds:
-                if cred.credential_type == "oauth_metadata":
-                    await mcp_creds.delete_credential(db, cred.id)
-            await mcp_creds.store_credential(
-                db, self.server_id, "oauth_metadata", metadata_dict, label="OAuth metadata"
-            )
-            await db.commit()
+
+            async def _op() -> None:
+                creds = await mcp_creds.list_credentials(db, self.server_id)
+                for cred in creds:
+                    if cred.credential_type == "oauth_metadata":
+                        await mcp_creds.delete_credential(db, cred.id)
+                await mcp_creds.store_credential(
+                    db, self.server_id, "oauth_metadata", metadata_dict, label="OAuth metadata"
+                )
+                await db.commit()
+
+            await retry_locked_transaction(_op, db, "store oauth metadata")
 
     async def get_protected_resource_metadata(self):
         """Retrieve stored OAuth protected-resource metadata."""
@@ -281,18 +294,22 @@ class EncryptedTokenStorage:
             log.warning("Failed to serialize protected resource metadata for %s", self.server_id)
             return
         async with async_session_factory() as db:
-            creds = await mcp_creds.list_credentials(db, self.server_id)
-            for cred in creds:
-                if cred.credential_type == "protected_resource_metadata":
-                    await mcp_creds.delete_credential(db, cred.id)
-            await mcp_creds.store_credential(
-                db,
-                self.server_id,
-                "protected_resource_metadata",
-                metadata_dict,
-                label="Protected resource metadata",
-            )
-            await db.commit()
+
+            async def _op() -> None:
+                creds = await mcp_creds.list_credentials(db, self.server_id)
+                for cred in creds:
+                    if cred.credential_type == "protected_resource_metadata":
+                        await mcp_creds.delete_credential(db, cred.id)
+                await mcp_creds.store_credential(
+                    db,
+                    self.server_id,
+                    "protected_resource_metadata",
+                    metadata_dict,
+                    label="Protected resource metadata",
+                )
+                await db.commit()
+
+            await retry_locked_transaction(_op, db, "store protected resource metadata")
 
 
 class CaberOSOAuthProvider(OAuthClientProvider):

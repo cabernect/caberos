@@ -309,8 +309,15 @@ class TerminalRegistry:
                 db.add(row)
                 await db.flush()
         else:
-            db.add(row)
-            await db.commit()
+            from ..db import retry_locked_transaction
+
+            async def _persist_start() -> None:
+                # Re-add inside the op — a lock rollback expunges the
+                # pending row; the client-side uuid keeps the id stable.
+                db.add(row)
+                await db.commit()
+
+            await retry_locked_transaction(_persist_start, db, "save terminal start")
 
     async def _stop(self, t: _ManagedTerminal) -> bool:
         async with t.stop_lock:
@@ -406,22 +413,28 @@ class TerminalRegistry:
         """Best-effort persist on a fresh session — the request-scoped
         session that created the terminal is long gone by this point."""
         try:
-            from ..db import async_session_factory
+            from ..db import async_session_factory, retry_locked_transaction
 
             async with async_session_factory() as db:
-                await db.execute(
-                    update(TerminalSession)
-                    .where(TerminalSession.id == t.id)
-                    .values(
-                        status=t.status,
-                        exit_code=t.exit_code,
-                        stdout_bytes=t.stdout_bytes,
-                        stderr_bytes=t.stderr_bytes,
-                        truncated=t.truncated,
-                        completed_at=datetime.now(UTC),
+
+                async def _persist() -> None:
+                    # All values come from the in-memory terminal handle —
+                    # re-executing the conditional UPDATE is idempotent.
+                    await db.execute(
+                        update(TerminalSession)
+                        .where(TerminalSession.id == t.id)
+                        .values(
+                            status=t.status,
+                            exit_code=t.exit_code,
+                            stdout_bytes=t.stdout_bytes,
+                            stderr_bytes=t.stderr_bytes,
+                            truncated=t.truncated,
+                            completed_at=datetime.now(UTC),
+                        )
                     )
-                )
-                await db.commit()
+                    await db.commit()
+
+                await retry_locked_transaction(_persist, db, "persist terminal state")
         except Exception:
             # Persistence is observability, not correctness — never crash the
             # monitor task on a DB hiccup.

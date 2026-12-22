@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import require_operator
 from ..config import settings
-from ..db import get_db
+from ..db import get_db, retry_locked_transaction
 from ..memory import recall, triples
 from ..models.operator import Operator
 from ..skills.loader import _load_skill_from_dir
@@ -231,7 +231,14 @@ async def update_memory(
         raise HTTPException(status_code=404, detail="Agent not found")
     try:
         snapshot = await update_core(db, config, req.content, expected_hash=req.expected_hash)
-        await db.commit()
+
+        async def _commit() -> None:
+            # update_core commits its own evidence inside retry ops; this
+            # commit only flushes residual pending state — nothing staged
+            # outside the ops, so a bare commit retry is safe.
+            await db.commit()
+
+        await retry_locked_transaction(_commit, db, "update core memory")
     except CoreConflict as exc:
         if exc.kind == "limit":
             raise HTTPException(status_code=422, detail=str(exc))
@@ -268,7 +275,11 @@ async def cleanup_memory(
         raise HTTPException(status_code=404, detail="Agent not found")
     try:
         snapshot = await cleanup_core(db, config)
-        await db.commit()
+
+        async def _commit() -> None:
+            await db.commit()
+
+        await retry_locked_transaction(_commit, db, "cleanup core memory")
     except CoreConflict as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     return {
@@ -337,7 +348,11 @@ async def restore_memory(
         raise HTTPException(status_code=404, detail="Agent not found")
     try:
         snapshot = await restore_core(db, config, req.revision_id, expected_hash=req.expected_hash)
-        await db.commit()
+
+        async def _commit() -> None:
+            await db.commit()
+
+        await retry_locked_transaction(_commit, db, "restore core memory")
     except CoreConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     return {
@@ -486,37 +501,44 @@ async def correct_memory_entry(
     value = req.value.strip()
     if not value:
         raise HTTPException(status_code=422, detail="value must not be empty")
-    # Conditional update — the revision/revoked predicates make the check
-    # atomic, so two concurrent corrections cannot both pass on the same
-    # expected_revision and silently overwrite each other.
-    result = await db.execute(
-        update(MemoryEntry)
-        .where(
-            MemoryEntry.id == entry_id,
-            MemoryEntry.agent_id == agent_id,
-            MemoryEntry.revision == req.expected_revision,
-            MemoryEntry.revoked_at.is_(None),
+
+    async def _correct() -> None:
+        # Conditional update — the revision/revoked predicates make the check
+        # atomic, so two concurrent corrections cannot both pass on the same
+        # expected_revision and silently overwrite each other. Re-runs inside
+        # the retry since a lock rollback discards the staged update.
+        from ..models.memory import MemoryEntry
+
+        result = await db.execute(
+            update(MemoryEntry)
+            .where(
+                MemoryEntry.id == entry_id,
+                MemoryEntry.agent_id == agent_id,
+                MemoryEntry.revision == req.expected_revision,
+                MemoryEntry.revoked_at.is_(None),
+            )
+            .values(
+                value=value,
+                source_refs="[]",
+                revision=MemoryEntry.revision + 1,
+                corrected_by=operator.id,
+                corrected_at=datetime.now(UTC),
+            )
         )
-        .values(
-            value=value,
-            source_refs="[]",
-            revision=MemoryEntry.revision + 1,
-            corrected_by=operator.id,
-            corrected_at=datetime.now(UTC),
-        )
-    )
-    if result.rowcount != 1:
-        fresh = await db.get(MemoryEntry, entry_id)
-        if fresh is not None and fresh.revoked_at is not None:
-            raise HTTPException(status_code=409, detail="Revoked entries cannot be corrected")
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "error": "revision_conflict",
-                "current_revision": fresh.revision if fresh is not None else None,
-            },
-        )
-    await db.commit()
+        if result.rowcount != 1:
+            fresh = await db.get(MemoryEntry, entry_id)
+            if fresh is not None and fresh.revoked_at is not None:
+                raise HTTPException(status_code=409, detail="Revoked entries cannot be corrected")
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "revision_conflict",
+                    "current_revision": fresh.revision if fresh is not None else None,
+                },
+            )
+        await db.commit()
+
+    await retry_locked_transaction(_correct, db, "correct memory entry")
     await db.refresh(entry)
     return _entry_response(entry)
 
@@ -541,8 +563,15 @@ async def undo_memory_entry(
     if entry is None:
         raise HTTPException(status_code=404, detail="Entry not found")
     if entry.revoked_at is None:
-        entry.revoked_at = datetime.now(UTC)
-        await db.commit()
+
+        async def _revoke() -> None:
+            # Re-fetch inside the retry — a lock rollback expires ORM state.
+            row = await db.get(MemoryEntry, entry_id, populate_existing=True)
+            if row is not None and row.revoked_at is None:
+                row.revoked_at = datetime.now(UTC)
+            await db.commit()
+
+        await retry_locked_transaction(_revoke, db, "revoke memory entry")
         await db.refresh(entry)
     return {"ok": True, "id": entry.id, "revoked_at": str(entry.revoked_at)}
 
@@ -568,6 +597,33 @@ async def list_skills(
     from ..skills.reconcile import _index_agent_local
 
     skills_dir = _skills_dir(agent_id)
+    # Preserve the original sorted iterdir order across dirs and files.
+    dir_entries: list[tuple[Path, Any]] = []
+    file_entries: list[Path] = []
+    ordered: list[tuple[str, int]] = []  # ("dir"|"file", index into respective list)
+    if skills_dir.exists():
+        for entry in sorted(skills_dir.iterdir()):
+            if entry.is_dir():
+                skill = _load_skill_from_dir(entry, "agent")
+                if skill is None:
+                    continue
+                dir_entries.append((entry, skill))
+                ordered.append(("dir", len(dir_entries) - 1))
+            elif entry.is_file() and entry.suffix in (".md", ".yaml", ".yml"):
+                file_entries.append(entry)
+                ordered.append(("file", len(file_entries) - 1))
+
+    async def _index_and_commit() -> None:
+        # _index_agent_local is idempotent (an existing row wins), so
+        # re-running it inside the retry re-stages any rows a lock rollback
+        # discarded.
+        for entry, _skill in dir_entries:
+            await _index_agent_local(db, agent_id, entry)
+        await db.commit()
+
+    await retry_locked_transaction(_index_and_commit, db, "index agent skill dirs")
+
+    # Re-query after the commit — retried attempts may have created the rows.
     rows = {
         s.name: s
         for s in (
@@ -579,35 +635,30 @@ async def list_skills(
         .all()
     }
     skills = []
-    if skills_dir.exists():
-        for entry in sorted(skills_dir.iterdir()):
-            if entry.is_dir():
-                skill = _load_skill_from_dir(entry, "agent")
-                if skill is None:
-                    continue
-                row = rows.get(entry.name)
-                if row is None:
-                    row = await _index_agent_local(db, agent_id, entry)
-                skills.append(
-                    {
-                        "id": row.id if row else None,
-                        "name": skill.name,
-                        "type": "directory",
-                        "description": skill.description,
-                        "status": row.status if row else "live",
-                    }
-                )
-            elif entry.is_file() and entry.suffix in (".md", ".yaml", ".yml"):
-                skills.append(
-                    {
-                        "id": None,
-                        "name": entry.name,
-                        "type": "file",
-                        "description": "",
-                        "status": "live",
-                    }
-                )
-    await db.commit()
+    for kind, idx in ordered:
+        if kind == "dir":
+            entry, skill = dir_entries[idx]
+            row = rows.get(entry.name)
+            skills.append(
+                {
+                    "id": row.id if row else None,
+                    "name": skill.name,
+                    "type": "directory",
+                    "description": skill.description,
+                    "status": row.status if row else "live",
+                }
+            )
+        else:
+            entry = file_entries[idx]
+            skills.append(
+                {
+                    "id": None,
+                    "name": entry.name,
+                    "type": "file",
+                    "description": "",
+                    "status": "live",
+                }
+            )
     return skills
 
 
@@ -665,25 +716,30 @@ async def create_skill(
 
     from ..models.skill import Skill
 
-    row = await db.scalar(
-        select(Skill).where(
-            Skill.name == skill_name,
-            Skill.scope == "agent-local",
-            Skill.owner_agent_id == agent_id,
-        )
-    )
-    if row is None:
-        db.add(
-            Skill(
-                name=skill_name,
-                scope="agent-local",
-                owner_agent_id=agent_id,
-                status="published",
+    async def _index() -> None:
+        # Re-run the lookup + insert/revive inside the retry — the SKILL.md
+        # file writes already happened above (outside this transaction).
+        row = await db.scalar(
+            select(Skill).where(
+                Skill.name == skill_name,
+                Skill.scope == "agent-local",
+                Skill.owner_agent_id == agent_id,
             )
         )
-    elif row.status != "published":
-        row.status = "published"
-    await db.commit()
+        if row is None:
+            db.add(
+                Skill(
+                    name=skill_name,
+                    scope="agent-local",
+                    owner_agent_id=agent_id,
+                    status="published",
+                )
+            )
+        elif row.status != "published":
+            row.status = "published"
+        await db.commit()
+
+    await retry_locked_transaction(_index, db, "index created skill")
     return {"name": skill_name, "path": str(skill_path)}
 
 
@@ -737,6 +793,8 @@ async def delete_skill(
             await service.purge(db, row)
     except service.SkillError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    # Bare commit — service.purge interleaves filesystem deletes (rmtree)
+    # with ORM staging; not lock-retry safe.
     await db.commit()
     return {"ok": True}
 
@@ -1500,8 +1558,14 @@ async def clear_triples(
     contact_id: str | None = None,
 ) -> dict:
     """Clear knowledge graph triples for an agent. Optional contact_id to scope."""
-    count = await triples.clear_triples(db, agent_id, contact_id)
-    await db.commit()
+
+    async def _clear() -> int:
+        # clear_triples re-runs its scoped delete inside the op — idempotent.
+        count = await triples.clear_triples(db, agent_id, contact_id)
+        await db.commit()
+        return count
+
+    count = await retry_locked_transaction(_clear, db, "clear triples")
     return {"deleted": count}
 
 
@@ -1513,7 +1577,13 @@ async def clear_contact_memory(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Clear all per-contact memory (triples + recall entries) for a specific contact."""
-    triple_count = await triples.clear_triples(db, agent_id, contact_id)
-    entry_count = await recall.clear_entries(db, agent_id, contact_id)
-    await db.commit()
+
+    async def _clear() -> tuple[int, int]:
+        # Both clears re-run their scoped deletes inside the op — idempotent.
+        triple_count = await triples.clear_triples(db, agent_id, contact_id)
+        entry_count = await recall.clear_entries(db, agent_id, contact_id)
+        await db.commit()
+        return triple_count, entry_count
+
+    triple_count, entry_count = await retry_locked_transaction(_clear, db, "clear contact memory")
     return {"deleted_triples": triple_count, "deleted_entries": entry_count}

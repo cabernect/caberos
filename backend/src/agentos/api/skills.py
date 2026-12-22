@@ -32,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .. import previews
 from ..auth import require_operator
 from ..capabilities.registry import registry as cap_registry
-from ..db import get_db
+from ..db import get_db, retry_locked_transaction
 from ..models.agent import Agent
 from ..models.contact import Contact
 from ..models.operator import Operator
@@ -232,12 +232,19 @@ async def list_skills(
     view = all | built-in | global | agent-local | drafts | archived.
     Drafts and archived rows are only visible in their own views.
     """
+
     # Index workspace skill-drafts/ dirs on every listing — a draft an
     # agent wrote mid-run (skill-creator touches only files) must surface
     # without a restart. Rows created this pass are committed so later
     # calls see the same ids; drafts never leak into non-draft views.
-    if await index_workspace_draft_dirs(db):
-        await db.commit()
+    async def _index_and_commit() -> None:
+        # index_workspace_draft_dirs is idempotent by design (it re-runs on
+        # every listing), so re-scanning inside the retry re-stages any rows
+        # a lock rollback discarded.
+        if await index_workspace_draft_dirs(db):
+            await db.commit()
+
+    await retry_locked_transaction(_index_and_commit, db, "index skill draft dirs")
 
     stmt = select(Skill).order_by(Skill.name)
     if view == "built-in":
@@ -377,6 +384,8 @@ async def create_draft(
         )
     except SkillError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+    # Bare commit — service layer interleaves filesystem writes
+    # (copytree/write_text/rmtree) with ORM staging; not lock-retry safe.
     await db.commit()
     return {
         "id": skill.id,
@@ -397,6 +406,8 @@ async def delete_draft(
         await service.delete_draft(db, skill)
     except SkillError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+    # Bare commit — service layer interleaves filesystem writes
+    # (copytree/write_text/rmtree) with ORM staging; not lock-retry safe.
     await db.commit()
     return {"deleted": True, "id": skill_id}
 
@@ -442,6 +453,8 @@ async def _import_archive(
             imported.append({"id": skill.id, "name": skill.name})
         except (ImportRejected, SkillError) as e:
             errors.append(f"{cand['path'] or cand['name']}: {e}")
+    # Bare commit — service layer interleaves filesystem writes
+    # (copytree/write_text/rmtree) with ORM staging; not lock-retry safe.
     await db.commit()
     return {"imported": imported, "errors": errors, "candidates": candidates}
 
@@ -758,6 +771,8 @@ async def publish_skill(
     except SkillError as e:
         await _notify_skill_publish_failed(skill.id, skill.name, str(e))
         raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+    # Bare commit — service layer interleaves filesystem writes
+    # (copytree/write_text/rmtree) with ORM staging; not lock-retry safe.
     await db.commit()
     # revision.skill_id, not skill.id — a same-name draft merges into the
     # existing lineage row and its own row is retired.
@@ -780,18 +795,22 @@ async def _notify_skill_publish_failed(skill_id: str, skill_name: str, error: st
 
         digest = hashlib.sha256(error.encode()).hexdigest()[:12]
         async with async_session_factory() as ndb:
-            await create_notification(
-                ndb,
-                notification_type="skill_publish_failed",
-                severity="error",
-                title=f"Skill '{skill_name}' failed to publish",
-                message=error[:300],
-                action_path="/skills",
-                entity_id=skill_id,
-                entity_type="skill",
-                event_id=f"skill_publish_failed:{skill_id}:{digest}",
-            )
-            await ndb.commit()
+
+            async def _notify() -> None:
+                await create_notification(
+                    ndb,
+                    notification_type="skill_publish_failed",
+                    severity="error",
+                    title=f"Skill '{skill_name}' failed to publish",
+                    message=error[:300],
+                    action_path="/skills",
+                    entity_id=skill_id,
+                    entity_type="skill",
+                    event_id=f"skill_publish_failed:{skill_id}:{digest}",
+                )
+                await ndb.commit()
+
+            await retry_locked_transaction(_notify, ndb, "skill publish failure notice")
     except Exception:
         pass
 
@@ -830,6 +849,8 @@ async def promote_skill(
         )
     except SkillError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+    # Bare commit — service layer interleaves filesystem writes
+    # (copytree/write_text/rmtree) with ORM staging; not lock-retry safe.
     await db.commit()
     return {"promoted": True, "revision": revision.revision_number}
 
@@ -853,6 +874,8 @@ async def duplicate_skill(
         )
     except SkillError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+    # Bare commit — service layer interleaves filesystem writes
+    # (copytree/write_text/rmtree) with ORM staging; not lock-retry safe.
     await db.commit()
     return {"id": draft.id, "name": draft.name, "status": draft.status}
 
@@ -874,6 +897,8 @@ async def restore_skill(
         revision = await service.restore(db, skill, body.revision_number)
     except SkillError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+    # Bare commit — service layer interleaves filesystem writes
+    # (copytree/write_text/rmtree) with ORM staging; not lock-retry safe.
     await db.commit()
     return {"restored": True, "revision": revision.revision_number}
 
@@ -894,7 +919,18 @@ async def set_skill_status(
         await service.set_status(db, skill, body.status)
     except SkillError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e)) from e
-    await db.commit()
+
+    async def _commit() -> None:
+        # set_status only flips skill.status + flushes — re-fetch and
+        # re-apply inside the retry since a lock rollback expires ORM state.
+        row = await db.get(Skill, skill_id, populate_existing=True)
+        if row is not None:
+            if row.status == "draft":
+                raise SkillError("drafts can only be deleted, not disabled/archived")
+            row.status = body.status
+        await db.commit()
+
+    await retry_locked_transaction(_commit, db, "set skill status")
     return {"id": skill.id, "status": skill.status}
 
 
@@ -914,5 +950,7 @@ async def delete_skill(
             await service.purge(db, skill)
     except SkillError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+    # Bare commit — service layer interleaves filesystem writes
+    # (copytree/write_text/rmtree) with ORM staging; not lock-retry safe.
     await db.commit()
     return {"deleted": True, "id": skill_id}

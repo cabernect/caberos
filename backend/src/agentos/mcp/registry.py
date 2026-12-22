@@ -31,7 +31,7 @@ from ..capabilities.effects import DEFAULT_MUTATING, effects_from_mcp_annotation
 from ..capabilities.registry import CapabilityDef
 from ..capabilities.registry import registry as cap_registry
 from ..config import settings
-from ..db import async_session_factory
+from ..db import async_session_factory, retry_locked_transaction
 from ..models.mcp import McpServer, McpTool
 from . import credentials as mcp_creds
 from .client import McpClient
@@ -80,16 +80,20 @@ async def _notify_connection_failure(server: McpServer, error: str) -> None:
 
     try:
         async with async_session_factory() as db:
-            await create_notification(
-                db,
-                notification_type=notification_type,
-                severity=severity,
-                title=title,
-                message=message,
-                action_path="/mcps",
-                entity_id=server.id,
-            )
-            await db.commit()
+
+            async def _notify() -> None:
+                await create_notification(
+                    db,
+                    notification_type=notification_type,
+                    severity=severity,
+                    title=title,
+                    message=message,
+                    action_path="/mcps",
+                    entity_id=server.id,
+                )
+                await db.commit()
+
+            await retry_locked_transaction(_notify, db, "mcp failure notification")
             _notification_errors[server.id] = error
     except Exception:
         log.exception("Failed to persist MCP connection failure notification")
@@ -104,13 +108,18 @@ async def _record_oauth_requirement(server: McpServer) -> None:
         "redirect_uri": f"http://localhost:{settings.control_plane_port}/api/mcp/oauth/callback",
     }
     async with async_session_factory() as db:
-        # Only fill an empty slot — a concurrently saved non-empty config wins.
-        await db.execute(
-            update(McpServer)
-            .where(McpServer.id == server.id, McpServer.oauth_config.is_(None))
-            .values(oauth_config=json.dumps(default))
-        )
-        await db.commit()
+
+        async def _record() -> None:
+            # Only fill an empty slot — a concurrently saved non-empty config
+            # wins. The conditional UPDATE is idempotent across retries.
+            await db.execute(
+                update(McpServer)
+                .where(McpServer.id == server.id, McpServer.oauth_config.is_(None))
+                .values(oauth_config=json.dumps(default))
+            )
+            await db.commit()
+
+        await retry_locked_transaction(_record, db, "record mcp oauth requirement")
         row = await db.get(McpServer, server.id, populate_existing=True)
         if row is not None and row.oauth_config:
             server.oauth_config = row.oauth_config

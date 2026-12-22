@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from . import room_files
 from .agent_service import get_active_config
 from .config import settings
+from .db import retry_locked_transaction
 from .models.agent import Agent
 from .models.room import Room, RoomInvocation, RoomMember, RoomMessage, RoomMessageFile
 from .models.run import Message, Run
@@ -200,10 +201,14 @@ async def create_room(db: AsyncSession, name: str) -> dict[str, Any]:
     name = name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="Room name is required")
-    room = Room(id=str(uuid.uuid4()), name=name[:255], status="active")
-    db.add(room)
-    await db.commit()
-    return await _serialize_room(db, room)
+
+    async def _create() -> dict[str, Any]:
+        room = Room(id=str(uuid.uuid4()), name=name[:255], status="active")
+        db.add(room)
+        await db.commit()
+        return await _serialize_room(db, room)
+
+    return await retry_locked_transaction(_create, db, "create room")
 
 
 async def update_room(
@@ -213,23 +218,33 @@ async def update_room(
     description: str | None = None,
 ) -> dict[str, Any]:
     async with _room_lock(room_id):
-        room = await _require_active_room(db, room_id)
-        if await _has_active_work(db, room_id):
-            raise HTTPException(status_code=409, detail="Room has active agent work")
-        if name is None and description is None:
-            raise HTTPException(status_code=422, detail="Provide a room name or description")
-        if name is not None:
-            name = name.strip()
-            if not name or len(name) > 255:
-                raise HTTPException(status_code=422, detail="Room name must be 1-255 characters")
-        if description is not None and len(description) > 2000:
-            raise HTTPException(status_code=422, detail="Room description exceeds 2000 characters")
-        if name is not None:
-            room.name = name
-        if description is not None:
-            room.description = description.strip()
-        await db.commit()
-        return await _serialize_room(db, room)
+
+        async def _update() -> dict[str, Any]:
+            # Re-run checks + re-fetch inside the retried op — a lock
+            # rollback expires ORM state and discards staged writes.
+            room = await _require_active_room(db, room_id)
+            if await _has_active_work(db, room_id):
+                raise HTTPException(status_code=409, detail="Room has active agent work")
+            new_name = name.strip() if name is not None else None
+            if name is None and description is None:
+                raise HTTPException(status_code=422, detail="Provide a room name or description")
+            if new_name is not None:
+                if not new_name or len(new_name) > 255:
+                    raise HTTPException(
+                        status_code=422, detail="Room name must be 1-255 characters"
+                    )
+            if description is not None and len(description) > 2000:
+                raise HTTPException(
+                    status_code=422, detail="Room description exceeds 2000 characters"
+                )
+            if new_name is not None:
+                room.name = new_name
+            if description is not None:
+                room.description = description.strip()
+            await db.commit()
+            return await _serialize_room(db, room)
+
+        return await retry_locked_transaction(_update, db, "update room")
 
 
 AVATAR_MAX_BYTES = 5 * 1024 * 1024
@@ -278,10 +293,18 @@ async def set_room_avatar(db: AsyncSession, room_id: str, data: bytes) -> dict[s
     await asyncio.to_thread(target.write_bytes, data)
     if old is not None and old != target:
         await asyncio.to_thread(old.unlink, missing_ok=True)
-    room.avatar_path = filename
-    room.updated_at = datetime.now(UTC)
-    await db.commit()
-    return await _serialize_room(db, room)
+
+    async def _set() -> dict[str, Any]:
+        # Re-fetch inside the retried op — a lock rollback expires ORM state.
+        fresh = await db.get(Room, room_id, populate_existing=True)
+        if fresh is None:
+            raise HTTPException(status_code=404, detail="Room not found")
+        fresh.avatar_path = filename
+        fresh.updated_at = datetime.now(UTC)
+        await db.commit()
+        return await _serialize_room(db, fresh)
+
+    return await retry_locked_transaction(_set, db, "set room avatar")
 
 
 async def delete_room_avatar(db: AsyncSession, room_id: str) -> dict[str, Any]:
@@ -289,9 +312,16 @@ async def delete_room_avatar(db: AsyncSession, room_id: str) -> dict[str, Any]:
     old = _avatar_file(room)
     if old is not None:
         await asyncio.to_thread(old.unlink, missing_ok=True)
-    room.avatar_path = None
-    await db.commit()
-    return await _serialize_room(db, room)
+
+    async def _clear() -> dict[str, Any]:
+        fresh = await db.get(Room, room_id, populate_existing=True)
+        if fresh is None:
+            raise HTTPException(status_code=404, detail="Room not found")
+        fresh.avatar_path = None
+        await db.commit()
+        return await _serialize_room(db, fresh)
+
+    return await retry_locked_transaction(_clear, db, "delete room avatar")
 
 
 async def get_room_avatar(db: AsyncSession, room_id: str) -> tuple[Path, str]:
@@ -305,58 +335,70 @@ async def get_room_avatar(db: AsyncSession, room_id: str) -> tuple[Path, str]:
 
 async def archive_room(db: AsyncSession, room_id: str) -> dict[str, Any]:
     async with _room_lock(room_id):
-        room = await _get_room(db, room_id)
-        if room.status == "archived":
+
+        async def _archive() -> dict[str, Any]:
+            room = await _get_room(db, room_id)
+            if room.status == "archived":
+                return await _serialize_room(db, room)
+            if await _has_active_work(db, room_id):
+                raise HTTPException(status_code=409, detail="Room has active agent work")
+            room.status = "archived"
+            room.archived_at = _now()
+            await db.commit()
             return await _serialize_room(db, room)
-        if await _has_active_work(db, room_id):
-            raise HTTPException(status_code=409, detail="Room has active agent work")
-        room.status = "archived"
-        room.archived_at = _now()
-        await db.commit()
-        return await _serialize_room(db, room)
+
+        return await retry_locked_transaction(_archive, db, "archive room")
 
 
 async def add_member(db: AsyncSession, room_id: str, agent_id: str) -> dict[str, Any]:
     async with _room_lock(room_id):
-        room = await _require_active_room(db, room_id)
-        if await _has_active_work(db, room_id):
-            raise HTTPException(status_code=409, detail="Room has active agent work")
-        agent = await db.get(Agent, agent_id)
-        if agent is None:
-            raise HTTPException(status_code=404, detail="Agent not found")
-        if not agent.enabled:
-            raise HTTPException(status_code=409, detail="Agent is disabled")
-        members = await _members(db, room_id)
-        if any(m.agent_id == agent_id for m in members):
-            raise HTTPException(status_code=409, detail="Agent is already a room member")
-        if len(members) >= MAX_ROOM_MEMBERS:
-            raise HTTPException(
-                status_code=422, detail=f"Rooms support at most {MAX_ROOM_MEMBERS} members"
+
+        async def _add() -> dict[str, Any]:
+            room = await _require_active_room(db, room_id)
+            if await _has_active_work(db, room_id):
+                raise HTTPException(status_code=409, detail="Room has active agent work")
+            agent = await db.get(Agent, agent_id)
+            if agent is None:
+                raise HTTPException(status_code=404, detail="Agent not found")
+            if not agent.enabled:
+                raise HTTPException(status_code=409, detail="Agent is disabled")
+            members = await _members(db, room_id)
+            if any(m.agent_id == agent_id for m in members):
+                raise HTTPException(status_code=409, detail="Agent is already a room member")
+            if len(members) >= MAX_ROOM_MEMBERS:
+                raise HTTPException(
+                    status_code=422, detail=f"Rooms support at most {MAX_ROOM_MEMBERS} members"
+                )
+            db.add(
+                RoomMember(
+                    id=str(uuid.uuid4()),
+                    room_id=room.id,
+                    agent_id=agent_id,
+                    agent_name=await _agent_label(db, agent_id),
+                    added_at=_now(),
+                )
             )
-        db.add(
-            RoomMember(
-                id=str(uuid.uuid4()),
-                room_id=room.id,
-                agent_id=agent_id,
-                agent_name=await _agent_label(db, agent_id),
-                added_at=_now(),
-            )
-        )
-        await db.commit()
-        return await _serialize_room(db, room)
+            await db.commit()
+            return await _serialize_room(db, room)
+
+        return await retry_locked_transaction(_add, db, "add room member")
 
 
 async def remove_member(db: AsyncSession, room_id: str, agent_id: str) -> dict[str, Any]:
     async with _room_lock(room_id):
-        room = await _require_active_room(db, room_id)
-        member = (await _member_map(db, room_id)).get(agent_id)
-        if member is None:
-            raise HTTPException(status_code=404, detail="Room member not found")
-        if await _has_active_work(db, room_id):
-            raise HTTPException(status_code=409, detail="Room has active agent work")
-        await db.delete(member)
-        await db.commit()
-        return await _serialize_room(db, room)
+
+        async def _remove() -> dict[str, Any]:
+            room = await _require_active_room(db, room_id)
+            member = (await _member_map(db, room_id)).get(agent_id)
+            if member is None:
+                raise HTTPException(status_code=404, detail="Room member not found")
+            if await _has_active_work(db, room_id):
+                raise HTTPException(status_code=409, detail="Room has active agent work")
+            await db.delete(member)
+            await db.commit()
+            return await _serialize_room(db, room)
+
+        return await retry_locked_transaction(_remove, db, "remove room member")
 
 
 async def _validate_recipients(
@@ -522,107 +564,136 @@ async def post_message(
     # Admission only — dispatch starts after the lock is released so a slow
     # run_started wait never blocks room lifecycle operations.
     async with _room_lock(room_id):
-        room = await _require_active_room(db, room_id)
-        content = content.strip()
-        if not content:
-            raise HTTPException(status_code=422, detail="Message is required")
-        if len(content) > MAX_ROOM_MESSAGE_CHARS:
-            raise HTTPException(status_code=422, detail="Message is too long")
-        file_ids = list(dict.fromkeys(file_ids or []))
 
-        if client_message_id:
-            existing = await db.scalar(
-                select(RoomMessage).where(
-                    RoomMessage.room_id == room_id,
-                    RoomMessage.client_message_id == client_message_id,
+        async def _admit() -> dict[str, Any]:
+            # The whole admission transaction retries as one unit — a lock
+            # rollback expires ORM state, so every check and write re-runs
+            # inside the op against fresh reads.
+            room = await _require_active_room(db, room_id)
+            body_text = content.strip()
+            if not body_text:
+                raise HTTPException(status_code=422, detail="Message is required")
+            if len(body_text) > MAX_ROOM_MESSAGE_CHARS:
+                raise HTTPException(status_code=422, detail="Message is too long")
+            selected_file_ids = list(dict.fromkeys(file_ids or []))
+
+            if client_message_id:
+                existing = await db.scalar(
+                    select(RoomMessage).where(
+                        RoomMessage.room_id == room_id,
+                        RoomMessage.client_message_id == client_message_id,
+                    )
                 )
-            )
-            if existing is not None:
-                if (
-                    existing.content != content
-                    or existing.reply_to_message_id != reply_to_message_id
-                    or existing.kind != kind
-                    or [item["agent_id"] for item in existing.recipients]
-                    != list(dict.fromkeys(recipient_ids or []))
-                    or existing.retry_of_message_id != retry_of_message_id
-                    or [file.id for file in await room_files.message_files(db, existing.id)]
-                    != file_ids
-                ):
-                    raise HTTPException(status_code=409, detail="Submission key already used")
-                return await _serialize_message(db, existing)
+                if existing is not None:
+                    if (
+                        existing.content != body_text
+                        or existing.reply_to_message_id != reply_to_message_id
+                        or existing.kind != kind
+                        or [item["agent_id"] for item in existing.recipients]
+                        != list(dict.fromkeys(recipient_ids or []))
+                        or existing.retry_of_message_id != retry_of_message_id
+                        or [file.id for file in await room_files.message_files(db, existing.id)]
+                        != selected_file_ids
+                    ):
+                        raise HTTPException(status_code=409, detail="Submission key already used")
+                    return {"existing": await _serialize_message(db, existing)}
 
-        if reply_to_message_id:
-            reply = await db.get(RoomMessage, reply_to_message_id)
-            if reply is None or reply.room_id != room_id:
-                raise HTTPException(status_code=422, detail="Reply target is not in this room")
-        if retry_of_message_id:
-            retry_source = await db.get(RoomMessage, retry_of_message_id)
-            if retry_source is None or retry_source.room_id != room_id:
-                raise HTTPException(status_code=422, detail="Retry target is not in this room")
+            if reply_to_message_id:
+                reply = await db.get(RoomMessage, reply_to_message_id)
+                if reply is None or reply.room_id != room_id:
+                    raise HTTPException(status_code=422, detail="Reply target is not in this room")
+            if retry_of_message_id:
+                retry_source = await db.get(RoomMessage, retry_of_message_id)
+                if retry_source is None or retry_source.room_id != room_id:
+                    raise HTTPException(status_code=422, detail="Retry target is not in this room")
 
-        recipient_ids = recipient_ids or []
-        selected_files = await room_files.select_files(db, room_id, file_ids)
-        shared_attachments = await asyncio.to_thread(room_files.attachments, selected_files)
-        recipients = await _validate_recipients(db, room, recipient_ids) if recipient_ids else []
-
-        active = await _active_invocations(db, room_id)
-        busy = [r["agent_name"] for r in recipients if r["agent_id"] in active]
-        if busy:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Agent already has active room work: {', '.join(busy)}",
+            selected_recipient_ids = recipient_ids or []
+            selected_files = await room_files.select_files(db, room_id, selected_file_ids)
+            shared_attachments = await asyncio.to_thread(room_files.attachments, selected_files)
+            recipients = (
+                await _validate_recipients(db, room, selected_recipient_ids)
+                if selected_recipient_ids
+                else []
             )
 
-        seq = (
-            int(
-                await db.scalar(
-                    select(func.max(RoomMessage.seq)).where(RoomMessage.room_id == room_id)
+            active = await _active_invocations(db, room_id)
+            busy = [r["agent_name"] for r in recipients if r["agent_id"] in active]
+            if busy:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Agent already has active room work: {', '.join(busy)}",
                 )
-                or 0
-            )
-            + 1
-        )
-        message = RoomMessage(
-            id=str(uuid.uuid4()),
-            room_id=room_id,
-            seq=seq,
-            kind=kind,
-            content=content,
-            reply_to_message_id=reply_to_message_id,
-            retry_of_message_id=retry_of_message_id,
-            recipients=recipients,
-            client_message_id=client_message_id,
-            created_at=_now(),
-        )
-        db.add(message)
-        await db.flush()
-        for position, file in enumerate(selected_files):
-            db.add(RoomMessageFile(message_id=message.id, file_id=file.id, position=position))
-        await db.flush()
 
-        invocations: list[RoomInvocation] = []
-        for position, recipient in enumerate(recipients):
-            invocation = RoomInvocation(
+            seq = (
+                int(
+                    await db.scalar(
+                        select(func.max(RoomMessage.seq)).where(RoomMessage.room_id == room_id)
+                    )
+                    or 0
+                )
+                + 1
+            )
+            message = RoomMessage(
                 id=str(uuid.uuid4()),
                 room_id=room_id,
-                room_message_id=message.id,
-                agent_id=recipient["agent_id"],
-                agent_name=recipient["agent_name"],
-                position=position,
-                status="pending",
-                operator_id=operator_id,
+                seq=seq,
+                kind=kind,
+                content=body_text,
+                reply_to_message_id=reply_to_message_id,
+                retry_of_message_id=retry_of_message_id,
+                recipients=recipients,
+                client_message_id=client_message_id,
                 created_at=_now(),
             )
-            db.add(invocation)
-            invocations.append(invocation)
-        run_text = (
-            await _compose_room_run_text(db, room, message, recipients) if invocations else ""
-        )
-        await db.commit()
+            db.add(message)
+            await db.flush()
+            for position, file in enumerate(selected_files):
+                db.add(RoomMessageFile(message_id=message.id, file_id=file.id, position=position))
+            await db.flush()
 
+            invocations: list[RoomInvocation] = []
+            for position, recipient in enumerate(recipients):
+                invocation = RoomInvocation(
+                    id=str(uuid.uuid4()),
+                    room_id=room_id,
+                    room_message_id=message.id,
+                    agent_id=recipient["agent_id"],
+                    agent_name=recipient["agent_name"],
+                    position=position,
+                    status="pending",
+                    operator_id=operator_id,
+                    created_at=_now(),
+                )
+                db.add(invocation)
+                invocations.append(invocation)
+            run_text = (
+                await _compose_room_run_text(db, room, message, recipients) if invocations else ""
+            )
+            await db.commit()
+            return {
+                "room": room,
+                "message": message,
+                "invocations": invocations,
+                "run_text": run_text,
+                "shared_attachments": shared_attachments,
+            }
+
+        admitted = await retry_locked_transaction(_admit, db, "post room message")
+
+    if "existing" in admitted:
+        return admitted["existing"]
+    room = admitted["room"]
+    message = admitted["message"]
+    invocations = admitted["invocations"]
     if invocations:
         await _dispatch_invocations(
-            db, room, message, invocations, operator_id, run_text, shared_attachments
+            db,
+            room,
+            message,
+            invocations,
+            operator_id,
+            admitted["run_text"],
+            admitted["shared_attachments"],
         )
 
     return await _serialize_message(db, message)
@@ -668,6 +739,9 @@ async def _dispatch_invocations(
         invocation.run_id = result.get("run_id") or None
         invocation.session_id = result.get("session_id") or None
         invocation.status = "running"
+    # Deliberately NOT lock-retried: this transaction shares its commit with
+    # start_run() launches — a retry would re-fire agent runs (external
+    # side effects), so a busy failure here propagates honestly instead.
     await db.commit()
 
 
@@ -778,104 +852,130 @@ async def retry_invocation(
 ) -> dict[str, Any]:
     """Create a new linked room assignment for a terminal invocation."""
     async with _room_lock(room_id):
-        room = await _require_active_room(db, room_id)
-        invocation = await db.get(RoomInvocation, invocation_id)
-        if invocation is None or invocation.room_id != room_id:
-            raise HTTPException(status_code=404, detail="Invocation not found")
-        message = await db.get(RoomMessage, invocation.room_message_id)
-        if message is None or message.room_id != room_id:
-            raise HTTPException(status_code=404, detail="Room message not found")
-        if client_message_id:
-            existing = await db.scalar(
-                select(RoomMessage).where(
-                    RoomMessage.room_id == room_id,
-                    RoomMessage.client_message_id == client_message_id,
-                )
-            )
-            if existing is not None:
-                if (
-                    existing.kind != "retry"
-                    or existing.retry_of_message_id != message.id
-                    or [item["agent_id"] for item in existing.recipients] != [invocation.agent_id]
-                ):
-                    raise HTTPException(status_code=409, detail="Submission key already used")
-                return await _serialize_message(db, existing)
-        run = await db.get(Run, invocation.run_id) if invocation.run_id else None
-        status = run.status if run is not None else invocation.status
-        if status in ACTIVE_RUN_STATUSES or status == "completed":
-            raise HTTPException(
-                status_code=409,
-                detail="Only failed, stopped, or interrupted work can be retried",
-            )
-        members = await _member_map(db, room_id)
-        member = members.get(invocation.agent_id)
-        if member is None:
-            raise HTTPException(status_code=409, detail="Agent is no longer a room member")
-        agent = await db.get(Agent, invocation.agent_id)
-        if agent is None or not agent.enabled:
-            raise HTTPException(status_code=409, detail="Agent is unavailable")
-        config = await get_active_config(db, invocation.agent_id)
-        if config is None or not config.model.is_configured:
-            raise HTTPException(status_code=409, detail="Agent has no configured model")
-        active = await _active_invocations(db, room_id)
-        if invocation.agent_id in active:
-            raise HTTPException(status_code=409, detail="Agent already has active room work")
 
-        seq = (
-            int(
-                await db.scalar(
-                    select(func.max(RoomMessage.seq)).where(RoomMessage.room_id == room_id)
+        async def _retry() -> dict[str, Any]:
+            # Same admission contract as post_message — the whole write
+            # transaction retries as one unit with fresh reads per attempt.
+            room = await _require_active_room(db, room_id)
+            invocation = await db.get(RoomInvocation, invocation_id)
+            if invocation is None or invocation.room_id != room_id:
+                raise HTTPException(status_code=404, detail="Invocation not found")
+            message = await db.get(RoomMessage, invocation.room_message_id)
+            if message is None or message.room_id != room_id:
+                raise HTTPException(status_code=404, detail="Room message not found")
+            if client_message_id:
+                existing = await db.scalar(
+                    select(RoomMessage).where(
+                        RoomMessage.room_id == room_id,
+                        RoomMessage.client_message_id == client_message_id,
+                    )
                 )
-                or 0
-            )
-            + 1
-        )
-        retry_message = RoomMessage(
-            id=str(uuid.uuid4()),
-            room_id=room_id,
-            seq=seq,
-            kind="retry",
-            content=message.content,
-            reply_to_message_id=None,
-            retry_of_message_id=message.id,
-            recipients=[
-                {
-                    "agent_id": invocation.agent_id,
-                    "agent_name": invocation.agent_name,
-                    "member_id": member.id,
-                }
-            ],
-            client_message_id=client_message_id or str(uuid.uuid4()),
-            created_at=_now(),
-        )
-        db.add(retry_message)
-        await db.flush()
-        selected_files = await room_files.select_files(
-            db, room_id, [file.id for file in await room_files.message_files(db, message.id)]
-        )
-        shared_attachments = await asyncio.to_thread(room_files.attachments, selected_files)
-        for position, file in enumerate(selected_files):
-            db.add(RoomMessageFile(message_id=retry_message.id, file_id=file.id, position=position))
-        await db.flush()
-        retry_invocation_row = RoomInvocation(
-            id=str(uuid.uuid4()),
-            room_id=room_id,
-            room_message_id=retry_message.id,
-            agent_id=invocation.agent_id,
-            agent_name=invocation.agent_name,
-            position=0,
-            status="pending",
-            operator_id=operator_id,
-            created_at=_now(),
-        )
-        db.add(retry_invocation_row)
-        run_text = await _compose_room_run_text(db, room, retry_message, retry_message.recipients)
-        await db.commit()
+                if existing is not None:
+                    if (
+                        existing.kind != "retry"
+                        or existing.retry_of_message_id != message.id
+                        or [item["agent_id"] for item in existing.recipients]
+                        != [invocation.agent_id]
+                    ):
+                        raise HTTPException(status_code=409, detail="Submission key already used")
+                    return {"existing": await _serialize_message(db, existing)}
+            run = await db.get(Run, invocation.run_id) if invocation.run_id else None
+            status = run.status if run is not None else invocation.status
+            if status in ACTIVE_RUN_STATUSES or status == "completed":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Only failed, stopped, or interrupted work can be retried",
+                )
+            members = await _member_map(db, room_id)
+            member = members.get(invocation.agent_id)
+            if member is None:
+                raise HTTPException(status_code=409, detail="Agent is no longer a room member")
+            agent = await db.get(Agent, invocation.agent_id)
+            if agent is None or not agent.enabled:
+                raise HTTPException(status_code=409, detail="Agent is unavailable")
+            config = await get_active_config(db, invocation.agent_id)
+            if config is None or not config.model.is_configured:
+                raise HTTPException(status_code=409, detail="Agent has no configured model")
+            active = await _active_invocations(db, room_id)
+            if invocation.agent_id in active:
+                raise HTTPException(status_code=409, detail="Agent already has active room work")
 
+            seq = (
+                int(
+                    await db.scalar(
+                        select(func.max(RoomMessage.seq)).where(RoomMessage.room_id == room_id)
+                    )
+                    or 0
+                )
+                + 1
+            )
+            retry_message = RoomMessage(
+                id=str(uuid.uuid4()),
+                room_id=room_id,
+                seq=seq,
+                kind="retry",
+                content=message.content,
+                reply_to_message_id=None,
+                retry_of_message_id=message.id,
+                recipients=[
+                    {
+                        "agent_id": invocation.agent_id,
+                        "agent_name": invocation.agent_name,
+                        "member_id": member.id,
+                    }
+                ],
+                client_message_id=client_message_id or str(uuid.uuid4()),
+                created_at=_now(),
+            )
+            db.add(retry_message)
+            await db.flush()
+            selected_files = await room_files.select_files(
+                db, room_id, [file.id for file in await room_files.message_files(db, message.id)]
+            )
+            shared_attachments = await asyncio.to_thread(room_files.attachments, selected_files)
+            for position, file in enumerate(selected_files):
+                db.add(
+                    RoomMessageFile(message_id=retry_message.id, file_id=file.id, position=position)
+                )
+            await db.flush()
+            retry_invocation_row = RoomInvocation(
+                id=str(uuid.uuid4()),
+                room_id=room_id,
+                room_message_id=retry_message.id,
+                agent_id=invocation.agent_id,
+                agent_name=invocation.agent_name,
+                position=0,
+                status="pending",
+                operator_id=operator_id,
+                created_at=_now(),
+            )
+            db.add(retry_invocation_row)
+            run_text = await _compose_room_run_text(
+                db, room, retry_message, retry_message.recipients
+            )
+            await db.commit()
+            return {
+                "room": room,
+                "message": retry_message,
+                "invocation": retry_invocation_row,
+                "run_text": run_text,
+                "shared_attachments": shared_attachments,
+            }
+
+        admitted = await retry_locked_transaction(_retry, db, "retry room invocation")
+
+    if "existing" in admitted:
+        return admitted["existing"]
     await _dispatch_invocations(
-        db, room, retry_message, [retry_invocation_row], operator_id, run_text, shared_attachments
+        db,
+        admitted["room"],
+        admitted["message"],
+        [admitted["invocation"]],
+        operator_id,
+        admitted["run_text"],
+        admitted["shared_attachments"],
     )
-    return await _serialize_message(db, retry_message)
+    return await _serialize_message(db, admitted["message"])
 
 
 async def list_messages(

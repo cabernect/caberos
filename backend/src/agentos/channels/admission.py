@@ -29,7 +29,7 @@ from typing import Any
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
-from ..db import async_session_factory
+from ..db import async_session_factory, retry_locked_transaction
 from ..models.channel_admission import ChannelAdmission
 from ..redaction import exception_text, redact_json_with_secrets, redact_with_secrets
 
@@ -174,18 +174,22 @@ async def _operator_notification(
     """Best-effort operator visibility for events without an admission row."""
     try:
         async with async_session_factory() as db:
-            await _write_operator_notification(
-                db,
-                notification_type=notification_type,
-                severity=severity,
-                title=title,
-                message=message,
-                event_id=event_id,
-                agent_id=agent_id,
-                entity_id=entity_id,
-                entity_type=entity_type,
-            )
-            await db.commit()
+
+            async def _notify() -> None:
+                await _write_operator_notification(
+                    db,
+                    notification_type=notification_type,
+                    severity=severity,
+                    title=title,
+                    message=message,
+                    event_id=event_id,
+                    agent_id=agent_id,
+                    entity_id=entity_id,
+                    entity_type=entity_type,
+                )
+                await db.commit()
+
+            await retry_locked_transaction(_notify, db, "channel operator notification")
     except Exception:
         log.exception("channel admission operator notification failed")
 
@@ -377,9 +381,17 @@ async def admit(
                         state="accepted",
                         payload_json=encoded_payload,
                     )
-                    db.add(row)
-                    try:
+
+                    async def _insert_admission() -> None:
+                        # Re-add inside the op — a lock rollback expunges the
+                        # pending row, and only the committed attempt persists.
+                        db.add(row)
                         await db.commit()
+
+                    try:
+                        await retry_locked_transaction(
+                            _insert_admission, db, "admit channel message"
+                        )
                     except IntegrityError:
                         await db.rollback()
                         outcome = (None, True)
@@ -499,33 +511,46 @@ async def claim_next(conversation_key: str) -> ChannelAdmission | None:
     owner = uuid.uuid4().hex
     lease_until = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
     async with async_session_factory() as db:
-        await _recover_expired_leases(db, conversation_key)
-        row = (
-            await db.execute(
-                select(ChannelAdmission)
-                .where(
-                    ChannelAdmission.conversation_key == conversation_key,
-                    or_(
-                        ChannelAdmission.state == "accepted",
-                        # A restarted run-linked row has its dead lease cleared.
-                        # That state proves delivery had not begun, so this lane
-                        # may finish the already-linked run before newer work.
-                        (ChannelAdmission.state == "run_linked")
-                        & ChannelAdmission.lease_owner.is_(None),
-                    ),
+
+        async def _claim() -> ChannelAdmission | None:
+            # The whole recover→select→lease→commit span re-runs on a lock
+            # retry — recovery is conditional UPDATEs and the claim select
+            # is deterministic, so only the committed attempt persists.
+            await _recover_expired_leases(db, conversation_key)
+            row = (
+                await db.execute(
+                    select(ChannelAdmission)
+                    .where(
+                        ChannelAdmission.conversation_key == conversation_key,
+                        or_(
+                            ChannelAdmission.state == "accepted",
+                            # A restarted run-linked row has its dead lease
+                            # cleared. That state proves delivery had not
+                            # begun, so this lane may finish the
+                            # already-linked run before newer work.
+                            (ChannelAdmission.state == "run_linked")
+                            & ChannelAdmission.lease_owner.is_(None),
+                        ),
+                    )
+                    .order_by(ChannelAdmission.created_at)
+                    .limit(1)
                 )
-                .order_by(ChannelAdmission.created_at)
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        if row is None:
-            # Lease recovery above may have renewed a live owner's lease even
-            # when no accepted row is claimable; that recovery must commit.
+            ).scalar_one_or_none()
+            if row is None:
+                # Lease recovery above may have renewed a live owner's lease
+                # even when no accepted row is claimable; that recovery must
+                # commit.
+                await db.commit()
+                return None
+            row.state = "processing"
+            row.lease_owner = owner
+            row.lease_expires_at = lease_until
             await db.commit()
+            return row
+
+        row = await retry_locked_transaction(_claim, db, "claim channel admission")
+        if row is None:
             return None
-        row.state = "processing"
-        row.lease_owner = owner
-        row.lease_expires_at = lease_until
         task = asyncio.current_task()
         if task is not None:
             _owner_tasks[owner] = task
@@ -535,7 +560,6 @@ async def claim_next(conversation_key: str) -> ChannelAdmission | None:
                     _owner_tasks.pop(owner_token, None)
 
             task.add_done_callback(_drop_owner)
-        await db.commit()
         return row
 
 
@@ -551,28 +575,33 @@ async def settle(
     """Owner-checked state transition. False means the lease was lost —
     the caller must not continue acting on this admission."""
     async with async_session_factory() as db:
-        result = await db.execute(
-            update(ChannelAdmission)
-            .where(
-                ChannelAdmission.id == admission_id,
-                ChannelAdmission.lease_owner == owner,
+
+        async def _settle() -> bool:
+            result = await db.execute(
+                update(ChannelAdmission)
+                .where(
+                    ChannelAdmission.id == admission_id,
+                    ChannelAdmission.lease_owner == owner,
+                )
+                .values(
+                    state=state,
+                    **({"run_id": run_id} if run_id else {}),
+                    **({"session_id": session_id} if session_id else {}),
+                    **({"error": (error or "")[:500]} if error else {}),
+                )
             )
-            .values(
-                state=state,
-                **({"run_id": run_id} if run_id else {}),
-                **({"session_id": session_id} if session_id else {}),
-                **({"error": (error or "")[:500]} if error else {}),
-            )
-        )
-        succeeded = result.rowcount == 1
-        if succeeded:
-            try:
-                await _write_terminal_admission_notification(db, admission_id, state)
-            except Exception:
-                # Terminal admission truth must not roll back because the
-                # operator-visible projection failed.
-                log.exception("channel admission terminal notification failed")
-        await db.commit()
+            succeeded = result.rowcount == 1
+            if succeeded:
+                try:
+                    await _write_terminal_admission_notification(db, admission_id, state)
+                except Exception:
+                    # Terminal admission truth must not roll back because the
+                    # operator-visible projection failed.
+                    log.exception("channel admission terminal notification failed")
+            await db.commit()
+            return succeeded
+
+        succeeded = await retry_locked_transaction(_settle, db, "settle admission")
     if succeeded:
         # Only retire liveness after the transition is durable. A failed
         # commit must not make a still-active worker look like a dead owner.
@@ -629,51 +658,66 @@ async def recover_interrupted() -> int:
       mark them ``uncertain`` and never blind-resend them.
     """
     async with async_session_factory() as db:
-        delivering_ids = list(
-            (
-                await db.execute(
-                    select(ChannelAdmission.id).where(ChannelAdmission.state == "delivering")
+
+        async def _recover() -> tuple[int, int]:
+            delivering_ids = list(
+                (
+                    await db.execute(
+                        select(ChannelAdmission.id).where(ChannelAdmission.state == "delivering")
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            uncertain = await db.execute(
+                update(ChannelAdmission)
+                .where(ChannelAdmission.state == "delivering")
+                .values(
+                    state="uncertain",
+                    error="interrupted during reply delivery",
+                    lease_owner=None,
                 )
             )
-            .scalars()
-            .all()
+            reset = await db.execute(
+                update(ChannelAdmission)
+                .where(ChannelAdmission.state == "processing")
+                .values(state="accepted", lease_owner=None, lease_expires_at=None)
+            )
+            linked = await db.execute(
+                update(ChannelAdmission)
+                .where(ChannelAdmission.state == "run_linked")
+                .values(lease_owner=None, lease_expires_at=None)
+            )
+            reset_count = (reset.rowcount or 0) + (linked.rowcount or 0)
+            uncertain_count = uncertain.rowcount or 0
+            count = reset_count + uncertain_count
+            for admission_id in delivering_ids:
+                try:
+                    # The aggregate restart summary says recovery happened;
+                    # the per-admission row is what lets the operator identify
+                    # which external reply must be checked manually.
+                    await _write_terminal_admission_notification(db, admission_id, "uncertain")
+                except Exception:
+                    log.exception("channel admission restart uncertainty notification failed")
+            if count:
+                try:
+                    await _write_restart_recovery_notification(
+                        db,
+                        uncertain_count=uncertain_count,
+                        reset_count=reset_count,
+                    )
+                except Exception:
+                    log.exception("channel admission recovery notification failed")
+            await db.commit()
+            return reset_count, uncertain_count
+
+        # The whole recovery re-runs on a lock retry — every write is a
+        # state-conditional UPDATE or a notification insert, both safe to
+        # re-apply after rollback.
+        reset_count, uncertain_count = await retry_locked_transaction(
+            _recover, db, "recover interrupted admissions"
         )
-        uncertain = await db.execute(
-            update(ChannelAdmission)
-            .where(ChannelAdmission.state == "delivering")
-            .values(state="uncertain", error="interrupted during reply delivery", lease_owner=None)
-        )
-        reset = await db.execute(
-            update(ChannelAdmission)
-            .where(ChannelAdmission.state == "processing")
-            .values(state="accepted", lease_owner=None, lease_expires_at=None)
-        )
-        linked = await db.execute(
-            update(ChannelAdmission)
-            .where(ChannelAdmission.state == "run_linked")
-            .values(lease_owner=None, lease_expires_at=None)
-        )
-        reset_count = (reset.rowcount or 0) + (linked.rowcount or 0)
-        uncertain_count = uncertain.rowcount or 0
         count = reset_count + uncertain_count
-        for admission_id in delivering_ids:
-            try:
-                # The aggregate restart summary says recovery happened; the
-                # per-admission row is what lets the operator identify which
-                # external reply must be checked manually.
-                await _write_terminal_admission_notification(db, admission_id, "uncertain")
-            except Exception:
-                log.exception("channel admission restart uncertainty notification failed")
-        if count:
-            try:
-                await _write_restart_recovery_notification(
-                    db,
-                    uncertain_count=uncertain_count,
-                    reset_count=reset_count,
-                )
-            except Exception:
-                log.exception("channel admission recovery notification failed")
-        await db.commit()
         if count:
             log.warning(
                 "channel admission recovery: %d reset/resumable, %d uncertain",
@@ -694,43 +738,50 @@ async def adopt_orphaned_links() -> int:
     """
     from ..models.run import Run
 
-    adopted = 0
     async with async_session_factory() as db:
-        rows = (
-            (
-                await db.execute(
-                    select(ChannelAdmission)
-                    .where(
-                        ChannelAdmission.state == "accepted",
-                        ChannelAdmission.run_id.is_(None),
+
+        async def _adopt() -> int:
+            adopted = 0
+            rows = (
+                (
+                    await db.execute(
+                        select(ChannelAdmission)
+                        .where(
+                            ChannelAdmission.state == "accepted",
+                            ChannelAdmission.run_id.is_(None),
+                        )
+                        .order_by(ChannelAdmission.created_at)
                     )
-                    .order_by(ChannelAdmission.created_at)
                 )
+                .scalars()
+                .all()
             )
-            .scalars()
-            .all()
-        )
-        for row in rows:
-            if not row.event_id:
-                continue
-            run = (
-                await db.execute(
-                    select(Run)
-                    .where(
-                        Run.event_id == row.event_id,
-                        Run.conversation_key == row.conversation_key,
-                        Run.agent_id == row.agent_id,
+            for row in rows:
+                if not row.event_id:
+                    continue
+                run = (
+                    await db.execute(
+                        select(Run)
+                        .where(
+                            Run.event_id == row.event_id,
+                            Run.conversation_key == row.conversation_key,
+                            Run.agent_id == row.agent_id,
+                        )
+                        .order_by(Run.started_at.desc())
+                        .limit(1)
                     )
-                    .order_by(Run.started_at.desc())
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            if run is None:
-                continue
-            row.run_id = run.id
-            row.session_id = run.session_id
-            adopted += 1
-        await db.commit()
+                ).scalar_one_or_none()
+                if run is None:
+                    continue
+                row.run_id = run.id
+                row.session_id = run.session_id
+                adopted += 1
+            await db.commit()
+            return adopted
+
+        # Re-selects and re-links inside the retry — rollback discards the
+        # prior attempt's row mutations, so the whole scan re-runs.
+        adopted = await retry_locked_transaction(_adopt, db, "adopt orphaned links")
     if adopted:
         log.warning("channel admission recovery adopted %d pre-link run(s)", adopted)
     return adopted
@@ -765,8 +816,15 @@ async def resume_expired_lease_lanes() -> int:
     recovered_keys: list[str] = []
     for key in keys:
         async with async_session_factory() as db:
-            recovered = await _recover_expired_leases(db, key)
-            await db.commit()
+
+            async def _maintain() -> int:
+                recovered = await _recover_expired_leases(db, key)
+                await db.commit()
+                return recovered
+
+            recovered = await retry_locked_transaction(
+                _maintain, db, "resume expired admission leases"
+            )
         if recovered:
             poke_drain(key, lambda key=key: drain_conversation(key))
             recovered_keys.append(key)
@@ -800,24 +858,35 @@ async def prune_tombstones() -> int:
     """Drop terminal admissions older than the replay-retention window."""
     cutoff = datetime.now(UTC) - timedelta(hours=TOMBSTONE_HOURS)
     async with async_session_factory() as db:
-        rows = (
-            (
-                await db.execute(
-                    select(ChannelAdmission).where(
-                        ChannelAdmission.state.in_(
-                            ["completed", "failed", "uncertain", "consumed_decision"]
-                        ),
-                        ChannelAdmission.updated_at < cutoff,
+
+        async def _prune() -> int:
+            rows = (
+                (
+                    await db.execute(
+                        select(ChannelAdmission).where(
+                            ChannelAdmission.state.in_(
+                                [
+                                    "completed",
+                                    "failed",
+                                    "uncertain",
+                                    "consumed_decision",
+                                ]
+                            ),
+                            ChannelAdmission.updated_at < cutoff,
+                        )
                     )
                 )
+                .scalars()
+                .all()
             )
-            .scalars()
-            .all()
-        )
-        for row in rows:
-            await db.delete(row)
-        await db.commit()
-        return len(rows)
+            for row in rows:
+                await db.delete(row)
+            await db.commit()
+            return len(rows)
+
+        # Re-selects inside the retry — rollback restores the rows the
+        # failed attempt deleted, so the prune scan re-runs cleanly.
+        return await retry_locked_transaction(_prune, db, "prune admission tombstones")
 
 
 # ---------------------------------------------------------------------------

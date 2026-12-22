@@ -18,6 +18,7 @@ from typing import Any
 from sqlalchemy import select
 
 from ... import scheduler as svc
+from ...db import retry_locked_transaction
 from ...models.schedule import Schedule, ScheduleMutation, ScheduleOccurrence
 from ..catalog import is_capability_granted
 
@@ -410,38 +411,47 @@ async def schedule_create(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]
         if prior is not None:
             return prior
 
-        sched = Schedule(
-            agent_id=agent_id,
-            name=proposal.get("name") or "Schedule",
-            enabled=bool(proposal.get("enabled", True)),
-        )
-        db.add(sched)
-        await db.flush()
-        rev = await svc.write_revision(db, sched, cfg, change_summary="created via conversation")
-        sched.next_fire_at = svc.next_fire(cfg["trigger"], svc._now()) if sched.enabled else None
-        result = {
-            "ok": True,
-            "schedule_id": sched.id,
-            "name": sched.name,
-            "enabled": sched.enabled,
-            "revision_number": rev.revision_number,
-            "next_fire_at": _iso(sched.next_fire_at),
-            "auto_approve": cfg.get("auto_approve") or [],
-            "schedules_url": SCHEDULES_URL,
-            "delivery": proposal.get("delivery"),
-        }
-        await _record_mutation(
-            db,
-            agent_id=agent_id,
-            op="create",
-            key=key,
-            payload_hash=proposal["payload_hash"],
-            schedule_id=sched.id,
-            result=result,
-            run_id=kwargs.get("run_id"),
-        )
-        await db.commit()
-    return result
+        async def _create() -> dict[str, Any]:
+            # Re-stage inside the retry — a lock rollback discards the
+            # pending schedule, revision and mutation rows.
+            sched = Schedule(
+                agent_id=agent_id,
+                name=proposal.get("name") or "Schedule",
+                enabled=bool(proposal.get("enabled", True)),
+            )
+            db.add(sched)
+            await db.flush()
+            rev = await svc.write_revision(
+                db, sched, cfg, change_summary="created via conversation"
+            )
+            sched.next_fire_at = (
+                svc.next_fire(cfg["trigger"], svc._now()) if sched.enabled else None
+            )
+            result = {
+                "ok": True,
+                "schedule_id": sched.id,
+                "name": sched.name,
+                "enabled": sched.enabled,
+                "revision_number": rev.revision_number,
+                "next_fire_at": _iso(sched.next_fire_at),
+                "auto_approve": cfg.get("auto_approve") or [],
+                "schedules_url": SCHEDULES_URL,
+                "delivery": proposal.get("delivery"),
+            }
+            await _record_mutation(
+                db,
+                agent_id=agent_id,
+                op="create",
+                key=key,
+                payload_hash=proposal["payload_hash"],
+                schedule_id=sched.id,
+                result=result,
+                run_id=kwargs.get("run_id"),
+            )
+            await db.commit()
+            return result
+
+        return await retry_locked_transaction(_create, db, "schedule_create")
 
 
 async def schedule_update(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -481,45 +491,58 @@ async def schedule_update(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]
                 "schedule changed since the proposal was made — call schedule_propose again",
                 current_revision=current,
             )
+        schedule_id = sched.id
 
-        rev = await svc.current_revision(db, sched)
-        old_cfg = svc._rev_config(rev) if rev else {}
-        if old_cfg != cfg:
-            rev = await svc.write_revision(db, sched, cfg, change_summary="edited via conversation")
-        sched.name = proposal.get("name") or sched.name
-        was_enabled = sched.enabled
-        sched.enabled = bool(proposal.get("enabled", was_enabled))
-        if not sched.enabled:
-            pass  # next_fire_at stays frozen — resume sweeps the gap
-        elif old_cfg.get("trigger") != cfg.get("trigger"):
-            sched.next_fire_at = svc.next_fire(cfg["trigger"], svc._now())
-        elif not was_enabled:
-            await svc._sweep_schedule(db, sched, svc._now())
-        await db.flush()
+        async def _update() -> dict[str, Any]:
+            # Re-fetch inside the retry — a lock rollback expires ORM state
+            # and discards the staged revision/mutation rows, so the whole
+            # mutation re-applies on the fresh row each attempt.
+            row = await db.get(Schedule, schedule_id, populate_existing=True)
+            if row is None:
+                return _err("schedule no longer exists")
 
-        result = {
-            "ok": True,
-            "schedule_id": sched.id,
-            "name": sched.name,
-            "enabled": sched.enabled,
-            "revision_number": rev.revision_number if rev else current,
-            "next_fire_at": _iso(sched.next_fire_at),
-            "missed_window": proposal.get("missed_window"),
-            "schedules_url": SCHEDULES_URL,
-            "delivery": proposal.get("delivery"),
-        }
-        await _record_mutation(
-            db,
-            agent_id=agent_id,
-            op="update",
-            key=key,
-            payload_hash=proposal["payload_hash"],
-            schedule_id=sched.id,
-            result=result,
-            run_id=kwargs.get("run_id"),
-        )
-        await db.commit()
-    return result
+            rev = await svc.current_revision(db, row)
+            old_cfg = svc._rev_config(rev) if rev else {}
+            if old_cfg != cfg:
+                rev = await svc.write_revision(
+                    db, row, cfg, change_summary="edited via conversation"
+                )
+            row.name = proposal.get("name") or row.name
+            was_enabled = row.enabled
+            row.enabled = bool(proposal.get("enabled", was_enabled))
+            if not row.enabled:
+                pass  # next_fire_at stays frozen — resume sweeps the gap
+            elif old_cfg.get("trigger") != cfg.get("trigger"):
+                row.next_fire_at = svc.next_fire(cfg["trigger"], svc._now())
+            elif not was_enabled:
+                await svc._sweep_schedule(db, row, svc._now())
+            await db.flush()
+
+            result = {
+                "ok": True,
+                "schedule_id": row.id,
+                "name": row.name,
+                "enabled": row.enabled,
+                "revision_number": rev.revision_number if rev else current,
+                "next_fire_at": _iso(row.next_fire_at),
+                "missed_window": proposal.get("missed_window"),
+                "schedules_url": SCHEDULES_URL,
+                "delivery": proposal.get("delivery"),
+            }
+            await _record_mutation(
+                db,
+                agent_id=agent_id,
+                op="update",
+                key=key,
+                payload_hash=proposal["payload_hash"],
+                schedule_id=row.id,
+                result=result,
+                run_id=kwargs.get("run_id"),
+            )
+            await db.commit()
+            return result
+
+        return await retry_locked_transaction(_update, db, "schedule_update")
 
 
 class _null_lock:

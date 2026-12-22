@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import session_activity
 from ..config_schema import AgentConfig
+from ..db import retry_locked_transaction
 from ..fts import fts5_match_query
 from ..models.session import Session
 from .recall import _is_postgres
@@ -513,25 +514,35 @@ async def close_session(
                         # that run's trace — the close has no run of its own.
                         run_id=frozen_run_ids[-1] if frozen_run_ids else None,
                     )
-                    session.summary = summary
-                if not _is_postgres():
-                    await db.execute(
-                        text("DELETE FROM session_summaries_fts WHERE session_id = :sid"),
-                        {"sid": session.id},
-                    )
-                    await db.execute(
-                        text(
-                            "INSERT INTO session_summaries_fts (session_id, agent_id, contact_id, summary) "
-                            "VALUES (:sid, :aid, :cid, :summary)"
-                        ),
-                        {
-                            "sid": session.id,
-                            "aid": session.agent_id,
-                            "cid": session.contact_id,
-                            "summary": summary,
-                        },
-                    )
-                await db.commit()
+
+                async def _persist_summary() -> None:
+                    # Re-fetch inside the retried op — a lock rollback
+                    # expires ORM state; the FTS upsert stays idempotent.
+                    s = await db.get(Session, session.id, populate_existing=True)
+                    if s is None:
+                        return
+                    if not _summary_reusable:
+                        s.summary = summary
+                    if not _is_postgres():
+                        await db.execute(
+                            text("DELETE FROM session_summaries_fts WHERE session_id = :sid"),
+                            {"sid": s.id},
+                        )
+                        await db.execute(
+                            text(
+                                "INSERT INTO session_summaries_fts (session_id, agent_id, contact_id, summary) "
+                                "VALUES (:sid, :aid, :cid, :summary)"
+                            ),
+                            {
+                                "sid": s.id,
+                                "aid": s.agent_id,
+                                "cid": s.contact_id,
+                                "summary": summary,
+                            },
+                        )
+                    await db.commit()
+
+                await retry_locked_transaction(_persist_summary, db, "session close summary")
 
                 from .auto_extract import auto_extract_memory
 
@@ -587,26 +598,31 @@ async def close_session(
                     await db.rollback()
                 except Exception:
                     pass
+                exc_name = type(exc).__name__
                 try:
-                    fresh = await db.get(Session, close_sid, populate_existing=True)
-                    if fresh is not None:
-                        fresh.learning_receipt = json.dumps(
-                            {"status": "failed", "stage": learn_stage}
-                        )
-                        fresh.close_retry_state = json.dumps(
-                            {
-                                "attempts": attempts,
-                                "next_retry_at": next_at.isoformat() if next_at else None,
-                                "exhausted": exhausted,
-                                "last_error": {
-                                    "stage": learn_stage,
-                                    "error": type(exc).__name__,
-                                },
-                                "activity_token": eff["activity_token"],
-                                "generation": eff["generation"],
-                            }
-                        )
-                        await db.commit()
+
+                    async def _record_failure() -> None:
+                        fresh = await db.get(Session, close_sid, populate_existing=True)
+                        if fresh is not None:
+                            fresh.learning_receipt = json.dumps(
+                                {"status": "failed", "stage": learn_stage}
+                            )
+                            fresh.close_retry_state = json.dumps(
+                                {
+                                    "attempts": attempts,
+                                    "next_retry_at": next_at.isoformat() if next_at else None,
+                                    "exhausted": exhausted,
+                                    "last_error": {
+                                        "stage": learn_stage,
+                                        "error": exc_name,
+                                    },
+                                    "activity_token": eff["activity_token"],
+                                    "generation": eff["generation"],
+                                }
+                            )
+                            await db.commit()
+
+                    await retry_locked_transaction(_record_failure, db, "session close retry state")
                 except Exception:
                     await db.rollback()
                 session_activity.broadcast_close(close_sid, close_aid, "failed")
@@ -618,29 +634,39 @@ async def close_session(
 
         # Final conditional close — refuse if the session gained activity or
         # an in-flight run appeared while the model calls ran.
-        updated = await db.execute(
-            update(Session)
-            .where(
-                Session.id == session.id,
-                Session.agent_id == session.agent_id,
-                Session.contact_id == contact_id,
-                Session.closed.is_(False),
-                cast(Session.last_activity_at, String) == last_activity_token,
-                ~select(Run.id)
+        async def _close_commit() -> int:
+            # Re-fetch inside the retried op — a lock rollback expires ORM
+            # state; the CAS re-evaluates against fresh rows each attempt.
+            s = await db.get(Session, session.id, populate_existing=True)
+            if s is None:
+                return 0
+            result = await db.execute(
+                update(Session)
                 .where(
-                    Run.session_id == session.id,
-                    Run.is_test.is_(False),
-                    Run.status.not_in(TERMINAL_RUN_STATUSES),
+                    Session.id == s.id,
+                    Session.agent_id == s.agent_id,
+                    Session.contact_id == s.contact_id,
+                    Session.closed.is_(False),
+                    cast(Session.last_activity_at, String) == last_activity_token,
+                    ~select(Run.id)
+                    .where(
+                        Run.session_id == s.id,
+                        Run.is_test.is_(False),
+                        Run.status.not_in(TERMINAL_RUN_STATUSES),
+                    )
+                    .exists(),
                 )
-                .exists(),
+                .values(closed=True, status="closed")
             )
-            .values(closed=True, status="closed")
-        )
-        # The close settled — clear any persisted retry schedule. On a CAS
-        # miss the refresh below restores whatever the winning writer left.
-        session.close_retry_state = None
-        await db.commit()
-        if updated.rowcount == 0:
+            # The close settled — clear any persisted retry schedule. On a
+            # CAS miss the refresh below restores whatever the winning
+            # writer left.
+            s.close_retry_state = None
+            await db.commit()
+            return result.rowcount or 0
+
+        rowcount = await retry_locked_transaction(_close_commit, db, "session close commit")
+        if rowcount == 0:
             await db.refresh(session)
             return
 
@@ -649,10 +675,16 @@ async def close_session(
         # "no changes" instead of "not recorded". Legacy closed sessions
         # keep NULL (their close predates receipts).
         if session.learning_receipt is None:
-            session.learning_receipt = json.dumps(
-                {"status": "completed", "saved": 0, "core_updated": False, "empty": True}
-            )
-            await db.commit()
+
+            async def _receipt() -> None:
+                s = await db.get(Session, session.id, populate_existing=True)
+                if s is not None and s.learning_receipt is None:
+                    s.learning_receipt = json.dumps(
+                        {"status": "completed", "saved": 0, "core_updated": False, "empty": True}
+                    )
+                    await db.commit()
+
+            await retry_locked_transaction(_receipt, db, "session close receipt")
 
         try:
             from ..browser.registry import browser_registry
@@ -671,8 +703,16 @@ async def close_session(
         try:
             from ..skills.reconcile import snapshot_agent_local_drift
 
-            await snapshot_agent_local_drift(db, session.agent_id)
-            await db.commit()
+            async def _snapshot_drift() -> None:
+                # Re-fetch inside the retried op — a lock rollback expires
+                # ORM state (this also heals `session` for the reflection
+                # pass below via the identity map).
+                s = await db.get(Session, session.id, populate_existing=True)
+                if s is not None:
+                    await snapshot_agent_local_drift(db, s.agent_id)
+                    await db.commit()
+
+            await retry_locked_transaction(_snapshot_drift, db, "skill drift snapshot")
         except Exception as exc:
             import logging
 

@@ -668,12 +668,17 @@ async def _persist_capture(
 async def enforce_retention() -> None:
     """Public inspection-time retention — its own short transaction so aged
     bodies don't survive merely because no new model call has run."""
-    from ..db import async_session_factory
+    from ..db import async_session_factory, retry_locked_transaction
 
     async with _write_lock:
         async with async_session_factory() as owned:
-            await _enforce_retention(owned)
-            await owned.commit()
+
+            async def _enforce() -> None:
+                # Conditional UPDATEs only — safe to re-run after rollback.
+                await _enforce_retention(owned)
+                await owned.commit()
+
+            await retry_locked_transaction(_enforce, owned, "capture retention")
 
 
 async def _enforce_retention(session: Any) -> None:
@@ -759,14 +764,25 @@ async def capture_dispatch(
         meta = {"surface": surface, "scope": scope, "reason": reason}
         log.warning("context capture projection failed")
     try:
-        from ..db import async_session_factory
+        from ..db import async_session_factory, retry_locked_transaction
 
         async with _write_lock:
             async with async_session_factory() as session:
-                await _persist_capture(
-                    session, capture_id, payload_text, payload_bytes, state, meta
-                )
-                await session.commit()
+
+                async def _save() -> None:
+                    # Re-inserts the capture row + retention UPDATEs — a
+                    # rollback discards them, so the whole persist re-runs.
+                    await _persist_capture(
+                        session,
+                        capture_id,
+                        payload_text,
+                        payload_bytes,
+                        state,
+                        meta,
+                    )
+                    await session.commit()
+
+                await retry_locked_transaction(_save, session, "save context capture")
     except Exception:
         state, reason = "failed", "save_failed"
         log.warning("context capture save failed")

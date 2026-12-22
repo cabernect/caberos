@@ -545,8 +545,12 @@ async def lifespan(app: FastAPI):
     from .skills.reconcile import reconcile_skills
 
     async with async_session_factory() as db:
-        await retry_locked_transaction(lambda: reconcile_skills(db), db, "startup_reconcile_skills")
-        await db.commit()
+
+        async def _reconcile_skills() -> None:
+            await reconcile_skills(db)
+            await db.commit()
+
+        await retry_locked_transaction(_reconcile_skills, db, "startup_reconcile_skills")
 
     # Clean up expired auth sessions from previous runs
     from .auth import cleanup_expired_sessions

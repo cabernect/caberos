@@ -153,8 +153,16 @@ async def _persist_fetched_source(url: str, title: str, text: str, kwargs: dict[
         async with db_lock:
             await _write()
     else:
-        await _write()
-        await db.commit()
+
+        async def _persist() -> None:
+            # _write re-checks the dedup select, so a lock retry can't
+            # double-insert the WebSource row.
+            await _write()
+            await db.commit()
+
+        from ...db import retry_locked_transaction
+
+        await retry_locked_transaction(_persist, db, "record web source")
 
 
 async def _web_search_html(query: str, max_results: int) -> dict[str, Any]:

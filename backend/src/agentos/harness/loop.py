@@ -834,9 +834,17 @@ class Harness:
             status="running",
             trigger="compaction",
         )
-        _db.add(compact_run)
-        await _db.flush()
-        await _db.commit()
+        from ..db import retry_locked_transaction
+
+        async def _persist_run() -> None:
+            # The Run row has a client-side uuid default, so re-adding the
+            # same instance after a lock rollback is safe — only the
+            # committed attempt persists.
+            _db.add(compact_run)
+            await _db.flush()
+            await _db.commit()
+
+        await retry_locked_transaction(_persist_run, _db, "mint compaction run")
         ctx.compaction_runs.append(compact_run)
         return compact_run.id
 
@@ -893,27 +901,45 @@ class Harness:
             from datetime import UTC, datetime
 
             _cdb = getattr(ctx.syscall_handler, "db", None)
-            for _cr in ctx.compaction_runs:
-                _cr.status = "failed" if cr.error else "completed"
-                _cr.completed_at = datetime.now(UTC)
-            # W5.9 — the compaction summary call counts against the parent
-            # run's budget (budget_run_id), so list projections group it
-            # there. Record its own spend on the compaction Run row so its
-            # trace still shows a real cost. Fresh session: the run's
-            # session snapshot predates the ledger commits.
-            try:
-                from ..db import async_session_factory
+            # Snapshot ids/statuses up front — a lock rollback expires ORM
+            # state, so the retried op re-fetches each row by PK.
+            _final_status = {
+                cr.id: ("failed" if cr.error else "completed") for cr in ctx.compaction_runs
+            }
+            _completed_at = datetime.now(UTC)
 
-                async with async_session_factory() as _ldb:
-                    for _cr in ctx.compaction_runs:
-                        _spend = await run_budget.settled_run_spend(_ldb, _cr.id)
-                        if _spend.calls:
-                            _cr.cost = _spend.known
-            except Exception:
-                logger.debug("compaction run cost write failed", exc_info=True)
+            async def _finalize() -> None:
+                from ..models.run import Run as _Run
+
+                for rid, st in _final_status.items():
+                    cr = await _cdb.get(_Run, rid, populate_existing=True)
+                    if cr is not None:
+                        cr.status = st
+                        cr.completed_at = _completed_at
+                # W5.9 — the compaction summary call counts against the
+                # parent run's budget (budget_run_id), so list projections
+                # group it there. Record its own spend on the compaction Run
+                # row so its trace still shows a real cost. Fresh session:
+                # the run's session snapshot predates the ledger commits.
+                try:
+                    from ..db import async_session_factory
+
+                    async with async_session_factory() as _ldb:
+                        for rid in _final_status:
+                            _spend = await run_budget.settled_run_spend(_ldb, rid)
+                            if _spend.calls:
+                                cr = await _cdb.get(_Run, rid)
+                                if cr is not None:
+                                    cr.cost = _spend.known
+                except Exception:
+                    logger.debug("compaction run cost write failed", exc_info=True)
+                await _cdb.commit()
+
             ctx.compaction_runs.clear()
             if _cdb is not None:
-                await _cdb.commit()
+                from ..db import retry_locked_transaction
+
+                await retry_locked_transaction(_finalize, _cdb, "compaction run finalize")
         # The result always renders the summary exactly once + originals
         ctx.history = ctx.history[:1] + list(cr.messages)
         if cr.error:

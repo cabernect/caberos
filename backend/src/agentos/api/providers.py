@@ -9,7 +9,7 @@ import json
 import logging
 import uuid
 from datetime import UTC
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, SecretStr
@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..agent_service import get_active_config, save_agent
 from ..auth import require_operator
-from ..db import get_db
+from ..db import get_db, retry_locked_transaction
 from ..harness.litellm_adapter import LiteLLMAdapter
 from ..models.agent import Agent
 from ..models.operator import Operator, OperatorAuditLog
@@ -126,20 +126,26 @@ async def test_search_provider(
     if provider.type not in SEARCH_PROVIDER_TYPES:
         raise HTTPException(status_code=422, detail="This provider has no search test adapter.")
     result = await search_provider(provider, "CaberOS connection test", 1)
-    db.add(
-        OperatorAuditLog(
-            operator_id=operator.id,
-            action="provider.search_test",
-            target=json.dumps(
-                {
-                    "provider_id": provider.id,
-                    "ok": "error" not in result,
-                    "service_usage": result.get("service_usage"),
-                }
-            ),
+
+    async def _audit() -> None:
+        # The network call already returned — this op is DB-only. Re-add the
+        # audit row inside the retry since a lock rollback discards it.
+        db.add(
+            OperatorAuditLog(
+                operator_id=operator.id,
+                action="provider.search_test",
+                target=json.dumps(
+                    {
+                        "provider_id": provider.id,
+                        "ok": "error" not in result,
+                        "service_usage": result.get("service_usage"),
+                    }
+                ),
+            )
         )
-    )
-    await db.commit()
+        await db.commit()
+
+    await retry_locked_transaction(_audit, db, "provider search test audit")
     return {
         "ok": "error" not in result,
         "error": result.get("error"),
@@ -217,19 +223,28 @@ async def create_provider(
                 raise HTTPException(status_code=422, detail=str(error)) from None
     credentials = {k: v for k, v in (data.credentials or {}).items() if v}
     api_key = data.api_key.get_secret_value().strip() if data.api_key else ""
-    provider = Provider(
-        id=str(uuid.uuid4()),
-        name=data.name,
-        type=data.type,
-        encrypted_key=encrypt(api_key) if api_key else None,
-        encrypted_credentials=encrypt(json.dumps(credentials)) if credentials else None,
-        base_url=base_url,
-        org_id=data.org_id,
-        extra_params=json.dumps(extra_params),
-    )
-    db.add(provider)
-    db.add(OperatorAuditLog(operator_id=operator.id, action="provider.create", target=provider.id))
-    await db.commit()
+    provider_id = str(uuid.uuid4())
+
+    async def _create() -> Provider:
+        # Re-stage inside the retry — a lock rollback discards pending rows.
+        created = Provider(
+            id=provider_id,
+            name=data.name,
+            type=data.type,
+            encrypted_key=encrypt(api_key) if api_key else None,
+            encrypted_credentials=(encrypt(json.dumps(credentials)) if credentials else None),
+            base_url=base_url,
+            org_id=data.org_id,
+            extra_params=json.dumps(extra_params),
+        )
+        db.add(created)
+        db.add(
+            OperatorAuditLog(operator_id=operator.id, action="provider.create", target=created.id)
+        )
+        await db.commit()
+        return created
+
+    provider = await retry_locked_transaction(_create, db, "create provider")
     await db.refresh(provider)
     from ..providers.model_catalog import schedule_provider_refresh
 
@@ -263,68 +278,79 @@ async def update_provider(
     if provider is None:
         raise HTTPException(status_code=404, detail="Provider not found")
 
-    self_hosted_config = None
-    if provider.type in SERVICE_PROVIDER_TYPES:
-        if (
-            data.org_id is not None
-            or data.credentials is not None
-            or (
-                provider.type != SELF_HOSTED
-                and (data.base_url is not None or data.extra_params is not None)
-            )
-        ):
-            raise HTTPException(
-                status_code=422,
-                detail="Cloud search connections accept name and key changes only.",
-            )
-        if provider.type == SELF_HOSTED:
-            new_url = data.base_url if data.base_url is not None else provider.base_url
-            changed_url = new_url != provider.base_url
-            options = (
-                data.extra_params
-                if data.extra_params is not None
-                else ({} if changed_url else json.loads(provider.extra_params or "{}"))
-            )
-            try:
-                self_hosted_config = validate_self_hosted(new_url, options)
-            except ValueError as error:
-                raise HTTPException(status_code=422, detail=str(error)) from None
     api_key = data.api_key.get_secret_value().strip() if data.api_key else ""
     if data.remove_api_key and api_key:
         raise HTTPException(status_code=422, detail="Replace or remove the key, not both.")
-    if data.name is not None:
-        provider.name = data.name
-    if data.remove_api_key:
-        provider.encrypted_key = None
-    elif api_key:
-        provider.encrypted_key = encrypt(api_key)
-    if data.base_url is not None:
-        provider.base_url = data.base_url
-    if data.org_id is not None:
-        provider.org_id = data.org_id
-    if data.extra_params is not None:
-        provider.extra_params = json.dumps(data.extra_params)
-    if self_hosted_config is not None:
-        provider.base_url, options = self_hosted_config
-        provider.extra_params = json.dumps(options)
-    if data.credentials is not None:
-        # Per-key merge — blank edit fields keep the stored value, an
-        # explicit "" deletes the key, absent keys are untouched.
-        creds: dict[str, str] = {}
-        if provider.encrypted_credentials:
-            try:
-                creds = json.loads(decrypt(provider.encrypted_credentials))
-            except Exception:
-                creds = {}
-        for k, v in data.credentials.items():
-            if v:
-                creds[k] = v
-            else:
-                creds.pop(k, None)
-        provider.encrypted_credentials = encrypt(json.dumps(creds)) if creds else None
 
-    db.add(OperatorAuditLog(operator_id=operator.id, action="provider.update", target=provider.id))
-    await db.commit()
+    async def _update() -> Provider:
+        # Re-fetch inside the retry — a lock rollback expires ORM state and
+        # discards the mutations, so fetch + validate + write all re-apply.
+        row = await db.get(Provider, provider_id, populate_existing=True)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Provider not found")
+
+        self_hosted_config = None
+        if row.type in SERVICE_PROVIDER_TYPES:
+            if (
+                data.org_id is not None
+                or data.credentials is not None
+                or (
+                    row.type != SELF_HOSTED
+                    and (data.base_url is not None or data.extra_params is not None)
+                )
+            ):
+                raise HTTPException(
+                    status_code=422,
+                    detail="Cloud search connections accept name and key changes only.",
+                )
+            if row.type == SELF_HOSTED:
+                new_url = data.base_url if data.base_url is not None else row.base_url
+                changed_url = new_url != row.base_url
+                options = (
+                    data.extra_params
+                    if data.extra_params is not None
+                    else ({} if changed_url else json.loads(row.extra_params or "{}"))
+                )
+                try:
+                    self_hosted_config = validate_self_hosted(new_url, options)
+                except ValueError as error:
+                    raise HTTPException(status_code=422, detail=str(error)) from None
+        if data.name is not None:
+            row.name = data.name
+        if data.remove_api_key:
+            row.encrypted_key = None
+        elif api_key:
+            row.encrypted_key = encrypt(api_key)
+        if data.base_url is not None:
+            row.base_url = data.base_url
+        if data.org_id is not None:
+            row.org_id = data.org_id
+        if data.extra_params is not None:
+            row.extra_params = json.dumps(data.extra_params)
+        if self_hosted_config is not None:
+            row.base_url, options = self_hosted_config
+            row.extra_params = json.dumps(options)
+        if data.credentials is not None:
+            # Per-key merge — blank edit fields keep the stored value, an
+            # explicit "" deletes the key, absent keys are untouched.
+            creds: dict[str, str] = {}
+            if row.encrypted_credentials:
+                try:
+                    creds = json.loads(decrypt(row.encrypted_credentials))
+                except Exception:
+                    creds = {}
+            for k, v in data.credentials.items():
+                if v:
+                    creds[k] = v
+                else:
+                    creds.pop(k, None)
+            row.encrypted_credentials = encrypt(json.dumps(creds)) if creds else None
+
+        db.add(OperatorAuditLog(operator_id=operator.id, action="provider.update", target=row.id))
+        await db.commit()
+        return row
+
+    provider = await retry_locked_transaction(_update, db, "update provider")
     await db.refresh(provider)
     from ..providers.model_catalog import schedule_provider_refresh
 
@@ -356,8 +382,14 @@ async def delete_provider(
             await save_agent(db, config)
             affected_agents.append(agent.id)
 
-    await db.delete(provider)
-    await db.commit()
+    async def _delete() -> None:
+        # Re-fetch inside the retry — a lock rollback expires ORM state.
+        row = await db.get(Provider, provider_id, populate_existing=True)
+        if row is not None:
+            await db.delete(row)
+        await db.commit()
+
+    await retry_locked_transaction(_delete, db, "delete provider")
     return {"status": "deleted", "affected_agents": affected_agents}
 
 
@@ -593,7 +625,10 @@ async def set_model_metadata(
     result = await db.execute(select(Provider).where(Provider.id == provider_id))
     if result.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Provider not found")
-    try:
+
+    async def _save() -> Any:
+        # update_override re-runs its stored-offering read + merge inside
+        # the op, so a lock rollback re-stages the upsert cleanly.
         offering = await update_override(
             db,
             provider_id,
@@ -603,9 +638,13 @@ async def set_model_metadata(
             catalog_model_id=body.catalog_model_id,
             clear_catalog_mapping=body.clear_catalog_mapping,
         )
+        await db.commit()
+        return offering
+
+    try:
+        offering = await retry_locked_transaction(_save, db, "set model metadata")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    await db.commit()
     resolved = json.loads(offering.resolved_json or "{}")
     return {"resolved": resolved, "revision": offering.revision}
 
@@ -663,16 +702,24 @@ async def validate_model(
     except Exception as error:
         log.exception("Provider model validation failed for provider %s", provider.id)
         error_type, guidance = classify_provider_error(str(error))
-        await create_notification(
-            db,
-            notification_type=f"provider_{error_type}",
-            severity="error",
-            title=f"Provider {error_type.replace('_', ' ')}: {provider.name}",
-            message=guidance,
-            action_path="/settings",
-            entity_id=provider.id,
-        )
-        await db.commit()
+        # Scalars captured before the network call — the provider row may be
+        # expired by a lock rollback inside the op.
+        provider_name = provider.name
+        provider_pk = provider.id
+
+        async def _notify() -> None:
+            await create_notification(
+                db,
+                notification_type=f"provider_{error_type}",
+                severity="error",
+                title=f"Provider {error_type.replace('_', ' ')}: {provider_name}",
+                message=guidance,
+                action_path="/settings",
+                entity_id=provider_pk,
+            )
+            await db.commit()
+
+        await retry_locked_transaction(_notify, db, "provider validation notification")
         return {"valid": False, "error": guidance, "probed_model": model_name}
 
 
@@ -693,12 +740,22 @@ async def add_custom_model(
     if provider is None:
         raise HTTPException(status_code=404, detail="Provider not found")
 
-    models = json.loads(provider.custom_models) if provider.custom_models else []
     name = body.model_name.strip()
-    if name and name not in models:
-        models.append(name)
-        provider.custom_models = json.dumps(models)
-        await db.commit()
+
+    async def _save() -> list:
+        # Re-fetch + re-merge inside the retry — a lock rollback expires ORM
+        # state and discards the pending custom_models write.
+        row = await db.get(Provider, provider_id, populate_existing=True)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        models = json.loads(row.custom_models) if row.custom_models else []
+        if name and name not in models:
+            models.append(name)
+            row.custom_models = json.dumps(models)
+            await db.commit()
+        return models
+
+    models = await retry_locked_transaction(_save, db, "add custom model")
     return {"custom_models": models}
 
 
@@ -717,9 +774,18 @@ async def remove_custom_model(
     if provider is None:
         raise HTTPException(status_code=404, detail="Provider not found")
 
-    models = json.loads(provider.custom_models) if provider.custom_models else []
-    if model_name in models:
-        models.remove(model_name)
-        provider.custom_models = json.dumps(models)
-        await db.commit()
+    async def _save() -> list:
+        # Re-fetch + re-merge inside the retry — a lock rollback expires ORM
+        # state and discards the pending custom_models write.
+        row = await db.get(Provider, provider_id, populate_existing=True)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        models = json.loads(row.custom_models) if row.custom_models else []
+        if model_name in models:
+            models.remove(model_name)
+            row.custom_models = json.dumps(models)
+            await db.commit()
+        return models
+
+    models = await retry_locked_transaction(_save, db, "remove custom model")
     return {"custom_models": models}

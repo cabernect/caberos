@@ -17,7 +17,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .db import get_db
+from .db import get_db, retry_locked_transaction
 from .models.operator import Operator, OperatorAuditLog
 from .models.operator_session import OperatorSession  # noqa: F401
 from .models.operator_session import (
@@ -119,9 +119,17 @@ async def get_operator_from_session(
     if last_seen is not None and last_seen.tzinfo is None:
         last_seen = last_seen.replace(tzinfo=UTC)
     if last_seen is None or (datetime.now(UTC) - last_seen).total_seconds() > 60:
+
+        async def _touch() -> None:
+            # Re-fetch inside the retried op — a lock rollback expires ORM
+            # state, and session attributes must not be read post-rollback.
+            fresh = await db.get(OperatorSession, session.id, populate_existing=True)
+            if fresh is not None:
+                fresh.last_seen_at = datetime.now(UTC)
+                await db.commit()
+
         try:
-            session.last_seen_at = datetime.now(UTC)
-            await db.commit()
+            await retry_locked_transaction(_touch, db, "session last_seen")
         except OperationalError:
             await db.rollback()
 
@@ -139,27 +147,35 @@ async def require_operator(request: Request, db: AsyncSession = Depends(get_db))
 
 async def _create_session(db: AsyncSession, operator_id: str, token: str) -> None:
     """Persist a new session token hash."""
-    session = OperatorSession(
-        id=str(uuid.uuid4()),
-        token_hash=_hash_token(token),
-        operator_id=operator_id,
-        expires_at=datetime.now(UTC) + timedelta(seconds=SESSION_MAX_AGE),
-        last_seen_at=datetime.now(UTC),
-    )
-    db.add(session)
-    await db.commit()
+
+    async def _op() -> None:
+        session = OperatorSession(
+            id=str(uuid.uuid4()),
+            token_hash=_hash_token(token),
+            operator_id=operator_id,
+            expires_at=datetime.now(UTC) + timedelta(seconds=SESSION_MAX_AGE),
+            last_seen_at=datetime.now(UTC),
+        )
+        db.add(session)
+        await db.commit()
+
+    await retry_locked_transaction(_op, db, "create operator session")
 
 
 async def _delete_session(db: AsyncSession, token: str) -> None:
     """Delete a session by token."""
     token_hash = _hash_token(token)
-    result = await db.execute(
-        select(OperatorSession).where(OperatorSession.token_hash == token_hash)
-    )
-    session = result.scalar_one_or_none()
-    if session:
-        await db.delete(session)
-        await db.commit()
+
+    async def _op() -> None:
+        result = await db.execute(
+            select(OperatorSession).where(OperatorSession.token_hash == token_hash)
+        )
+        session = result.scalar_one_or_none()
+        if session:
+            await db.delete(session)
+            await db.commit()
+
+    await retry_locked_transaction(_op, db, "delete operator session")
 
 
 @router.post("/login")
@@ -223,18 +239,28 @@ async def change_password(
     if not verify_password(data.old_password, operator.password_hash):
         raise HTTPException(status_code=400, detail="Current password is incorrect")
 
-    operator.password_hash = hash_password(data.new_password)
-    operator.must_change_password = False
+    new_hash = hash_password(data.new_password)
+    operator_id = operator.id
 
-    # Audit log
-    audit = OperatorAuditLog(
-        id=str(uuid.uuid4()),
-        operator_id=operator.id,
-        action="change_password",
-        target=operator.id,
-    )
-    db.add(audit)
-    await db.commit()
+    async def _op() -> None:
+        # Re-fetch inside the retried op — a lock rollback expires ORM state.
+        target = await db.get(Operator, operator_id, populate_existing=True)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Operator not found")
+        target.password_hash = new_hash
+        target.must_change_password = False
+
+        # Audit log
+        audit = OperatorAuditLog(
+            id=str(uuid.uuid4()),
+            operator_id=operator_id,
+            action="change_password",
+            target=operator_id,
+        )
+        db.add(audit)
+        await db.commit()
+
+    await retry_locked_transaction(_op, db, "change password")
     return {"status": "password_changed"}
 
 
@@ -256,22 +282,32 @@ async def setup_credentials(
     if new_username:
         if len(new_username) > 64 or not all(ch.isalnum() or ch in "._-" for ch in new_username):
             raise HTTPException(status_code=400, detail="Invalid username")
-        operator.username = new_username
     if len(data.new_password) < 8:
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
-    operator.password_hash = hash_password(data.new_password)
-    operator.must_change_password = False
-    db.add(
-        OperatorAuditLog(
-            id=str(uuid.uuid4()),
-            operator_id=operator.id,
-            action="setup_credentials",
-            target=operator.id,
+    new_hash = hash_password(data.new_password)
+    operator_id = operator.id
+
+    async def _op() -> OperatorOut:
+        target = await db.get(Operator, operator_id, populate_existing=True)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Operator not found")
+        if new_username:
+            target.username = new_username
+        target.password_hash = new_hash
+        target.must_change_password = False
+        db.add(
+            OperatorAuditLog(
+                id=str(uuid.uuid4()),
+                operator_id=operator_id,
+                action="setup_credentials",
+                target=operator_id,
+            )
         )
-    )
-    await db.commit()
-    return OperatorOut(
-        id=operator.id,
-        username=operator.username,
-        must_change_password=operator.must_change_password,
-    )
+        await db.commit()
+        return OperatorOut(
+            id=target.id,
+            username=target.username,
+            must_change_password=target.must_change_password,
+        )
+
+    return await retry_locked_transaction(_op, db, "setup credentials")

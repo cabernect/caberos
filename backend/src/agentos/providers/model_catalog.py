@@ -862,8 +862,10 @@ async def _refresh_provider(provider_id: str, session_factory: Any, lock: asynci
             snapshot = get_catalog_snapshot()
             snap_sha = snapshot.status().get("revision")
             now = datetime.now(UTC)
-            stored = {
-                r.model_id: r
+            # Scalar snapshot of stored rows — a lock retry rolls back and
+            # expires ORM state, so the op below can't reuse these objects.
+            stored_info = {
+                r.model_id: (r.catalog_mapping_explicit, r.discovery_state)
                 for r in (
                     await db.execute(
                         select(ModelCatalogOffering).where(
@@ -874,54 +876,60 @@ async def _refresh_provider(provider_id: str, session_factory: Any, lock: asynci
                 .scalars()
                 .all()
             }
-            if models is not None:
-                seen = {m["id"]: m for m in models}
-                for model_id, observed in seen.items():
-                    identity = catalog_identity(
-                        provider["type"], model_id, provider.get("base_url")
-                    )
-                    explicit_mapping = (
-                        stored[model_id].catalog_mapping_explicit if model_id in stored else False
-                    )
-                    await _upsert(
-                        db,
-                        provider_id,
-                        model_id,
-                        observed={k: v for k, v in observed.items() if v is not None},
-                        discovery_state="available",
-                        discovered_at=now,
-                        catalog_ids=None if explicit_mapping else identity,
-                        catalog_explicit=None if explicit_mapping else False,
-                        fingerprint=fingerprint,
-                        snapshot_sha=snap_sha,
-                        clear_error=True,
-                    )
-                if state == "available":
-                    # Complete listing only: unseen existing rows became
-                    # unavailable. Partial/malformed pages leave them be.
-                    for model_id, row in stored.items():
-                        if model_id not in seen and row.discovery_state == "available":
+
+            async def _persist() -> None:
+                if models is not None:
+                    seen = {m["id"]: m for m in models}
+                    for model_id, observed in seen.items():
+                        identity = catalog_identity(
+                            provider["type"], model_id, provider.get("base_url")
+                        )
+                        explicit_mapping = (
+                            stored_info[model_id][0] if model_id in stored_info else False
+                        )
+                        await _upsert(
+                            db,
+                            provider_id,
+                            model_id,
+                            observed={k: v for k, v in observed.items() if v is not None},
+                            discovery_state="available",
+                            discovered_at=now,
+                            catalog_ids=None if explicit_mapping else identity,
+                            catalog_explicit=None if explicit_mapping else False,
+                            fingerprint=fingerprint,
+                            snapshot_sha=snap_sha,
+                            clear_error=True,
+                        )
+                    if state == "available":
+                        # Complete listing only: unseen existing rows became
+                        # unavailable. Partial/malformed pages leave them be.
+                        for model_id, (_, row_state) in stored_info.items():
+                            if model_id not in seen and row_state == "available":
+                                await _upsert(
+                                    db,
+                                    provider_id,
+                                    model_id,
+                                    discovery_state="unavailable",
+                                    fingerprint=fingerprint,
+                                )
+                else:
+                    # Failure: prior availability becomes unknown; known
+                    # observations and last-confirmed date stay put.
+                    for model_id, (_, row_state) in stored_info.items():
+                        if row_state in ("available", "unavailable"):
                             await _upsert(
                                 db,
                                 provider_id,
                                 model_id,
-                                discovery_state="unavailable",
+                                discovery_state="unknown",
+                                discovery_error=error,
                                 fingerprint=fingerprint,
                             )
-            else:
-                # Failure: prior availability becomes unknown; known
-                # observations and last-confirmed date stay put.
-                for row in stored.values():
-                    if row.discovery_state in ("available", "unavailable"):
-                        await _upsert(
-                            db,
-                            provider_id,
-                            row.model_id,
-                            discovery_state="unknown",
-                            discovery_error=error,
-                            fingerprint=fingerprint,
-                        )
-            await db.commit()
+                await db.commit()
+
+            from ..db import retry_locked_transaction
+
+            await retry_locked_transaction(_persist, db, "persist model catalog")
 
 
 def schedule_provider_refresh(provider_id: str, session_factory: Any = None) -> None:

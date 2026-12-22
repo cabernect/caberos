@@ -81,30 +81,42 @@ def _bounded_view(rows, summary, coverage_known):
 
 
 async def _finish(db, activity_id, run_id, *, outcome, error, revision_ids, started):
+    from .db import retry_locked_transaction
+
     await db.rollback()
     activity = await db.get(SkillReflection, activity_id)
     run = await db.get(Run, run_id)
     if activity is None or run is None:
         return None
-    totals = (
-        await db.execute(
-            select(
-                func.coalesce(func.sum(ModelCall.tokens_in), 0),
-                func.coalesce(func.sum(ModelCall.tokens_out), 0),
-                func.coalesce(func.sum(ModelCall.cost), 0.0),
-            ).where(ModelCall.run_id == run_id)
-        )
-    ).one()
-    now = datetime.now(UTC)
-    activity.outcome, activity.error = outcome, error
-    activity.completed_at = now
-    activity._revision_ids = json.dumps(revision_ids)
-    run.status = "completed" if outcome in ("changed", "no_change") else "failed"
-    run.completed_at, run.error = now, error
-    run.tokens_in, run.tokens_out, run.cost = totals
-    run.latency_ms = int((time.monotonic() - started) * 1000)
-    await db.commit()
-    return activity
+
+    async def _commit_finish():
+        # Re-fetch inside the retry — a lock rollback expires ORM state and
+        # discards the mutations below, so the whole span re-applies.
+        a = await db.get(SkillReflection, activity_id, populate_existing=True)
+        r = await db.get(Run, run_id, populate_existing=True)
+        if a is None or r is None:
+            return None
+        totals = (
+            await db.execute(
+                select(
+                    func.coalesce(func.sum(ModelCall.tokens_in), 0),
+                    func.coalesce(func.sum(ModelCall.tokens_out), 0),
+                    func.coalesce(func.sum(ModelCall.cost), 0.0),
+                ).where(ModelCall.run_id == run_id)
+            )
+        ).one()
+        now = datetime.now(UTC)
+        a.outcome, a.error = outcome, error
+        a.completed_at = now
+        a._revision_ids = json.dumps(revision_ids)
+        r.status = "completed" if outcome in ("changed", "no_change") else "failed"
+        r.completed_at, r.error = now, error
+        r.tokens_in, r.tokens_out, r.cost = totals
+        r.latency_ms = int((time.monotonic() - started) * 1000)
+        await db.commit()
+        return a
+
+    return await retry_locked_transaction(_commit_finish, db, "reflection finish")
 
 
 async def reflect_session(db, agent_config, session, contact_id, source_run_ids):
@@ -182,33 +194,37 @@ async def reflect_session(db, agent_config, session, contact_id, source_run_ids)
         "message_ids": [row.id for row in rows],
     }
     run_id, activity_id = str(uuid.uuid4()), str(uuid.uuid4())
-    db.add(
-        Run(
-            id=run_id,
-            session_id=session_id,
-            agent_id=agent_id,
-            contact_id=contact_id,
-            trigger="reflection",
-            status="running",
-            is_test=False,
-        )
+    run_row = Run(
+        id=run_id,
+        session_id=session_id,
+        agent_id=agent_id,
+        contact_id=contact_id,
+        trigger="reflection",
+        status="running",
+        is_test=False,
     )
-    await db.flush()
-    db.add(
-        SkillReflection(
-            id=activity_id,
-            run_id=run_id,
-            session_id=session_id,
-            agent_id=agent_id,
-            contact_id=contact_id,
-            source_fingerprint=fingerprint,
-            _source_run_ids=json.dumps(frozen_scope["run_ids"]),
-            _source_message_ids=json.dumps(frozen_scope["message_ids"]),
-            outcome="running",
-        )
+    activity_row = SkillReflection(
+        id=activity_id,
+        run_id=run_id,
+        session_id=session_id,
+        agent_id=agent_id,
+        contact_id=contact_id,
+        source_fingerprint=fingerprint,
+        _source_run_ids=json.dumps(frozen_scope["run_ids"]),
+        _source_message_ids=json.dumps(frozen_scope["message_ids"]),
+        outcome="running",
     )
-    try:
+
+    async def _claim() -> None:
+        db.add(run_row)
+        db.add(activity_row)
+        await db.flush()
         await db.commit()
+
+    try:
+        from .db import retry_locked_transaction
+
+        await retry_locked_transaction(_claim, db, "claim reflection")
     except IntegrityError:
         await db.rollback()
         return None
@@ -265,18 +281,24 @@ async def reflect_session(db, agent_config, session, contact_id, source_run_ids)
         pins = skill_pins(resolved)
         if evolve.scope == "agent-local":
             pins["evolve"] = "live:" + procedure["content_hash"]
-        await capture_execution_manifest(
-            db,
-            run_id=run_id,
-            agent_id=agent_id,
-            agent_config=run_config,
-            skill_revision_ids=pins,
-        )
         message = json.dumps(
             {"evidence": view, "evolve_procedure": procedure["body"]}, ensure_ascii=False
         )
-        db.add(Message(run_id=run_id, role="user", content=message, seq=0))
-        await db.commit()
+
+        from .db import retry_locked_transaction
+
+        async def _persist_inputs() -> None:
+            await capture_execution_manifest(
+                db,
+                run_id=run_id,
+                agent_id=agent_id,
+                agent_config=run_config,
+                skill_revision_ids=pins,
+            )
+            db.add(Message(run_id=run_id, role="user", content=message, seq=0))
+            await db.commit()
+
+        await retry_locked_transaction(_persist_inputs, db, "reflection inputs")
         adapter = await ProviderRegistry(db).for_model(run_config.model.provider_id)
         handler = SyscallHandler(
             db,
@@ -292,6 +314,8 @@ async def reflect_session(db, agent_config, session, contact_id, source_run_ids)
 
         async def persist_event(event_type, payload):
             nonlocal seq
+            from .db import retry_locked_transaction
+
             if event_type != "tool_call" or payload.get("status") not in {
                 "complete",
                 "denied",
@@ -300,18 +324,28 @@ async def reflect_session(db, agent_config, session, contact_id, source_run_ids)
                 "interrupted",
             }:
                 return None
-            row = Message(
-                id=str(uuid.uuid4()),
-                run_id=run_id,
-                role="tool_call",
-                content=json.dumps(payload),
-                seq=seq,
-            )
-            seq += 1
-            db.add(row)
-            await db.commit()
-            return {"tool_message_id": row.id}
+            content = json.dumps(payload)
+            msg_seq = seq
 
+            async def _persist_call() -> str:
+                msg = Message(
+                    id=str(uuid.uuid4()),
+                    run_id=run_id,
+                    role="tool_call",
+                    content=content,
+                    seq=msg_seq,
+                )
+                db.add(msg)
+                await db.commit()
+                return msg.id
+
+            seq += 1
+            msg_id = await retry_locked_transaction(_persist_call, db, "reflection tool call")
+            return {"tool_message_id": msg_id}
+
+        # Release the write transaction before the harness's model calls —
+        # no provider awaits while a write lock is held (B31). Any staged
+        # writes were committed by _persist_inputs above.
         await db.commit()
         result = await Harness(adapter).run(
             run_config,
@@ -325,8 +359,14 @@ async def reflect_session(db, agent_config, session, contact_id, source_run_ids)
             event_emitter=persist_event,
             system_prompt_override=REFLECTION_SYSTEM_PROMPT,
         )
-        db.add(Message(run_id=run_id, role="assistant", content=result.final_answer or "", seq=seq))
-        await db.commit()
+        final_content = result.final_answer or ""
+        from .db import retry_locked_transaction
+
+        async def _persist_final() -> None:
+            db.add(Message(run_id=run_id, role="assistant", content=final_content, seq=seq))
+            await db.commit()
+
+        await retry_locked_transaction(_persist_final, db, "reflection final message")
         if result.status != "completed" or not result.final_answer.strip():
             error = result.error or result.status or "empty final output"
         else:
