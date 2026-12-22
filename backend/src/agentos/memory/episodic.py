@@ -431,6 +431,16 @@ async def close_session(
         if active is not None:
             return
 
+        # W7/D10: session close revokes desktop ownership held under it —
+        # run-terminal releases normally beat this path; this is the
+        # belt-and-braces sweep for ownership whose run never reported.
+        try:
+            from ..desktop.registry import desktop_registry
+
+            await desktop_registry.release_for_session(session.id)
+        except Exception:
+            pass
+
         # Bounded retry policy — enforced here so the sweeper and run-start
         # lazy closes share one schedule and neither can bypass the other's
         # backoff. `force` (operator retry) re-arms the policy.

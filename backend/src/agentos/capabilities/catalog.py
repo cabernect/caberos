@@ -39,8 +39,19 @@ CHANNEL_FILE_CAPABILITY_NAMES = ("channel_send_file",)
 # provision other agents — or even discover/propose for them — merely by
 # having the legacy omitted-as-all grant.
 AGENT_BUILDER_CAPABILITY_NAMES = ("agent_discover", "agent_propose", "agent_create")
+# v0.2.10 W7/D10: desktop control is opt-in only — the legacy all-tools
+# grant, a skill assignment or an upgrade must never silently enable it.
+COMPUTER_CAPABILITY_NAMES = (
+    "computer_apps",
+    "computer_observe",
+    "computer_act",
+    "computer_release",
+)
 _OPT_IN_CAPABILITY_NAMES = frozenset(
-    SCHEDULE_CAPABILITY_NAMES + CHANNEL_FILE_CAPABILITY_NAMES + AGENT_BUILDER_CAPABILITY_NAMES
+    SCHEDULE_CAPABILITY_NAMES
+    + CHANNEL_FILE_CAPABILITY_NAMES
+    + AGENT_BUILDER_CAPABILITY_NAMES
+    + COMPUTER_CAPABILITY_NAMES
 )
 
 

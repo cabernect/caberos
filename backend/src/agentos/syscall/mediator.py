@@ -62,6 +62,17 @@ _SCHEDULE_DENIED_TRIGGERS = frozenset({"schedule", "heartbeat", "reflection"})
 # Channel/scheduled/delegated runs are denied outright below.
 _AGENT_CREATION_CAPS = frozenset({"agent_create"})
 
+# v0.2.10 W7/D10: desktop control is user-originated runs only — scheduled,
+# heartbeat, reflection and delegated sub-agent runs can never hold desktop
+# ownership (unattended desktop scheduling is a non-goal). Channel runs
+# are user messages and stay eligible.
+_DESKTOP_CAPS = frozenset({"computer_apps", "computer_observe", "computer_act", "computer_release"})
+
+# Desktop actions that always require an approval prompt in Standard mode —
+# a bare grant flag cannot silently enable unattended GUI control. YOLO
+# still bypasses per existing policy; the grant itself remains required.
+_DESKTOP_APPROVAL_CAPS = frozenset({"computer_act"})
+
 
 class _SessionWriteLock:
     """asyncio.Lock wrapper that also bounds the session's write transaction.
@@ -266,6 +277,21 @@ class SyscallHandler:
                 gate_reason="creation_scope_guard",
             )
 
+        # W7/D10: desktop tools require a user-originated run — no
+        # scheduled, heartbeat, reflection or delegated desktop control.
+        if call.name in _DESKTOP_CAPS and (is_sub_agent or trigger in _SCHEDULE_DENIED_TRIGGERS):
+            await _arrive(False)
+            return await self._deny(
+                run_id,
+                call,
+                agent_config,
+                "desktop control requires an operator conversation, "
+                "not a scheduled, heartbeat, reflection or delegated run",
+                start,
+                sub_agent_id,
+                gate_reason="desktop_scope_guard",
+            )
+
         # 2b. Tool binding (W5) — resolved once at admission, before any
         # approval wait, so the approved destination is the one executed.
         # An unconfigured model-backed tool fails here rather than
@@ -327,6 +353,15 @@ class SyscallHandler:
         # grant flag cannot weaken it, and the bypasses below never apply.
         force_operator_review = call.name in _AGENT_CREATION_CAPS
         if force_operator_review:
+            needs_approval = True
+        # W7/D10: GUI actions prompt in Standard mode even when the grant
+        # flag is unset — computer_act always, computer_apps only for
+        # activation (listing apps stays read-only).
+        if call.name in _DESKTOP_APPROVAL_CAPS or (
+            call.name == "computer_apps"
+            and isinstance(call.args, dict)
+            and call.args.get("action") == "activate"
+        ):
             needs_approval = True
         # W3.8: policy provenance recorded on the audit row — which gate
         # path authorized or denied this call. None = no gate applied.
@@ -640,10 +675,28 @@ class SyscallHandler:
             extra_kwargs["trigger"] = trigger
             extra_kwargs["schedule_context"] = getattr(self, "_schedule_context", None)
 
+        # Desktop tools (W7): run-bound ownership scope + observation
+        # context. The registry enforces single-owner control; refs are
+        # scoped to the run that observed them.
+        if call.name.startswith("computer_"):
+            from ..desktop.registry import desktop_registry
+
+            extra_kwargs["desktop_registry"] = desktop_registry
+            extra_kwargs["agent_id"] = agent_config.id
+            extra_kwargs["run_id"] = run_id
+            extra_kwargs["session_id"] = getattr(session, "id", None)
+            extra_kwargs["trigger"] = trigger
+
         if call.name in ("capabilities_search", "capabilities_load"):
             extra_kwargs["capability_catalog"] = capability_catalog
 
-        if call.name in ("read_file", "doc_search", "doc_inspect", "browser_observe"):
+        if call.name in (
+            "read_file",
+            "doc_search",
+            "doc_inspect",
+            "browser_observe",
+            "computer_observe",
+        ):
             extra_kwargs["supports_vision"] = self.supports_vision
 
         # Bound tools: the operator-approved destination is the admission-time

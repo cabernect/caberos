@@ -680,6 +680,12 @@ async def lifespan(app: FastAPI):
 
     await browser_registry.shutdown_all()
 
+    # W7: desktop ownership is in-memory — release it and stop the native
+    # helper so no held input or orphaned process survives gateway exit.
+    from .desktop.registry import desktop_registry
+
+    await desktop_registry.shutdown_all()
+
     # Shutdown: disconnect all MCP servers
     await mcp_registry.disconnect_all()
 
