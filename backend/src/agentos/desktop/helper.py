@@ -38,6 +38,9 @@ from .errors import (
 log = logging.getLogger("agentos.desktop.helper")
 
 _REQUEST_TIMEOUT_S = 30.0
+# Screenshot responses are single JSON lines carrying base64 PNGs — far
+# beyond asyncio's default 64 KiB stream limit.
+_STREAM_LIMIT = 64 * 1024 * 1024
 
 
 def _candidate_paths() -> list[Path]:
@@ -117,6 +120,8 @@ class HelperAdapter:
                 )
             except OSError as e:
                 raise DesktopError(UNAVAILABLE, f"could not start desktop helper: {e}") from e
+            if self._proc.stdout is not None:
+                self._proc.stdout._limit = _STREAM_LIMIT
             self._dead = False
             self._reader_task = asyncio.create_task(self._read_loop())
             try:
