@@ -70,6 +70,25 @@ class DesktopObservation:
     elements: list[DesktopElement]
     truncated: bool = False
     text: str = ""  # bounded serialized tree for the model
+    window_frame: DesktopWindow | None = None
+
+
+@dataclass
+class DesktopScreenshot:
+    """Transient pixels and their exact global desktop-point bounds."""
+
+    png: bytes = field(repr=False)
+    width: int
+    height: int
+    bounds: dict[str, float]
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "width": self.width,
+            "height": self.height,
+            "bounds": dict(self.bounds),
+            "coordinate_space": "screenshot",
+        }
 
 
 # Action verbs the adapter understands. Element actions resolve ``path``;
@@ -105,8 +124,8 @@ class DesktopAdapter(Protocol):
         """Bounded accessibility tree for one app/window."""
         ...
 
-    async def screenshot(self, *, window_id: int | None) -> tuple[bytes, int, int]:
-        """PNG bytes + pixel size for a window (or main display)."""
+    async def screenshot(self, *, window_id: int | None) -> DesktopScreenshot:
+        """In-memory PNG, pixel dimensions, and desktop-point bounds."""
         ...
 
     async def act(
@@ -118,6 +137,7 @@ class DesktopAdapter(Protocol):
         y: float | None,
         window_id: int | None,
         action: dict[str, Any],
+        expected_window: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Perform one validated action; returns a small result dict."""
         ...

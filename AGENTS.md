@@ -200,6 +200,27 @@ The trace Messages tab also projects session-close summary/extraction receipts a
 ### Scheduler
 `Schedule`/`ScheduleRevision`/`ScheduleOccurrence` — persisted `next_fire_at` is truth; restart recovery is a DB read + missed-run sweep (`skip`/`run_once`/`catch_up`, capped 25). Triggers: once/interval/cron (croniter) with IANA timezone; DST handled (nonexistent → first valid instant, ambiguous → once). Overlap: skip/queue/cancel_previous/allow_parallel. Failure: `no_retry`/`bounded_retry` (retries = new occurrences via `retry_of`). Heartbeat is a facade over a managed schedule row — old `/api/scheduler/heartbeat*` endpoints unchanged; managed rows reject edit/delete.
 
+### Computer-Use Development (W7)
+
+The standalone Rust helper lives in
+`frontend/src-tauri/src/bin/caberos-desktop-helper/`; the Python backend
+spawns it without Tauri. Protocol 2 is required: rebuild with
+`cargo build --bin caberos-desktop-helper` after native edits, then restart
+the backend. Screenshots carry pixel dimensions plus desktop-point bounds;
+explicit screenshot coordinates are mapped inside the registry, never by
+assuming Retina is always 2x. Input is bound to the observed window.
+Recognized browser input additionally requires an accessible document URL;
+configure `CABEROS_PROTECTED_WEB_ORIGINS` for nondefault dashboard origins.
+This can refuse browsers with incomplete AX identity. Background input and
+live-video control are not implemented. See `docs/plans/v0.2.10/contracts.md`
+and the EN/VI `guides/computer-use` docs.
+macOS TCC gotcha: cargo rebuilds re-unsign the dev helper and stale TCC
+state makes capture **hang**, not error. Always build via
+`scripts/build-desktop-helper.sh` (signs with a stable identity, installs
+to `~/Library/Application Support/CaberOS/bin/`; the backend prefers that
+copy). Never approve a TCC prompt for the raw `target/debug` binary. See
+`docs/plans/v0.2.10/test_result/2026-12-22-w7-hardening.md`.
+
 ### Browser automation
 Managed Chrome-for-Testing (explicit first-use install consent), CDP sessions, headless/visible modes, domain-scoped opt-in persistent profiles, domain leash, approval-gated actions, takeover requests, download staging. Browser sessions are scoped to the conversation session with agent ownership checks (sessionless runs fall back to run scope); idle headless sessions reap after `browser_idle_timeout_seconds` (default 8h; `AGENTOS_BROWSER_IDLE_TIMEOUT_SECONDS` or Settings → Browser). Stop preserves the conversation browser; explicit browser close, successful conversation close, and gateway shutdown clean it up. To continue page state across runs use observe/act; browser_open navigates, even on reuse. Registry allocation/profile locking and per-browser operation locks prevent duplicate launches and concurrent page-state races. `web_fetch` stays the non-interactive path.
 

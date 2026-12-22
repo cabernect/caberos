@@ -15,14 +15,18 @@ target fails stale instead of acting on the wrong element.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import itertools
+import json
 import logging
+import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from .adapter import DesktopAdapter, DesktopApp, DesktopObservation
+from .adapter import DesktopAdapter, DesktopApp, DesktopObservation, DesktopScreenshot
 from .errors import (
+    INVALID_TARGET,
     OWNERSHIP_CONFLICT,
     STALE_REFERENCE,
     UNAVAILABLE,
@@ -59,6 +63,9 @@ class _Observation:
     elements: dict[str, _Element]
     text: str
     truncated: bool
+    window_context: dict[str, Any] = field(default_factory=dict)
+    screenshot: dict[str, Any] | None = None
+    image_digest: str = ""
     created_at: float = field(default_factory=time.monotonic)
 
 
@@ -77,6 +84,7 @@ class DesktopRegistry:
         self._observations: dict[str, _Observation] = {}
         self._obs_counter = itertools.count(1)
         self._op_lock = asyncio.Lock()
+        self._last_action_state: dict[str, tuple[str, int]] = {}
 
     # -- adapter resolution --------------------------------------------------
 
@@ -168,6 +176,7 @@ class DesktopRegistry:
                 log.exception("desktop adapter shutdown failed")
 
     def _drop_observations(self, run_id: str) -> None:
+        self._last_action_state.pop(run_id, None)
         for obs_id, obs in list(self._observations.items()):
             if obs.run_id == run_id:
                 del self._observations[obs_id]
@@ -203,6 +212,16 @@ class DesktopRegistry:
             },
             text=obs.text[:MAX_TEXT_CHARS],
             truncated=obs.truncated,
+            window_context=(
+                {
+                    k: v
+                    for k, v in asdict(obs.window_frame).items()
+                    if k not in ("window_id", "on_screen")
+                }
+                | {"pid": obs.app_pid}
+                if obs.window_frame
+                else {}
+            ),
         )
         self._observations[stored.obs_id] = stored
         return stored
@@ -257,8 +276,11 @@ class DesktopRegistry:
         window_id: int | None = None,
         max_depth: int = 8,
         max_elements: int = MAX_ELEMENTS,
+        require_owner: bool = False,
     ) -> tuple[_Observation, DesktopObservation]:
         async with self._op_lock:
+            if require_owner and self.owner_run_id() != run_id:
+                raise DesktopError(UNAVAILABLE, "desktop ownership ended; follow-up read cancelled")
             self._require_owner(run_id, agent_id).session_id = session_id
             adapter = self._get_adapter()
             raw = await adapter.observe(
@@ -270,12 +292,27 @@ class DesktopRegistry:
             stored = self._store_observation(run_id, raw)
             return stored, raw
 
-    async def screenshot(self, run_id: str, *, window_id: int | None) -> tuple[bytes, int, int]:
+    async def screenshot(
+        self, run_id: str, *, window_id: int | None, observation_id: str | None = None
+    ) -> DesktopScreenshot:
         """Owner-scoped capture; callers decide model delivery."""
         async with self._op_lock:
             if self._owner is None or self._owner.run_id != run_id:
                 raise DesktopError(UNAVAILABLE, "desktop control is not held by this run")
-            return await self._get_adapter().screenshot(window_id=window_id)
+            shot = await self._get_adapter().screenshot(window_id=window_id)
+            if observation_id is not None:
+                obs = self._get_observation(run_id, observation_id)
+                if window_id is not None and (
+                    window_id != obs.window_id
+                    or any(shot.bounds[k] != obs.window_context.get(k) for k in shot.bounds)
+                ):
+                    raise DesktopError(STALE_REFERENCE, "window moved during capture — re-observe")
+                obs.screenshot = shot.metadata()
+                obs.image_digest = hashlib.sha256(shot.png).hexdigest()
+            return shot
+
+    def observation_window(self, run_id: str, obs_id: str) -> int:
+        return self._get_observation(run_id, obs_id).window_id
 
     async def act(
         self,
@@ -293,23 +330,79 @@ class DesktopRegistry:
                 raise DesktopError(UNAVAILABLE, "desktop control is not held by this run")
             obs = self._get_observation(run_id, obs_id)
             adapter = self._get_adapter()
-            results: list[dict[str, Any]] = []
+            signature = hashlib.sha256(
+                json.dumps(
+                    [
+                        obs.window_id,
+                        obs.window_context,
+                        obs.text,
+                        obs.image_digest,
+                        [[e.role, e.title, e.value, e.fingerprint] for e in obs.elements.values()],
+                    ],
+                    sort_keys=True,
+                ).encode()
+            ).hexdigest()
+            previous, attempts = self._last_action_state.get(run_id, ("", 0))
+            attempts = attempts if previous == signature else 0
+            if attempts >= 3:
+                raise DesktopError(
+                    "no_observed_change",
+                    "three action batches saw the same state; stop clicking, explain the "
+                    "blocker and ask the operator. A fresh screenshot or more complete "
+                    "accessibility observation may show a real change; do not loop or "
+                    "switch to terminal input to bypass this.",
+                )
+            # Validate the complete batch before delivering its first input.
+            prepared = []
             for item in actions:
-                element = None
-                if item.get("element") is not None:
-                    element = self._resolve_element(obs, item["element"])
+                if item.get("window_id", obs.window_id) != obs.window_id:
+                    raise DesktopError(
+                        INVALID_TARGET, "actions cannot override the observed window"
+                    )
+                element = (
+                    self._resolve_element(obs, item["element"])
+                    if item.get("element") is not None
+                    else None
+                )
+                x, y = item.get("x"), item.get("y")
+                if x is not None or y is not None:
+                    if not all(type(v) in (int, float) and math.isfinite(v) for v in (x, y)):
+                        raise DesktopError(INVALID_TARGET, "coordinates must be finite numbers")
+                    space = item.get("coordinate_space", "display")
+                    if space == "screenshot":
+                        shot = obs.screenshot
+                        if not shot or not (0 <= x < shot["width"] and 0 <= y < shot["height"]):
+                            raise DesktopError(
+                                INVALID_TARGET, "point requires this observation's screenshot"
+                            )
+                        b = shot["bounds"]
+                        x = b["x"] + x * b["width"] / shot["width"]
+                        y = b["y"] + y * b["height"] / shot["height"]
+                    elif space != "display":
+                        raise DesktopError(INVALID_TARGET, "unknown coordinate space")
+                prepared.append((item, element, x, y))
+            results: list[dict[str, Any]] = []
+            self._last_action_state[run_id] = (signature, attempts + 1)
+            # Even a partial batch can change the UI. Never replay refs from
+            # this window after input; a follow-up read mints new refs.
+            for key, old in list(self._observations.items()):
+                if old.run_id == run_id and old.window_id == obs.window_id:
+                    del self._observations[key]
+            for item, element, x, y in prepared:
                 result = await adapter.act(
                     element_path=element.path if element else None,
                     fingerprint=element.fingerprint if element else None,
-                    x=item.get("x"),
-                    y=item.get("y"),
-                    window_id=item.get("window_id", obs.window_id),
+                    x=x,
+                    y=y,
+                    window_id=obs.window_id,
+                    expected_window=obs.window_context,
                     action={
                         "type": item["type"],
                         **{
                             k: v
                             for k, v in item.items()
-                            if k not in ("element", "x", "y", "window_id", "type")
+                            if k
+                            not in ("element", "x", "y", "window_id", "type", "coordinate_space")
                         },
                     },
                 )

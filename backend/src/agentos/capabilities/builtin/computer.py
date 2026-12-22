@@ -31,6 +31,11 @@ _ACTION_ITEM = {
         },
         "x": {"type": "number", "description": "Display x coordinate"},
         "y": {"type": "number", "description": "Display y coordinate"},
+        "coordinate_space": {
+            "type": "string",
+            "enum": ["display", "screenshot"],
+            "description": "display: global desktop points (default); screenshot: pixels from this observation's image, mapped automatically",
+        },
         "text": {"type": "string", "description": "Text for set_text"},
         "keys": {
             "type": "array",
@@ -136,7 +141,7 @@ def register() -> None:
         CapabilityDef(
             name="computer_act",
             kind="tool",
-            effects=frozenset({"desktop_control"}),
+            effects=frozenset({"desktop_control", "read"}),
             egress=False,
             require_approval=True,
             description=(
@@ -148,7 +153,10 @@ def register() -> None:
                 "element covers the target. Stale or foreign refs are "
                 "rejected — re-observe instead of guessing. Actions on "
                 "CaberOS's own windows are refused. Requires approval by "
-                "default and desktop ownership."
+                "default and desktop ownership. Set observe_after={} (or "
+                "{screenshot:true}) to get a fresh observation in this same "
+                "call, avoiding another model round trip. This also needs "
+                "computer_observe permission. Input uses the shared cursor/focus."
             ),
             parameters_schema={
                 "type": "object",
@@ -161,6 +169,17 @@ def register() -> None:
                         "type": "array",
                         "items": _ACTION_ITEM,
                         "description": "Ordered actions, max 10 per call",
+                    },
+                    "observe_after": {
+                        "type": "object",
+                        "description": "Read back the SAME window after input; returned state is evidence, not automatic success",
+                        "properties": {
+                            "screenshot": {"type": "boolean"},
+                            "max_depth": {"type": "integer", "minimum": 1, "maximum": 12},
+                            "max_elements": {"type": "integer", "minimum": 1, "maximum": 500},
+                            "settle_ms": {"type": "integer", "minimum": 0, "maximum": 1000},
+                        },
+                        "additionalProperties": False,
                     },
                 },
                 "required": ["observation_id", "actions"],

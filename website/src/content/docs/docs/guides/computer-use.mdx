@@ -1,0 +1,92 @@
+---
+title: Computer Use (v0.2.10 Development)
+description: Accessibility-first macOS control, transient screenshots, target safety, and current limitations.
+sidebar:
+  order: 10
+---
+
+Computer use is in development for v0.2.10, not part of the v0.2.9 release.
+The tools control the GUI on the **backend host**. The dev web UI works with
+a native macOS backend and the desktop helper; a cloud/container backend
+without a supported GUI cannot control the computer viewing the web page.
+
+## Enable And Test
+
+Explicitly grant the agent `computer_apps`, `computer_observe`, `computer_act`
+and `computer_release`. A skill, YOLO mode or omitted legacy capability list
+does not grant desktop access. Standard mode prompts for actions; YOLO skips
+those prompts, not the grants.
+
+In development, build `caberos-desktop-helper` in `frontend/src-tauri` with
+`cargo build --bin caberos-desktop-helper`, then restart the backend.
+`CABEROS_DESKTOP_HELPER_PATH` can select a particular binary. Helper protocol
+2 is required; an older binary is refused rather than silently losing
+target validation. macOS Accessibility and Screen Recording permissions
+must be granted to the responsible development process/app.
+
+Start with a scratch document, not sensitive messages or settings.
+Coordinate actions share your real cursor; keyboard actions share focus.
+Do not operate the target window during a short action group. The ownership
+indicator identifies the controlling agent and offers Stop.
+
+## Observation And Verification
+
+`computer_observe` returns accessibility elements, observation-scoped refs
+and optional pixels. Accessibility is not direct browser DOM access.
+For web tasks, prefer the managed browser when its session can access the
+site; it does not automatically share your normal browser's login.
+
+AX frames and default action coordinates are global desktop **points**.
+Screenshots use image **pixels**. With `coordinate_space: "screenshot"`,
+the runtime converts pixels using that observation's image bounds, including
+Retina scaling and window offset. A moved/resized/retitled window requires
+a fresh observation. Points cannot target a different or obscured window.
+Keyboard input is refused if another app/window has focus. Application roots,
+inexact window matches and ambiguous matches are refused instead of being
+assigned an unrelated auxiliary window.
+
+If capture fails, `screenshot_error` explains why and the accessibility refs
+remain usable (unless the target itself became stale). A granted Screen
+Recording preflight is not proof that every window can be captured. The
+runtime does not silently widen a window request to a full-screen capture.
+
+`computer_act` optionally accepts `observe_after: {}` or
+`observe_after: { screenshot: true }`. It returns fresh state for the same
+window without another model round trip. Both the action and observation
+grants are required. `settle_ms` allows a bounded 0–1000ms wait (default
+150ms); loading may require a later observation. Delivered input remains
+`unverified`: the model must check whether the intended task succeeded.
+
+Three action batches from identical observed states cause a
+`no_observed_change` refusal. This is a recovery heuristic, not proof that
+the app did nothing. Incomplete accessibility data may need an image or
+more detailed observation. The agent should explain the blocker and ask
+for help instead of silently clicking or bypassing the refusal with shell
+input.
+An input batch invalidates older observations for that window, including
+after partial failure. Its optional follow-up read cannot reacquire ownership
+after Stop/release.
+
+## Privacy And Protected UI
+
+Desktop screenshots stay in memory and may be sent to the configured
+model provider. They are not saved as workspace images; local audit and
+model-request captures omit their image payloads. Provider-side handling
+is subject to that provider's policies.
+
+The native CaberOS app is protected. Browser-hosted dashboards are checked
+using the window title and document URL for recognized browsers. Default
+protected origins cover localhost/loopback dev ports 5173 and 8081 and
+Tauri's local origins. For other dashboard addresses, set the helper's
+`CABEROS_PROTECTED_WEB_ORIGINS` environment variable to a comma-separated
+list of full origins, then restart the backend/helper. Origins contain
+scheme, host and port, for example `https://caber.example.com`.
+
+Browser input is refused when document identity is missing or the bounded
+identity scan is incomplete. This can restrict browsers/apps with weak
+accessibility support. These desktop checks do not sandbox separately
+granted shell tools, nor grant permission to operate other apps' consent UIs.
+
+Background input, a separate agent cursor, DOM access to existing personal
+browser sessions and continuous-video/realtime control are not implemented.
+Overall speed still depends heavily on model response latency.

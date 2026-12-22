@@ -9,6 +9,7 @@ observe and act, and protected CaberOS windows.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from .adapter import (
@@ -16,6 +17,7 @@ from .adapter import (
     DesktopApp,
     DesktopElement,
     DesktopObservation,
+    DesktopScreenshot,
     DesktopWindow,
 )
 from .errors import (
@@ -42,6 +44,7 @@ class FixtureAdapter:
         self._closed = False
         # Test hooks: mutate an element after observe to simulate staleness.
         self.mutate_on_next_act: bool = False
+        self.screenshot_size = (1, 1)
 
     # -- test scripting helpers -------------------------------------------
 
@@ -127,9 +130,10 @@ class FixtureAdapter:
             elements=elements,
             truncated=truncated,
             text=text,
+            window_frame=replace(window),
         )
 
-    async def screenshot(self, *, window_id: int | None) -> tuple[bytes, int, int]:
+    async def screenshot(self, *, window_id: int | None) -> DesktopScreenshot:
         self._check_open()
         if self._permissions.get("screen_recording") != "granted":
             raise DesktopError(
@@ -144,7 +148,12 @@ class FixtureAdapter:
             "01f15c4890000000d49444154789c626001000000ffff030000060005"
             "57bfabd40000000049454e44ae426082"
         )
-        return png, 1, 1
+        _, window = self._resolve_target(None, window_id)
+        return DesktopScreenshot(
+            png,
+            *self.screenshot_size,
+            {"x": window.x, "y": window.y, "width": window.width, "height": window.height},
+        )
 
     async def act(
         self,
@@ -155,6 +164,7 @@ class FixtureAdapter:
         y: float | None,
         window_id: int | None,
         action: dict[str, Any],
+        expected_window: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self._require_permissions()
         self._check_open()
@@ -171,6 +181,30 @@ class FixtureAdapter:
             # the lookup so identical paths in other apps can't collide.
             self._resolve_element(element_path, fingerprint, window_id)
         self._check_protected(element_path, x, y, window_id, action)
+        app, window = self._resolve_target(None, window_id)
+        if expected_window is not None:
+            current = {
+                "pid": app.pid,
+                "title": window.title,
+                "x": window.x,
+                "y": window.y,
+                "width": window.width,
+                "height": window.height,
+            }
+            if current != expected_window:
+                raise DesktopError(STALE_REFERENCE, "window changed — re-observe")
+        if action_type == "key" and not app.active:
+            raise DesktopError(
+                STALE_REFERENCE, "observed app is not frontmost — activate and observe"
+            )
+        if (
+            x is not None
+            and y is not None
+            and not (
+                window.x <= x < window.x + window.width and window.y <= y < window.y + window.height
+            )
+        ):
+            raise DesktopError(PROTECTED_TARGET, "point is outside the observed window")
         record = {"action": action, "element_path": element_path, "x": x, "y": y}
         self._act_log.append(record)
         if action_type == "key":

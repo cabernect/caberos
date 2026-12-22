@@ -7,8 +7,10 @@ rather than a hang. Resolution order:
 
 1. ``CABEROS_DESKTOP_HELPER_PATH`` env var (packaged apps inject this,
    mirroring ``CABEROS_MXC_EXE_PATH``)
-2. ``caberos-desktop-helper`` on PATH
-3. the Tauri build output next to this checkout (dev convenience)
+2. the signed copy installed by ``scripts/build-desktop-helper.sh``
+3. ``caberos-desktop-helper`` on PATH
+4. the Tauri build output next to this checkout (last resort — unsigned
+   rebuilds poison macOS TCC state for that path; see the build script)
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from .adapter import (
     DesktopApp,
     DesktopElement,
     DesktopObservation,
+    DesktopScreenshot,
     DesktopWindow,
 )
 from .errors import (
@@ -48,6 +51,17 @@ def _candidate_paths() -> list[Path]:
     env = os.environ.get("CABEROS_DESKTOP_HELPER_PATH")
     if env:
         candidates.append(Path(env))
+    # Managed dev install: signed with a stable identity so macOS TCC
+    # grants survive rebuilds. Preferred over the raw cargo output, which
+    # cargo overwrites with an unsigned binary on every build.
+    candidates.append(
+        Path.home()
+        / "Library"
+        / "Application Support"
+        / "CaberOS"
+        / "bin"
+        / "caberos-desktop-helper"
+    )
     on_path = shutil.which("caberos-desktop-helper")
     if on_path:
         candidates.append(Path(on_path))
@@ -117,15 +131,20 @@ class HelperAdapter:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     start_new_session=True,
+                    limit=_STREAM_LIMIT,
                 )
             except OSError as e:
                 raise DesktopError(UNAVAILABLE, f"could not start desktop helper: {e}") from e
-            if self._proc.stdout is not None:
-                self._proc.stdout._limit = _STREAM_LIMIT
             self._dead = False
             self._reader_task = asyncio.create_task(self._read_loop())
             try:
-                await self.call("initialize", {"protocol": 1}, timeout=10.0)
+                result = await self.call("initialize", {"protocol": 2}, timeout=10.0)
+                if not isinstance(result, dict) or result.get("protocol") != 2:
+                    raise DesktopError(
+                        UNAVAILABLE,
+                        "desktop helper protocol mismatch — rebuild caberos-desktop-helper "
+                        "and restart the backend",
+                    )
             except BaseException:
                 await self._kill()
                 raise
@@ -303,9 +322,17 @@ class HelperAdapter:
             elements=elements,
             truncated=bool(result.get("truncated")),
             text=result.get("text", ""),
+            window_frame=DesktopWindow(
+                window_id=win.get("window_id", 0),
+                title=win.get("title", ""),
+                x=win.get("x", 0),
+                y=win.get("y", 0),
+                width=win.get("width", 0),
+                height=win.get("height", 0),
+            ),
         )
 
-    async def screenshot(self, *, window_id: int | None) -> tuple[bytes, int, int]:
+    async def screenshot(self, *, window_id: int | None) -> DesktopScreenshot:
         import base64
 
         params = {"window_id": window_id} if window_id is not None else {}
@@ -313,7 +340,14 @@ class HelperAdapter:
         if not isinstance(result, dict) or "png_base64" not in result:
             raise DesktopError(HELPER_ERROR, "malformed screenshot response")
         png = base64.b64decode(result["png_base64"])
-        return png, int(result.get("width", 0)), int(result.get("height", 0))
+        bounds = result.get("bounds")
+        if not isinstance(bounds, dict) or any(
+            k not in bounds for k in ("x", "y", "width", "height")
+        ):
+            raise DesktopError(HELPER_ERROR, "screenshot geometry missing — rebuild desktop helper")
+        return DesktopScreenshot(
+            png, int(result.get("width", 0)), int(result.get("height", 0)), bounds
+        )
 
     async def act(
         self,
@@ -324,6 +358,7 @@ class HelperAdapter:
         y: float | None,
         window_id: int | None,
         action: dict[str, Any],
+        expected_window: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {"action": action}
         if element_path is not None:
@@ -337,6 +372,8 @@ class HelperAdapter:
             params["y"] = y
         if window_id is not None:
             params["window_id"] = window_id
+        if expected_window is not None:
+            params["expected_window"] = expected_window
         result = await self.call("act", params)
         return result if isinstance(result, dict) else {"ok": True}
 

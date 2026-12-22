@@ -235,6 +235,27 @@ class SyscallHandler:
             await _arrive(False)
             return await self._deny(run_id, call, agent_config, "not granted", start, sub_agent_id)
 
+        if (
+            call.name == "computer_act"
+            and call.args.get("observe_after") is not None
+            and (
+                not is_capability_granted(agent_config, "computer_observe")
+                or (
+                    self.restrictions is not None
+                    and "computer_observe" not in self.restrictions.capability_names
+                )
+            )
+        ):
+            await _arrive(False)
+            return await self._deny(
+                run_id,
+                call,
+                agent_config,
+                "observe_after requires computer_observe permission",
+                start,
+                sub_agent_id,
+            )
+
         # W5: schedule mutations require an operator-initiated conversation.
         # Scheduled/heartbeat/reflection runs and sub-agents may inspect
         # schedules but can never mutate them — no recursive authority and
@@ -696,6 +717,7 @@ class SyscallHandler:
             "doc_inspect",
             "browser_observe",
             "computer_observe",
+            "computer_act",
         ):
             extra_kwargs["supports_vision"] = self.supports_vision
 

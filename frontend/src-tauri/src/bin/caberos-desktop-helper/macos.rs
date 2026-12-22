@@ -1,25 +1,28 @@
 //! macOS desktop implementation — AXUIElement observation/action, CGEvent
 //! input, CGWindowList capture, NSRunningApplication activation.
 //!
-//! Safety notes: all AppKit/CoreGraphics objects are used on the main
-//! thread's runloop-free context — NSRunningApplication class methods are
-//! callable without an NSApplication instance. CGEvent posts go to the
-//! HID session tap. Protected surfaces are enforced here for EVERY input
+//! AppKit lookups and OS calls run on the protocol thread. CGEvent posts go
+//! to the HID session tap. Protected surfaces cover EVERY input
 //! path (element, coordinate, keyboard) — ambiguity fails closed.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use accessibility::ui_element::AXUIElement;
 use accessibility::AXAttribute;
 use accessibility::AXUIElementAttributes;
 use accessibility_sys as axsys;
 use core_foundation::base::{CFType, TCFType};
+use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
 use core_graphics::access::ScreenCaptureAccess;
 use core_graphics::display::CGDisplay;
-use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton, KeyCode, ScrollEventUnit};
+use core_graphics::event::{
+    CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton, KeyCode,
+    ScrollEventUnit,
+};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::{CGPoint, CGRect, CGSize};
 use core_graphics::image::CGImage;
@@ -31,6 +34,7 @@ use core_graphics::window::{
 use foreign_types::ForeignType;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 use serde_json::{json, Value};
+use url::Url;
 
 use crate::{HelperError, Result};
 
@@ -89,7 +93,14 @@ fn cf_to_string(v: &CFType) -> Option<String> {
 }
 
 fn cf_to_f64(v: &CFType) -> Option<f64> {
-    if v.instance_of::<CFNumber>() {
+    if v.instance_of::<CFBoolean>() {
+        let b = unsafe { CFBoolean::wrap_under_get_rule(v.as_CFTypeRef() as _) };
+        Some(if b == CFBoolean::true_value() {
+            1.0
+        } else {
+            0.0
+        })
+    } else if v.instance_of::<CFNumber>() {
         let n = unsafe { CFNumber::wrap_under_get_rule(v.as_CFTypeRef() as _) };
         n.to_f64().or_else(|| n.to_i64().map(|i| i as f64))
     } else {
@@ -124,10 +135,18 @@ fn window_list(option: CGWindowListOption) -> Vec<WinInfo> {
                 CFDictionary::<CFString, CFType>::wrap_under_get_rule(b.as_CFTypeRef() as _)
             };
             Some((
-                dict_get(&bd, "X").and_then(|v| cf_to_f64(&v)).unwrap_or(0.0),
-                dict_get(&bd, "Y").and_then(|v| cf_to_f64(&v)).unwrap_or(0.0),
-                dict_get(&bd, "Width").and_then(|v| cf_to_f64(&v)).unwrap_or(0.0),
-                dict_get(&bd, "Height").and_then(|v| cf_to_f64(&v)).unwrap_or(0.0),
+                dict_get(&bd, "X")
+                    .and_then(|v| cf_to_f64(&v))
+                    .unwrap_or(0.0),
+                dict_get(&bd, "Y")
+                    .and_then(|v| cf_to_f64(&v))
+                    .unwrap_or(0.0),
+                dict_get(&bd, "Width")
+                    .and_then(|v| cf_to_f64(&v))
+                    .unwrap_or(0.0),
+                dict_get(&bd, "Height")
+                    .and_then(|v| cf_to_f64(&v))
+                    .unwrap_or(0.0),
             ))
         });
         let Some((x, y, w, h)) = bounds else { continue };
@@ -186,7 +205,10 @@ fn resolve_app(spec: &str) -> Result<(i32, String)> {
     let needle = spec.trim().to_lowercase();
     if let Ok(pid) = needle.parse::<i32>() {
         if pid > 0 {
-            return Ok((pid, app_name_for_pid(pid).unwrap_or_else(|| format!("pid {pid}"))));
+            return Ok((
+                pid,
+                app_name_for_pid(pid).unwrap_or_else(|| format!("pid {pid}")),
+            ));
         }
     }
     // Search on-screen windows' owners first, then all windows.
@@ -200,7 +222,11 @@ fn resolve_app(spec: &str) -> Result<(i32, String)> {
     for (pid, name) in candidates {
         let bundle = bundle_id_for_pid(pid).unwrap_or_default().to_lowercase();
         let lname = name.to_lowercase();
-        if bundle == needle || lname == needle || lname.contains(&needle) || bundle.contains(&needle) {
+        if bundle == needle
+            || lname == needle
+            || lname.contains(&needle)
+            || bundle.contains(&needle)
+        {
             best = Some((pid, name));
             break;
         }
@@ -210,7 +236,10 @@ fn resolve_app(spec: &str) -> Result<(i32, String)> {
     }
     // Exact-name fallback via NSRunningApplication list is skipped — window
     // owners cover every GUI app that can be observed anyway.
-    Err(err(ERR_INVALID, format!("no running app matching {spec:?}")))
+    Err(err(
+        ERR_INVALID,
+        format!("no running app matching {spec:?}"),
+    ))
 }
 
 // ------------------------------------------------------------- AX helpers ---
@@ -280,7 +309,9 @@ fn ax_title(el: &AXUIElement) -> String {
 }
 
 fn ax_value_string(el: &AXUIElement) -> String {
-    let Ok(v) = el.value() else { return String::new() };
+    let Ok(v) = el.value() else {
+        return String::new();
+    };
     cf_to_string(&v).unwrap_or_default()
 }
 
@@ -296,13 +327,11 @@ struct AxNode {
 }
 
 /// Depth-first walk collecting nodes that carry any usable label or action.
-fn walk_ax(
-    root: &AXUIElement,
-    max_depth: u32,
-    max_elements: usize,
-) -> (Vec<AxNode>, bool) {
+fn walk_ax(root: &AXUIElement, max_depth: u32, max_elements: usize) -> (Vec<AxNode>, bool) {
     let mut nodes = Vec::new();
     let mut truncated = false;
+    let mut visited = 0;
+    let started = Instant::now();
     fn visit(
         el: &AXUIElement,
         path: Vec<u32>,
@@ -311,11 +340,18 @@ fn walk_ax(
         nodes: &mut Vec<AxNode>,
         truncated: &mut bool,
         max_elements: usize,
+        visited: &mut usize,
+        started: Instant,
     ) {
-        if nodes.len() >= max_elements {
+        *visited += 1;
+        if nodes.len() >= max_elements
+            || *visited > 4000
+            || started.elapsed() > Duration::from_secs(3)
+        {
             *truncated = true;
             return;
         }
+        let _ = el.set_messaging_timeout(0.2);
         let role = ax_attr_string(el, "AXRole").unwrap_or_default();
         let title = ax_title(el);
         let value = ax_value_string(el);
@@ -324,11 +360,11 @@ fn walk_ax(
             || ax_attr_string(el, "AXDescription").is_some()
             || !ax_actions(el).is_empty();
         let keep = !role.is_empty() && has_signal;
-        let children = if depth < max_depth {
-            ax_children(el)
-        } else {
-            Vec::new()
-        };
+        let mut children = ax_children(el);
+        if depth >= max_depth && !children.is_empty() {
+            *truncated = true;
+            children.clear();
+        }
         if keep {
             nodes.push(AxNode {
                 element: el.clone(),
@@ -342,7 +378,20 @@ fn walk_ax(
             }
             let mut p = path.clone();
             p.push(i as u32);
-            visit(child, p, depth + 1, max_depth, nodes, truncated, max_elements);
+            visit(
+                child,
+                p,
+                depth + 1,
+                max_depth,
+                nodes,
+                truncated,
+                max_elements,
+                visited,
+                started,
+            );
+            if *visited > 4000 || started.elapsed() > Duration::from_secs(3) {
+                break;
+            }
         }
     }
     visit(
@@ -353,18 +402,26 @@ fn walk_ax(
         &mut nodes,
         &mut truncated,
         max_elements,
+        &mut visited,
+        started,
     );
     (nodes, truncated)
 }
 
 fn resolve_ax_window(window_id: u32) -> Result<(i32, String, AXUIElement, AXUIElement, WinInfo)> {
     let winfo = find_window(window_id).ok_or_else(|| {
-        err(ERR_INVALID, format!("window {window_id} not found — re-observe"))
+        err(
+            ERR_INVALID,
+            format!("window {window_id} not found — re-observe"),
+        )
     })?;
     let app_ax = AXUIElement::application(winfo.owner_pid);
     let wins = ax_windows(&app_ax);
-    let mut best: Option<(AXUIElement, f64)> = None;
+    let mut candidates = Vec::new();
     for w in &wins {
+        if ax_attr_string(w, "AXRole").as_deref() != Some("AXWindow") {
+            continue;
+        }
         let pos = ax_point(w, "AXPosition").unwrap_or((f64::MAX, f64::MAX));
         let size = ax_size(w).unwrap_or((0.0, 0.0));
         let title = ax_title(w);
@@ -372,27 +429,29 @@ fn resolve_ax_window(window_id: u32) -> Result<(i32, String, AXUIElement, AXUIEl
             + (pos.1 - winfo.y).abs()
             + (size.0 - winfo.w).abs()
             + (size.1 - winfo.h).abs()
-            + if title == winfo.name || winfo.name.is_empty() { 0.0 } else { 50.0 };
-        if best.as_ref().map(|(_, s)| score < *s).unwrap_or(true) {
-            best = Some((w.clone(), score));
-        }
+            + if title == winfo.name || winfo.name.is_empty() {
+                0.0
+            } else {
+                50.0
+            };
+        candidates.push((score, w.clone()));
     }
-    let (window_ax, score) = best.ok_or_else(|| {
-        err(ERR_STALE, "window is no longer exposed to accessibility — re-observe")
-    })?;
-    if score > 200.0 {
-        return Err(err(
+    let window_ax = unique_window_match(candidates).ok_or_else(|| {
+        err(
             ERR_STALE,
-            "window changed since observation — re-observe",
-        ));
-    }
-    Ok((winfo.owner_pid, winfo.owner_name.clone(), app_ax, window_ax, winfo))
+            "window match is missing, changed or ambiguous — re-observe",
+        )
+    })?;
+    Ok((
+        winfo.owner_pid,
+        winfo.owner_name.clone(),
+        app_ax,
+        window_ax,
+        winfo,
+    ))
 }
 
-fn resolve_ax_element(
-    window_ax: &AXUIElement,
-    path: &[u32],
-) -> Result<AXUIElement> {
+fn resolve_ax_element(window_ax: &AXUIElement, path: &[u32]) -> Result<AXUIElement> {
     let mut cur = window_ax.clone();
     for &idx in path {
         let children = ax_children(&cur);
@@ -428,29 +487,17 @@ fn window_owner_bundle(window_id: u32) -> Result<Option<String>> {
 
 fn frontmost_bundle() -> Result<Option<String>> {
     let pid = frontmost_pid().ok_or_else(|| {
-        err(ERR_PROTECTED, "cannot determine frontmost app — refusing keyboard input")
+        err(
+            ERR_PROTECTED,
+            "cannot determine frontmost app — refusing keyboard input",
+        )
     })?;
-    bundle_id_for_pid(pid)
-        .map(Some)
-        .ok_or_else(|| err(ERR_PROTECTED, "cannot prove frontmost app — refusing keyboard input"))
-}
-
-fn bundle_at_point(x: f64, y: f64) -> Result<Option<String>> {
-    // window_list is front-to-back; first layer-0 window containing the
-    // point is the click target.
-    for w in window_list(kCGWindowListOptionOnScreenOnly) {
-        if w.layer != 0 {
-            continue;
-        }
-        if x >= w.x && x <= w.x + w.w && y >= w.y && y <= w.y + w.h {
-            return bundle_id_for_pid(w.owner_pid)
-                .map(Some)
-                .ok_or_else(|| {
-                    err(ERR_PROTECTED, "cannot prove click target owner — refusing")
-                });
-        }
-    }
-    Ok(None) // desktop background / wallpaper — not an app window
+    bundle_id_for_pid(pid).map(Some).ok_or_else(|| {
+        err(
+            ERR_PROTECTED,
+            "cannot prove frontmost app — refusing keyboard input",
+        )
+    })
 }
 
 fn check_protected_window(window_id: u32) -> Result<()> {
@@ -463,20 +510,169 @@ fn check_protected_window(window_id: u32) -> Result<()> {
             ));
         }
     }
-    Ok(())
-}
-
-fn check_protected_point(x: f64, y: f64) -> Result<()> {
-    if let Some(bundle) = bundle_at_point(x, y)? {
-        if is_protected(&bundle) {
+    let wi = find_window(window_id).ok_or_else(|| err(ERR_STALE, "window closed — re-observe"))?;
+    let bundle = bundle_id_for_pid(wi.owner_pid)
+        .unwrap_or_default()
+        .to_lowercase();
+    let name = wi.owner_name.to_lowercase();
+    let browser = [
+        "safari",
+        "chrome",
+        "chromium",
+        "firefox",
+        "edgemac",
+        "thebrowser",
+        "browsercompany",
+    ]
+    .iter()
+    .any(|s| bundle.contains(s))
+        || ["dia", "arc", "orca", "microsoft edge"].contains(&name.as_str());
+    if browser {
+        let title = wi.name.trim().to_lowercase();
+        if title == "caberos" || title.starts_with("caberos — ") || title.starts_with("caberos - ")
+        {
             return Err(err(
                 ERR_PROTECTED,
-                "refusing to act on CaberOS's own windows — consent, grant \
-                 and approval controls are operator-only",
+                "CaberOS operator UI is protected, including browser windows",
+            ));
+        }
+        let (_, _, _, root, _) = resolve_ax_window(window_id)?;
+        let _ = root.set_messaging_timeout(0.2);
+        let started = Instant::now();
+        let mut pending = vec![(root, 0)];
+        let mut visited = 0;
+        let mut saw_page = false;
+        while let Some((el, depth)) = pending.pop() {
+            visited += 1;
+            if visited > 2000 || started.elapsed() > Duration::from_millis(750) {
+                return Err(err(
+                    ERR_PROTECTED,
+                    "cannot verify browser page identity within bounds",
+                ));
+            }
+            let _ = el.set_messaging_timeout(0.2);
+            if ax_attr_string(&el, "AXRole").as_deref() == Some("AXWebArea") {
+                // Read the document's URL, never an arbitrary text-field value.
+                let url = el
+                    .attribute(&AXAttribute::<CFType>::new(&CFString::new("AXURL")))
+                    .ok()
+                    .and_then(|v| {
+                        if v.instance_of::<core_foundation::url::CFURL>() {
+                            let u = unsafe {
+                                core_foundation::url::CFURL::wrap_under_get_rule(
+                                    v.as_CFTypeRef() as _
+                                )
+                            };
+                            Some(u.get_string().to_string())
+                        } else {
+                            cf_to_string(&v)
+                        }
+                    });
+                let url = url.filter(|s| Url::parse(s).is_ok()).ok_or_else(|| {
+                    err(
+                        ERR_PROTECTED,
+                        "browser document URL unavailable — cannot exclude operator UI",
+                    )
+                })?;
+                if protected_web_url(&url) {
+                    return Err(err(ERR_PROTECTED, "CaberOS web origin is protected"));
+                }
+                saw_page = true;
+                // The page's own title or values are not authority to permit input.
+            }
+            if depth < 25 {
+                pending.extend(ax_children(&el).into_iter().map(|c| (c, depth + 1)));
+            } else if !ax_children(&el).is_empty() {
+                return Err(err(
+                    ERR_PROTECTED,
+                    "browser identity scan incomplete — refusing input",
+                ));
+            }
+        }
+        if !saw_page {
+            return Err(err(
+                ERR_PROTECTED,
+                "browser document identity unavailable — use managed browser or ask operator",
             ));
         }
     }
     Ok(())
+}
+
+fn protected_web_url(value: &str) -> bool {
+    let Ok(url) = Url::parse(value) else {
+        return true;
+    };
+    let mut origins = vec![
+        "http://localhost:5173".to_string(),
+        "http://127.0.0.1:5173".to_string(),
+        "http://[::1]:5173".to_string(),
+        "http://localhost:8081".to_string(),
+        "http://127.0.0.1:8081".to_string(),
+        "http://[::1]:8081".to_string(),
+        "tauri://localhost".to_string(),
+        "http://tauri.localhost".to_string(),
+    ];
+    if let Ok(extra) = std::env::var("CABEROS_PROTECTED_WEB_ORIGINS") {
+        origins.extend(
+            extra
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+        );
+    }
+    origins.iter().filter_map(|s| Url::parse(s).ok()).any(|p| {
+        p.scheme() == url.scheme()
+            && p.host_str() == url.host_str()
+            && p.port_or_known_default() == url.port_or_known_default()
+    })
+}
+
+fn check_expected_window(params: &Value, wi: &WinInfo) -> Result<()> {
+    let expected = params
+        .get("expected_window")
+        .ok_or_else(|| err(ERR_STALE, "missing observation window context — re-observe"))?;
+    if expected.get("pid").and_then(Value::as_i64) != Some(wi.owner_pid as i64)
+        || expected.get("title").and_then(Value::as_str) != Some(wi.name.as_str())
+        || [("x", wi.x), ("y", wi.y), ("width", wi.w), ("height", wi.h)]
+            .iter()
+            .any(|(k, v)| {
+                expected
+                    .get(k)
+                    .and_then(Value::as_f64)
+                    .map(|e| !e.is_finite() || (e - v).abs() > 0.5)
+                    .unwrap_or(true)
+            })
+    {
+        return Err(err(
+            ERR_STALE,
+            "window identity or bounds changed — re-observe",
+        ));
+    }
+    Ok(())
+}
+
+fn check_point_target(x: f64, y: f64, wi: &WinInfo) -> Result<()> {
+    if !x.is_finite()
+        || !y.is_finite()
+        || x < wi.x
+        || y < wi.y
+        || x >= wi.x + wi.w
+        || y >= wi.y + wi.h
+    {
+        return Err(err(ERR_PROTECTED, "point is outside the observed window"));
+    }
+    let hit = window_list(kCGWindowListOptionOnScreenOnly)
+        .into_iter()
+        .find(|w| x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h);
+    if hit.as_ref().map(|w| w.window_id) != Some(wi.window_id) {
+        return Err(err(
+            ERR_STALE,
+            "observed window is obscured at this point — re-observe",
+        ));
+    }
+    check_protected_window(wi.window_id)
 }
 
 fn check_protected_keyboard() -> Result<()> {
@@ -501,7 +697,10 @@ fn keycode_for(name: &str) -> Option<(CGKeyCode, Option<CGEventFlags>)> {
         "ctrl" | "control" => (KeyCode::CONTROL, Some(CGEventFlags::CGEventFlagControl)),
         "opt" | "option" | "alt" => (KeyCode::OPTION, Some(CGEventFlags::CGEventFlagAlternate)),
         "shift" => (KeyCode::SHIFT, Some(CGEventFlags::CGEventFlagShift)),
-        "fn" | "function" => (KeyCode::FUNCTION, Some(CGEventFlags::CGEventFlagSecondaryFn)),
+        "fn" | "function" => (
+            KeyCode::FUNCTION,
+            Some(CGEventFlags::CGEventFlagSecondaryFn),
+        ),
         "return" | "enter" => (KeyCode::RETURN, None),
         "tab" => (KeyCode::TAB, None),
         "space" => (KeyCode::SPACE, None),
@@ -538,18 +737,53 @@ fn keycode_for(name: &str) -> Option<(CGKeyCode, Option<CGEventFlags>)> {
             if k.len() == 1 {
                 let c = k.as_bytes()[0];
                 let code: CGKeyCode = match c {
-                    b'a' => 0x00, b's' => 0x01, b'd' => 0x02, b'f' => 0x03,
-                    b'h' => 0x04, b'g' => 0x05, b'z' => 0x06, b'x' => 0x07,
-                    b'c' => 0x08, b'v' => 0x09, b'b' => 0x0B, b'q' => 0x0C,
-                    b'w' => 0x0D, b'e' => 0x0E, b'r' => 0x0F, b'y' => 0x10,
-                    b't' => 0x11, b'1' => 0x12, b'2' => 0x13, b'3' => 0x14,
-                    b'4' => 0x15, b'6' => 0x16, b'5' => 0x17, b'=' => 0x18,
-                    b'9' => 0x19, b'7' => 0x1A, b'-' => 0x1B, b'8' => 0x1C,
-                    b'0' => 0x1D, b']' => 0x1E, b'o' => 0x1F, b'u' => 0x20,
-                    b'[' => 0x21, b'i' => 0x22, b'p' => 0x23, b'l' => 0x25,
-                    b'j' => 0x26, b'\'' => 0x27, b'k' => 0x28, b';' => 0x29,
-                    b'\\' => 0x2A, b',' => 0x2B, b'/' => 0x2C, b'n' => 0x2D,
-                    b'm' => 0x2E, b'.' => 0x2F, b'`' => 0x32,
+                    b'a' => 0x00,
+                    b's' => 0x01,
+                    b'd' => 0x02,
+                    b'f' => 0x03,
+                    b'h' => 0x04,
+                    b'g' => 0x05,
+                    b'z' => 0x06,
+                    b'x' => 0x07,
+                    b'c' => 0x08,
+                    b'v' => 0x09,
+                    b'b' => 0x0B,
+                    b'q' => 0x0C,
+                    b'w' => 0x0D,
+                    b'e' => 0x0E,
+                    b'r' => 0x0F,
+                    b'y' => 0x10,
+                    b't' => 0x11,
+                    b'1' => 0x12,
+                    b'2' => 0x13,
+                    b'3' => 0x14,
+                    b'4' => 0x15,
+                    b'6' => 0x16,
+                    b'5' => 0x17,
+                    b'=' => 0x18,
+                    b'9' => 0x19,
+                    b'7' => 0x1A,
+                    b'-' => 0x1B,
+                    b'8' => 0x1C,
+                    b'0' => 0x1D,
+                    b']' => 0x1E,
+                    b'o' => 0x1F,
+                    b'u' => 0x20,
+                    b'[' => 0x21,
+                    b'i' => 0x22,
+                    b'p' => 0x23,
+                    b'l' => 0x25,
+                    b'j' => 0x26,
+                    b'\'' => 0x27,
+                    b'k' => 0x28,
+                    b';' => 0x29,
+                    b'\\' => 0x2A,
+                    b',' => 0x2B,
+                    b'/' => 0x2C,
+                    b'n' => 0x2D,
+                    b'm' => 0x2E,
+                    b'.' => 0x2F,
+                    b'`' => 0x32,
                     _ => return None,
                 };
                 (code, None)
@@ -559,16 +793,6 @@ fn keycode_for(name: &str) -> Option<(CGKeyCode, Option<CGEventFlags>)> {
         }
     };
     Some((code, flag))
-}
-
-fn post_key(keycode: CGKeyCode, flags: CGEventFlags, down: bool) {
-    let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return;
-    };
-    if let Ok(ev) = CGEvent::new_keyboard_event(source, keycode, down) {
-        ev.set_flags(flags);
-        ev.post(CGEventTapLocation::HID);
-    }
 }
 
 fn perform_key_chord(keys: &[String]) -> Result<()> {
@@ -592,54 +816,71 @@ fn perform_key_chord(keys: &[String]) -> Result<()> {
     }
     let (code, _) = presses[0];
     check_protected_keyboard()?;
-    post_key(code, flags, true);
-    post_key(code, flags, false);
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| err(ERR_HELPER, "cannot allocate keyboard event source"))?;
+    // Allocate the release event before delivering the press.
+    let up = CGEvent::new_keyboard_event(source.clone(), code, false)
+        .map_err(|_| err(ERR_HELPER, "cannot allocate key release"))?;
+    let down = CGEvent::new_keyboard_event(source, code, true)
+        .map_err(|_| err(ERR_HELPER, "cannot allocate key press"))?;
+    down.set_flags(flags);
+    up.set_flags(flags);
+    down.post(CGEventTapLocation::HID);
+    up.post(CGEventTapLocation::HID);
     Ok(())
 }
 
-fn mouse_move_and_click(x: f64, y: f64) {
-    let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return;
-    };
+fn mouse_move_and_click(x: f64, y: f64) -> Result<()> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| err(ERR_HELPER, "cannot allocate mouse event source"))?;
     let point = CGPoint::new(x, y);
-    if let Ok(mv) = CGEvent::new_mouse_event(source.clone(), CGEventType::MouseMoved, point, CGMouseButton::Left) {
-        mv.post(CGEventTapLocation::HID);
-    }
-    if let Ok(down) = CGEvent::new_mouse_event(source.clone(), CGEventType::LeftMouseDown, point, CGMouseButton::Left) {
-        down.post(CGEventTapLocation::HID);
-    }
-    if let Ok(up) = CGEvent::new_mouse_event(source, CGEventType::LeftMouseUp, point, CGMouseButton::Left) {
-        up.post(CGEventTapLocation::HID);
-    }
+    let mv = CGEvent::new_mouse_event(
+        source.clone(),
+        CGEventType::MouseMoved,
+        point,
+        CGMouseButton::Left,
+    )
+    .map_err(|_| err(ERR_HELPER, "cannot allocate mouse move"))?;
+    let down = CGEvent::new_mouse_event(
+        source.clone(),
+        CGEventType::LeftMouseDown,
+        point,
+        CGMouseButton::Left,
+    )
+    .map_err(|_| err(ERR_HELPER, "cannot allocate mouse press"))?;
+    let up = CGEvent::new_mouse_event(source, CGEventType::LeftMouseUp, point, CGMouseButton::Left)
+        .map_err(|_| err(ERR_HELPER, "cannot allocate mouse release"))?;
+    mv.post(CGEventTapLocation::HID);
+    down.post(CGEventTapLocation::HID);
+    up.post(CGEventTapLocation::HID);
+    Ok(())
 }
 
-fn scroll_at(x: f64, y: f64, direction: &str, amount: i32) {
-    let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return;
-    };
+fn scroll_at(x: f64, y: f64, direction: &str, amount: i32) -> Result<()> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| err(ERR_HELPER, "cannot allocate scroll event source"))?;
     // Move the pointer first — scroll wheel events go to the hover target.
     let point = CGPoint::new(x, y);
-    if let Ok(mv) = CGEvent::new_mouse_event(source.clone(), CGEventType::MouseMoved, point, CGMouseButton::Left) {
-        mv.post(CGEventTapLocation::HID);
-    }
+    let mv = CGEvent::new_mouse_event(
+        source.clone(),
+        CGEventType::MouseMoved,
+        point,
+        CGMouseButton::Left,
+    )
+    .map_err(|_| err(ERR_HELPER, "cannot allocate mouse move"))?;
     let amt = amount.max(1).min(50);
     let (w1, w2) = match direction {
         "up" => (amt, 0),
         "down" => (-amt, 0),
         "left" => (0, -amt),
         "right" => (0, amt),
-        _ => (amt, 0),
+        _ => return Err(err(ERR_INVALID, "unknown scroll direction")),
     };
-    if let Ok(ev) = CGEvent::new_scroll_event(
-        source,
-        ScrollEventUnit::LINE,
-        1,
-        w1,
-        w2,
-        0,
-    ) {
-        ev.post(CGEventTapLocation::HID);
-    }
+    let ev = CGEvent::new_scroll_event(source, ScrollEventUnit::LINE, 2, w1, w2, 0)
+        .map_err(|_| err(ERR_HELPER, "cannot allocate scroll event"))?;
+    mv.post(CGEventTapLocation::HID);
+    ev.post(CGEventTapLocation::HID);
+    Ok(())
 }
 
 fn ax_press_or_click(el: &AXUIElement) -> Result<()> {
@@ -654,15 +895,17 @@ fn ax_press_or_click(el: &AXUIElement) -> Result<()> {
     if w <= 0.0 || h <= 0.0 {
         return Err(err(ERR_INVALID, "element has no actionable frame"));
     }
-    mouse_move_and_click(x + w / 2.0, y + h / 2.0);
-    Ok(())
+    mouse_move_and_click(x + w / 2.0, y + h / 2.0)
 }
 
 fn set_ax_text(el: &AXUIElement, text: &str) -> Result<()> {
     let subrole = ax_attr_string(el, "AXSubrole").unwrap_or_default();
     let role = ax_attr_string(el, "AXRole").unwrap_or_default();
     if subrole == "AXSecureTextField" || role == "AXSecureTextField" {
-        return Err(err(ERR_INVALID, "refusing to type into a secure text field"));
+        return Err(err(
+            ERR_INVALID,
+            "refusing to type into a secure text field",
+        ));
     }
     let cf = CFString::new(text);
     let attr_name = CFString::new("AXValue");
@@ -685,7 +928,10 @@ fn set_ax_text(el: &AXUIElement, text: &str) -> Result<()> {
         )
     };
     if set != axsys::kAXErrorSuccess {
-        return Err(err(ERR_HELPER, format!("set AXValue failed (AXError {set})")));
+        return Err(err(
+            ERR_HELPER,
+            format!("set AXValue failed (AXError {set})"),
+        ));
     }
     Ok(())
 }
@@ -698,18 +944,22 @@ fn fingerprint_matches(el: &AXUIElement, fp: &Value) -> Result<()> {
     let fp_title = fp.get("title").and_then(Value::as_str).unwrap_or("");
     let close = |a: f64, b: f64| (a - b).abs() <= 2.0;
     let fp_num = |k: &str| fp.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-    let title_ok = fp_title.is_empty()
-        || title == fp_title
-        || title.starts_with(&fp_title[..fp_title.len().min(120)]);
+    let title_ok = fp_title.is_empty() || title.starts_with(fp_title);
     if role != fp_role || !title_ok {
-        return Err(err(ERR_STALE, "target changed since observation — re-observe"));
+        return Err(err(
+            ERR_STALE,
+            "target changed since observation — re-observe",
+        ));
     }
     if !(close(x, fp_num("x"))
         && close(y, fp_num("y"))
         && close(w, fp_num("w"))
         && close(h, fp_num("h")))
     {
-        return Err(err(ERR_STALE, "target moved since observation — re-observe"));
+        return Err(err(
+            ERR_STALE,
+            "target moved since observation — re-observe",
+        ));
     }
     Ok(())
 }
@@ -749,12 +999,8 @@ fn cgimage_to_png(image: &CGImage) -> Result<Vec<u8>> {
             return Err(err(ERR_HELPER, "mutable data allocation failed"));
         }
         let uti = CFString::new("public.png");
-        let dest = CGImageDestinationCreateWithData(
-            data,
-            uti.as_concrete_TypeRef(),
-            1,
-            std::ptr::null(),
-        );
+        let dest =
+            CGImageDestinationCreateWithData(data, uti.as_concrete_TypeRef(), 1, std::ptr::null());
         if dest.is_null() {
             core_foundation::base::CFRelease(data as _);
             return Err(err(ERR_HELPER, "ImageIO destination creation failed"));
@@ -777,17 +1023,18 @@ fn cgimage_to_png(image: &CGImage) -> Result<Vec<u8>> {
     }
 }
 
-fn capture_png(window_id: Option<u32>) -> Result<(Vec<u8>, u32, u32)> {
+fn capture_png(window_id: Option<u32>) -> Result<(Vec<u8>, u32, u32, CGRect)> {
     let (bounds, list_opt, wid, img_opt) = if let Some(id) = window_id {
-        let w = find_window(id).ok_or_else(|| {
-            err(ERR_STALE, format!("window {id} no longer exists"))
-        })?;
+        let w = find_window(id)
+            .ok_or_else(|| err(ERR_STALE, format!("window {id} no longer exists")))?;
         (
-            CGRect::new(&CGPoint::new(w.x, w.y), &core_graphics::geometry::CGSize::new(w.w, w.h)),
+            CGRect::new(
+                &CGPoint::new(w.x, w.y),
+                &core_graphics::geometry::CGSize::new(w.w, w.h),
+            ),
             kCGWindowListOptionIncludingWindow,
             id,
-            kCGWindowImageBoundsIgnoreFraming
-                | kCGWindowImageBestResolution,
+            kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution,
         )
     } else {
         (
@@ -798,21 +1045,29 @@ fn capture_png(window_id: Option<u32>) -> Result<(Vec<u8>, u32, u32)> {
         )
     };
     let image = CGDisplay::screenshot(bounds, list_opt, wid, img_opt).ok_or_else(|| {
-        err(
-            ERR_PERMISSION,
-            "screen capture failed — grant Screen Recording permission to CaberOS \
-             in System Settings → Privacy & Security → Screen Recording",
-        )
+        if ScreenCaptureAccess::default().preflight() {
+            err(
+                ERR_HELPER,
+                "capture returned no image despite granted Screen Recording — refresh \
+                 the target; capture may be unavailable for this window/display",
+            )
+        } else {
+            err(
+                ERR_PERMISSION,
+                "screen capture failed — grant Screen Recording permission to CaberOS \
+                 in System Settings → Privacy & Security → Screen Recording",
+            )
+        }
     })?;
     let png = cgimage_to_png(&image)?;
-    Ok((png, image.width() as u32, image.height() as u32))
+    Ok((png, image.width() as u32, image.height() as u32, bounds))
 }
 
 // --------------------------------------------------------------- dispatch ---
 
 pub fn dispatch(method: &str, params: &Value) -> Result<Value> {
     match method {
-        "initialize" => Ok(json!({"protocol": 1, "platform": "macos"})),
+        "initialize" => Ok(json!({"protocol": 2, "platform": "macos"})),
         "permissions" => permissions(),
         "list_apps" => list_apps(),
         "activate" => activate(params),
@@ -913,33 +1168,77 @@ fn winfo_score(wi: &WinInfo, x: f64, y: f64, w: f64, h: f64, title: &str) -> f64
 /// Match an AX window back to its CGWindowList entry so observations carry
 /// a real window_id that `act` can resolve later.
 fn match_winfo_for_ax(pid: i32, window_ax: &AXUIElement) -> Option<WinInfo> {
+    if ax_attr_string(window_ax, "AXRole").as_deref() != Some("AXWindow") {
+        return None;
+    }
     let (x, y) = ax_point(window_ax, "AXPosition").unwrap_or((f64::MAX, f64::MAX));
     let (w, h) = ax_size(window_ax).unwrap_or((0.0, 0.0));
     let title = ax_title(window_ax);
-    windows_for_pid(pid).into_iter().min_by(|a, b| {
-        winfo_score(a, x, y, w, h, &title)
-            .partial_cmp(&winfo_score(b, x, y, w, h, &title))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    })
+    closest_winfo(windows_for_pid(pid), x, y, w, h, &title)
 }
 
-fn fallback_winfo(pid: i32, name: &str) -> WinInfo {
-    WinInfo {
-        window_id: 0,
-        owner_pid: pid,
-        owner_name: name.to_string(),
-        name: String::new(),
-        layer: 0,
-        x: 0.0,
-        y: 0.0,
-        w: 0.0,
-        h: 0.0,
-        on_screen: true,
+fn closest_winfo(
+    candidates: Vec<WinInfo>,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    title: &str,
+) -> Option<WinInfo> {
+    if ![x, y, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
+        return None;
     }
+    unique_window_match(
+        candidates
+            .into_iter()
+            .map(|wi| (winfo_score(&wi, x, y, w, h, title), wi))
+            .collect(),
+    )
+}
+
+fn unique_window_match<T>(mut candidates: Vec<(f64, T)>) -> Option<T> {
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut ranked = candidates.into_iter();
+    let (score, best) = ranked.next()?;
+    // Four frame coordinates tolerate at most two points each in aggregate.
+    if !score.is_finite()
+        || score > 8.0
+        || ranked
+            .next()
+            .map(|(second, _)| second - score <= 0.5)
+            .unwrap_or(false)
+    {
+        return None;
+    }
+    Some(best)
 }
 
 fn observe(params: &Value) -> Result<Value> {
     require_accessibility()?;
+    // Ask Chromium/Electron to publish their full AX tree. This enables
+    // accessibility reporting, not OS permission or application authority.
+    let prepare = |pid| {
+        let ax = AXUIElement::application(pid);
+        let _ = ax.set_messaging_timeout(0.2);
+        for name in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
+            unsafe {
+                axsys::AXUIElementSetAttributeValue(
+                    ax.as_concrete_TypeRef(),
+                    CFString::new(name).as_concrete_TypeRef(),
+                    CFBoolean::true_value().as_CFTypeRef(),
+                );
+            }
+        }
+    };
+    if let Some(spec) = params.get("app").and_then(Value::as_str) {
+        prepare(resolve_app(spec)?.0);
+    } else if let Some(wid) = params.get("window_id").and_then(Value::as_u64) {
+        if let Some(w) = find_window(wid as u32) {
+            prepare(w.owner_pid);
+        }
+    } else if let Some(pid) = frontmost_pid() {
+        prepare(pid);
+    }
     let max_depth = params
         .get("max_depth")
         .and_then(Value::as_u64)
@@ -951,43 +1250,52 @@ fn observe(params: &Value) -> Result<Value> {
         .unwrap_or(500)
         .clamp(1, 500) as usize;
 
-    let (pid, app_name, window_ax, winfo) = if let Some(wid) =
-        params.get("window_id").and_then(Value::as_u64)
-    {
-        let (p, n, _app, wax, wi) = resolve_ax_window(wid as u32)?;
-        (p, n, wax, wi)
-    } else if let Some(spec) = params.get("app").and_then(Value::as_str) {
-        let (p, n) = resolve_app(spec)?;
-        let app_ax = AXUIElement::application(p);
-        let wins = ax_windows(&app_ax);
-        if wins.is_empty() {
-            return Err(err(ERR_INVALID, format!("{n} has no observable windows")));
-        }
-        // Prefer main → focused → first.
-        let pick = app_ax
-            .main_window()
-            .ok()
-            .or_else(|| app_ax.focused_window().ok())
-            .unwrap_or_else(|| wins[0].clone());
-        let wi = match_winfo_for_ax(p, &pick).unwrap_or_else(|| fallback_winfo(p, &n));
-        (p, n, pick, wi)
-    } else {
-        // Frontmost app's main window.
-        let p = frontmost_pid()
-            .ok_or_else(|| err(ERR_INVALID, "no frontmost app — pass app or window_id"))?;
-        let n = app_name_for_pid(p).unwrap_or_else(|| format!("pid {p}"));
-        let app_ax = AXUIElement::application(p);
-        let pick = app_ax
-            .main_window()
-            .ok()
-            .or_else(|| app_ax.focused_window().ok())
-            .or_else(|| ax_windows(&app_ax).into_iter().next())
-            .ok_or_else(|| err(ERR_INVALID, format!("{n} has no observable windows")))?;
-        let wi = match_winfo_for_ax(p, &pick).unwrap_or_else(|| fallback_winfo(p, &n));
-        (p, n, pick, wi)
-    };
+    let (pid, app_name, window_ax, winfo) =
+        if let Some(wid) = params.get("window_id").and_then(Value::as_u64) {
+            let (p, n, _app, wax, wi) = resolve_ax_window(wid as u32)?;
+            (p, n, wax, wi)
+        } else if let Some(spec) = params.get("app").and_then(Value::as_str) {
+            let (p, n) = resolve_app(spec)?;
+            let app_ax = AXUIElement::application(p);
+            let wins = ax_windows(&app_ax);
+            if wins.is_empty() {
+                return Err(err(ERR_INVALID, format!("{n} has no observable windows")));
+            }
+            // Prefer main → focused → first.
+            let pick = app_ax
+                .main_window()
+                .ok()
+                .or_else(|| app_ax.focused_window().ok())
+                .unwrap_or_else(|| wins[0].clone());
+            let wi = match_winfo_for_ax(p, &pick).ok_or_else(|| {
+                err(
+                    ERR_STALE,
+                    "cannot match AX window to desktop window — refresh apps and select window_id",
+                )
+            })?;
+            (p, n, pick, wi)
+        } else {
+            // Frontmost app's main window.
+            let p = frontmost_pid()
+                .ok_or_else(|| err(ERR_INVALID, "no frontmost app — pass app or window_id"))?;
+            let n = app_name_for_pid(p).unwrap_or_else(|| format!("pid {p}"));
+            let app_ax = AXUIElement::application(p);
+            let pick = app_ax
+                .main_window()
+                .ok()
+                .or_else(|| app_ax.focused_window().ok())
+                .or_else(|| ax_windows(&app_ax).into_iter().next())
+                .ok_or_else(|| err(ERR_INVALID, format!("{n} has no observable windows")))?;
+            let wi = match_winfo_for_ax(p, &pick).ok_or_else(|| {
+                err(
+                    ERR_STALE,
+                    "cannot match AX window to desktop window — refresh apps and select window_id",
+                )
+            })?;
+            (p, n, pick, wi)
+        };
 
-    let _ = window_ax.set_messaging_timeout(2.0);
+    let _ = window_ax.set_messaging_timeout(0.2);
     let (nodes, truncated) = walk_ax(&window_ax, max_depth, max_elements);
 
     let mut elements = Vec::new();
@@ -1002,8 +1310,11 @@ fn observe(params: &Value) -> Result<Value> {
             "  e{} {} '{}' [{:.0},{:.0} {:.0}x{:.0}]",
             i + 1,
             role,
-            if title.len() > 60 { &title[..60] } else { &title },
-            x, y, w, h
+            title.chars().take(60).collect::<String>(),
+            x,
+            y,
+            w,
+            h
         ));
         elements.push(json!({
             "path": node.path,
@@ -1032,25 +1343,35 @@ fn observe(params: &Value) -> Result<Value> {
 }
 
 fn screenshot(params: &Value) -> Result<Value> {
-    let wid = params.get("window_id").and_then(Value::as_u64).map(|v| v as u32);
+    let wid = params
+        .get("window_id")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
     if let Some(id) = wid {
-        check_protected_window(id)?;
+        if window_owner_bundle(id)?
+            .as_deref()
+            .map(is_protected)
+            .unwrap_or(true)
+        {
+            return Err(err(ERR_PROTECTED, "CaberOS native window is protected"));
+        }
     }
-    let (png, w, h) = capture_png(wid)?;
+    let (png, w, h, bounds) = capture_png(wid)?;
     use base64::Engine;
     Ok(json!({
         "png_base64": base64::engine::general_purpose::STANDARD.encode(&png),
         "width": w,
         "height": h,
+        "bounds": {
+            "x": bounds.origin.x, "y": bounds.origin.y,
+            "width": bounds.size.width, "height": bounds.size.height,
+        },
     }))
 }
 
 fn act(params: &Value) -> Result<Value> {
     require_accessibility()?;
-    let action = params
-        .get("action")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let action = params.get("action").cloned().unwrap_or_else(|| json!({}));
     let atype = action
         .get("type")
         .and_then(Value::as_str)
@@ -1060,30 +1381,68 @@ fn act(params: &Value) -> Result<Value> {
         .get("element")
         .and_then(|e| e.get("path"))
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_u64).map(|v| v as u32).collect());
-    let fingerprint = params.get("element").and_then(|e| e.get("fingerprint")).cloned();
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_u64)
+                .map(|v| v as u32)
+                .collect()
+        });
+    let fingerprint = params
+        .get("element")
+        .and_then(|e| e.get("fingerprint"))
+        .cloned();
     let x = params.get("x").and_then(Value::as_f64);
     let y = params.get("y").and_then(Value::as_f64);
-    let window_id = params.get("window_id").and_then(Value::as_u64).map(|v| v as u32);
+    let window_id = params
+        .get("window_id")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let wid = window_id.ok_or_else(|| err(ERR_INVALID, "actions require an observed window"))?;
+    let wi = find_window(wid).ok_or_else(|| err(ERR_STALE, "window closed — re-observe"))?;
+    check_expected_window(params, &wi)?;
+    check_protected_window(wid)?;
 
     // ---- protected-surface enforcement (all input paths) ----
     if let Some(path) = element_path.clone() {
         // Element actions are scoped to their window — the window's owner
         // bundle decides protection.
-        let wid = window_id.ok_or_else(|| {
-            err(ERR_INVALID, "element actions require window_id context")
-        })?;
+        let wid = window_id
+            .ok_or_else(|| err(ERR_INVALID, "element actions require window_id context"))?;
         check_protected_window(wid)?;
         let (_pid, _name, _app, window_ax, _wi) = resolve_ax_window(wid)?;
         let el = resolve_ax_element(&window_ax, &path)?;
         if let Some(fp) = &fingerprint {
             fingerprint_matches(&el, fp)?;
         }
+        if atype == "scroll"
+            || ((atype == "click" || atype == "press")
+                && !ax_actions(&el).iter().any(|a| a == "AXPress"))
+        {
+            let (x, y, w, h) = element_frame(&el);
+            check_point_target(x + w / 2.0, y + h / 2.0, &wi)?;
+        }
         return perform_element_action(&el, atype, &action);
     }
     match atype {
         "key" => {
             check_protected_keyboard()?;
+            if frontmost_pid() != Some(wi.owner_pid) {
+                return Err(err(
+                    ERR_STALE,
+                    "observed app is not frontmost — activate and re-observe",
+                ));
+            }
+            let app_ax = AXUIElement::application(wi.owner_pid);
+            let focused = app_ax.focused_window().map_err(|_| {
+                err(
+                    ERR_STALE,
+                    "cannot prove focused window — refusing keyboard input",
+                )
+            })?;
+            let focused_id = match_winfo_for_ax(wi.owner_pid, &focused).map(|w| w.window_id);
+            if focused_id != Some(wid) {
+                return Err(err(ERR_STALE, "another window is focused — re-observe"));
+            }
             let keys: Vec<String> = action
                 .get("keys")
                 .and_then(Value::as_array)
@@ -1110,17 +1469,17 @@ fn act(params: &Value) -> Result<Value> {
                     ))
                 }
             };
-            check_protected_point(px, py)?;
+            check_point_target(px, py, &wi)?;
             match atype {
-                "click" => mouse_move_and_click(px, py),
-                "press" => mouse_move_and_click(px, py),
+                "click" => mouse_move_and_click(px, py)?,
+                "press" => mouse_move_and_click(px, py)?,
                 "scroll" => {
                     let dir = action
                         .get("direction")
                         .and_then(Value::as_str)
                         .unwrap_or("down");
                     let amount = action.get("amount").and_then(Value::as_i64).unwrap_or(3) as i32;
-                    scroll_at(px, py, dir, amount);
+                    scroll_at(px, py, dir, amount)?;
                 }
                 _ => unreachable!(),
             }
@@ -1161,11 +1520,125 @@ fn perform_element_action(el: &AXUIElement, atype: &str, action: &Value) -> Resu
                 .and_then(Value::as_str)
                 .unwrap_or("down");
             let amount = action.get("amount").and_then(Value::as_i64).unwrap_or(3) as i32;
-            scroll_at(x + w / 2.0, y + h / 2.0, dir, amount);
+            scroll_at(x + w / 2.0, y + h / 2.0, dir, amount)?;
             Ok(json!({"ok": true, "detail": "scroll delivered"}))
         }
-        _ => Err(err(ERR_INVALID, format!("unknown element action {atype:?}"))),
+        _ => Err(err(
+            ERR_INVALID,
+            format!("unknown element action {atype:?}"),
+        )),
     }
 }
 
 fn release_held() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "read-only live capture; requires Finder and Screen Recording permission"]
+    fn live_window_capture() {
+        let Ok((pid, _)) = resolve_app("Finder") else {
+            panic!("Finder not found")
+        };
+        let root = AXUIElement::application(pid).main_window().unwrap();
+        let wi = match_winfo_for_ax(pid, &root).expect("unambiguous Finder window");
+        match capture_png(Some(wi.window_id)) {
+            Ok((png, w, h, _)) => assert!(!png.is_empty() && w > 0 && h > 0),
+            Err(e) => panic!("capture failed: {}", e.message),
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only live AX check; requires Finder and Accessibility permission"]
+    fn live_main_window_is_not_application_root() {
+        let Ok((pid, _)) = resolve_app("Finder") else {
+            panic!("Finder not found")
+        };
+        let app = AXUIElement::application(pid);
+        let root = app.main_window().unwrap();
+        assert_eq!(ax_attr_string(&root, "AXRole").as_deref(), Some("AXWindow"));
+        let Ok(out) = observe(&json!({"app": "Finder", "max_depth": 2, "max_elements": 8})) else {
+            panic!("live observation failed")
+        };
+        assert_eq!(out["elements"][0]["role"], "AXWindow");
+        root.set_messaging_timeout(0.2).unwrap();
+        assert_eq!(ax_attr_string(&root, "AXRole").as_deref(), Some("AXWindow"));
+    }
+
+    #[test]
+    fn window_visibility_accepts_core_foundation_booleans() {
+        let visible =
+            unsafe { CFType::wrap_under_get_rule(CFBoolean::true_value().as_CFTypeRef()) };
+        let hidden =
+            unsafe { CFType::wrap_under_get_rule(CFBoolean::false_value().as_CFTypeRef()) };
+        assert_eq!(cf_to_f64(&visible), Some(1.0));
+        assert_eq!(cf_to_f64(&hidden), Some(0.0));
+    }
+
+    fn window() -> WinInfo {
+        WinInfo {
+            window_id: 7,
+            owner_pid: 42,
+            owner_name: "Test".into(),
+            name: "Document".into(),
+            layer: 0,
+            x: -100.0,
+            y: 33.0,
+            w: 800.0,
+            h: 600.0,
+            on_screen: true,
+        }
+    }
+
+    #[test]
+    fn window_matching_rejects_auxiliary_or_missing_geometry() {
+        let mut auxiliary = window();
+        auxiliary.h = 33.0;
+        assert!(closest_winfo(vec![auxiliary], -100.0, 33.0, 800.0, 600.0, "Document").is_none());
+        assert!(closest_winfo(vec![window()], f64::MAX, f64::MAX, 0.0, 0.0, "").is_none());
+        assert!(closest_winfo(
+            vec![window(), window()],
+            -100.0,
+            33.0,
+            800.0,
+            600.0,
+            "Document"
+        )
+        .is_none());
+        assert_eq!(
+            closest_winfo(vec![window()], -100.0, 33.0, 800.0, 600.0, "Document")
+                .map(|w| w.window_id),
+            Some(7),
+        );
+    }
+
+    #[test]
+    fn web_origin_protection_uses_parsed_origin_not_substrings() {
+        assert!(protected_web_url(
+            "http://localhost:5173/agents/caber?tab=approvals"
+        ));
+        assert!(protected_web_url("http://127.0.0.1:8081/"));
+        assert!(!protected_web_url("https://outlook.office.com/calendar"));
+        assert!(!protected_web_url("http://localhost.evil.example:5173/"));
+        assert!(!protected_web_url("http://localhost:5173@evil.example/"));
+    }
+
+    #[test]
+    fn observed_identity_and_retina_point_bounds_are_required() {
+        let wi = window();
+        let mut params = json!({"expected_window": {
+            "pid": 42, "title": "Document", "x": -100, "y": 33, "width": 800, "height": 600
+        }});
+        assert!(check_expected_window(&params, &wi).is_ok());
+        params["expected_window"]["x"] = json!(0);
+        assert!(check_expected_window(&params, &wi).is_err());
+        params["expected_window"]["x"] = json!(-100);
+        params["expected_window"]["pid"] = json!(99);
+        assert!(check_expected_window(&params, &wi).is_err());
+        // Outside points fail without enumerating windows or posting input.
+        assert!(check_point_target(1600.0, 1200.0, &wi).is_err());
+        assert!(check_point_target(f64::NAN, 40.0, &wi).is_err());
+    }
+}

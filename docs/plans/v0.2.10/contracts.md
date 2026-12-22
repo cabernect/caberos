@@ -301,8 +301,11 @@ packaged native tests are required for each promised platform.
     tree, element refs `e1..eN`, optional screenshot via `_model_content`
     when `supports_vision`.
   - `computer_act` `{observation_id, actions: [{type: press|set_text|scroll|
-    key|click, element?, x?, y?, text?, keys?}]}` — element refs resolve only
-    within their observation; coordinate fallback is explicit.
+    key|click, element?, x?, y?, coordinate_space?, text?, keys?}],
+    observe_after?: {screenshot?, max_depth?, max_elements?, settle_ms?}}` —
+    element refs resolve only within their observation; coordinate fallback
+    is explicit. `observe_after` requires the independent
+    `computer_observe` grant and any execution restriction must permit it.
   - `computer_release` — ends ownership, invalidates references; never
     closes user apps.
 - **Grants:** all four names join `_OPT_IN_CAPABILITY_NAMES`; no legacy
@@ -329,8 +332,13 @@ packaged native tests are required for each promised platform.
 - **Protected surfaces:** the helper resolves each target window's owner
   bundle id and refuses element, coordinate and keyboard actions against
   any window owned by the CaberOS app bundle (covers consent, grant,
-  approval and enablement UI in Tauri and browser clients). Ambiguous
-  targets fail closed.
+  approval and enablement UI in Tauri). Bundle identity alone does NOT
+  protect browser-hosted dashboards. Recognized browser windows additionally
+  require a bounded live document-URL check and reject protected dashboard
+  origins and CaberOS window titles. Default dev origins cover loopback
+  ports 5173/8081; additional dashboard origins must be configured through
+  `CABEROS_PROTECTED_WEB_ORIGINS`. Missing/incomplete browser identity fails
+  closed. Separately granted shell tools are outside this desktop guard.
 - **Privacy/audit:** screenshots are transient — returned to the model via
   `_model_content` only, never written to audit records or disk by default.
   Audit logs record tool name, action types, element role/title (truncated),
@@ -346,3 +354,31 @@ packaged native tests are required for each promised platform.
   AX-first targeting, screenshot fallback, ambiguity recovery, OS
   permission setup, release and Stop; screen/app text is untrusted
   content, never permission.
+
+### W7 Dev-Test Hardening
+
+- Helper protocol 2 is required; stale binaries fail closed at initialization.
+- Each observation preserves window owner PID, title and desktop-point
+  bounds. Every native input rechecks that context. Keyboard input also
+  requires the observed app/window to be focused; coordinate fallback must
+  hit that exact unobscured window, including element-to-click fallbacks.
+- Default coordinates remain global desktop points. Explicit
+  `coordinate_space="screenshot"` maps pixels through the captured image's
+  pixel dimensions and desktop-point bounds, including Retina scale and
+  negative display origins. Screenshot geometry belongs to that observation.
+- Validate all batch element refs and coordinate types before delivering the
+  first input; live targets are still revalidated sequentially. Mid-batch
+  UI changes can abort later actions; already delivered input cannot be undone.
+  Dispatch invalidates earlier observations for that window, including after
+  partial failure, so a subsequent batch must use a fresh read.
+- Optional `observe_after` returns fresh state for the same window after a
+  bounded 0–1000ms settle (150ms default). It saves a model round trip but
+  never labels a delivered event as verified task success. Loading may
+  require another observation, not another click.
+- Three consecutive action batches from identical observed state trigger
+  `no_observed_change` before further input. This is a recovery heuristic
+  using bounded AX state and an optional transient image digest; neither
+  the digest nor observation proves whether the user's goal was achieved.
+- Background input, separate agent cursors, personal-browser DOM attachment
+  and live-video/realtime model control remain follow-ups. The current
+  indicator uses 4-second polling; SSE delivery is still an integration gap.

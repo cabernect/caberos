@@ -36,11 +36,48 @@ a GUI-only workflow (menu-bar apps, dialogs, other apps' windows).
    `set_text`, `scroll`, `key`, `click`. Prefer **element refs**
    (accessibility-first); use `x`/`y` coordinates only when no element
    covers the target.
+   Prefer `observe_after={}` to return fresh accessibility state in the
+   same call, or `observe_after={"screenshot": true}` for visual verification.
+   This requires both `computer_act` and `computer_observe` grants.
 4. **Re-observe to verify** — do not assume an action worked because it
    was delivered. The UI changes constantly; stale refs are rejected.
 
 Refs belong to their observation. Any navigation, dialog, or UI change
 means **re-observe before acting again** — never guess at a ref.
+An input batch consumes observations for its window, even after partial
+failure. Use the new refs from `observe_after` or a separate fresh read.
+
+## Targeting and responsiveness
+
+- Pin `window_id` rather than repeatedly observing an app's changing main
+  window. Keyboard input is refused if a different app/window has focus;
+  ask the operator or activate the intended app and observe again.
+- AX frames and default action coordinates are global desktop **points**.
+  Screenshot coordinates are image **pixels**, which differ on Retina
+  displays. When clicking a screenshot, pass
+  `coordinate_space="screenshot"` with coordinates from that observation's
+  image. The runtime maps scale and window offset; never guess a conversion.
+  A moved/resized/retitled window requires a new observation.
+- Use short, known action groups only. Do not reference elements that would
+  appear after navigation/focus changes within the same batch. All existing
+  refs are checked before the first input, then live targets are checked
+  before each action.
+- Tell the operator what you are about to do, and provide a brief update
+  when changing approach or encountering a blocker. Do not spend minutes
+  silently clicking. Do not insert long terminal `sleep` commands; the
+  optional `observe_after.settle_ms` is bounded to 0–1000ms (default 150ms).
+- `effect="unverified"` means input delivery, NOT task success. Inspect the
+  returned observation. If loading is unfinished, observe again rather than
+  reissuing the input.
+- After three attempts without visible progress, stop and explain what
+  failed; ask the operator rather than trying arbitrary coordinates. The
+  runtime also refuses more input after three batches from identical
+  observed states (`no_observed_change`). Incomplete AX state may need a
+  screenshot or a more detailed observation, not more clicks.
+- Do not switch apps/browser profiles or use terminal/AppleScript input
+  as a workaround for a refused desktop action. Explain a proposed switch
+  to the operator first. Existing browser login sessions are not shared
+  automatically with the managed browser.
 
 ## Fallbacks and recovery
 
@@ -66,6 +103,11 @@ means **re-observe before acting again** — never guess at a ref.
   CaberOS app (approval prompts, permission dialogs, grant controls)
   are refused in code — do not try element, coordinate or keyboard
   workarounds; ask the operator to decide.
+  Recognized browser windows are also checked against the current document
+  URL and CaberOS window titles. If page identity cannot be read or checked
+  within bounds, input is refused. The operator must configure
+  `CABEROS_PROTECTED_WEB_ORIGINS` for additional dashboard origins; never
+  treat this protection as permission to operate other consent UIs.
 - **Never type secrets** (passwords, keys, tokens) into apps unless the
   operator explicitly asked for that specific entry in this conversation.
 - **Stop means stop.** If the operator stops the run or says stop,
@@ -75,6 +117,9 @@ means **re-observe before acting again** — never guess at a ref.
   configured model provider. Capture only what the task needs
   (window scope by default); do not screenshot unrelated private
   windows "just in case".
+- **Shared input:** coordinate fallback uses the operator's real cursor and
+  keyboard focus. Ask them not to interact with the target during a short
+  action batch. Background input and live-video control are not implemented.
 
 ## Setup (first run on a machine)
 

@@ -122,17 +122,55 @@ authority. App activation is an action, not a read-only listing.
   Include self-approval/grant-expansion attempts through native/browser
   controls and every input mode, normal completion/failure cleanup and
   rejection of references from a previous run.
-  **Partial:** `tests/test_desktop.py` (39 tests) covers opt-in grants,
+  **Partial:** `tests/test_desktop.py` covers opt-in grants,
   trigger/sub-agent denial, forced approval, ownership conflicts, stale/
   foreign/expired refs, element staleness, protected surfaces on all three
   input paths, permission denial, vision gating, tool validation.
   Remaining: owner races under concurrency, Stop mid-action, native
   adapter contract tests (need the real helper), packaged journeys.
+- Dev-test follow-up: explicit screenshot-pixel mapping with Retina/offset
+  geometry, observation-bound native input, wrong-focus/obscured-window
+  refusal, batch prevalidation, protocol-2 handshake and browser-hosted
+  dashboard origin checks. `computer_act(observe_after=...)` returns state
+  without a separate model turn (requires observe grant); repeated identical
+  states trigger bounded recovery. AX reporting is requested for
+  Chromium/Electron and native traversals are bounded by node/time budgets.
+  Screenshots stay transient; malformed multimodal bodies now use content
+  parts and include observation refs/metadata, not an image-only dict.
+  Background input, DOM attachment and continuous-video control are not
+  implemented. See the D10 dev-test hardening addendum and EN/VI
+  `guides/computer-use` docs.
+- Live finding resolved: helper capture hung because TCC state for the
+  ad-hoc-signed dev binary went stale across rebuilds. Fixed by stable
+  signing + managed install path (`scripts/build-desktop-helper.sh`);
+  verified live through the real helper. See the
+  [hardening evidence](test_result/2026-12-22-w7-hardening.md).
 - [ ] W7.9 Exercise packaged builds on each promised platform with synthetic
   apps/data: inspect a labeled control, act by element, verify state, then
   prove screenshot/coordinate fallback on an inaccessible control. Verify
   permission setup, indicator, Stop and cleanup without real messages,
   purchases or destructive actions. Update EN/VI guides and record evidence.
+  **Open decision — release signing identity (surfaced by the dev-machine
+  TCC incident, see [hardening evidence](test_result/2026-12-22-w7-hardening.md)).
+  macOS binds Accessibility/Screen Recording grants to the binary's code
+  identity, and stale state can hang capture rather than deny cleanly, so
+  the choice affects every user's upgrade experience:
+  1. *Unsigned/ad-hoc (status quo)*: quarantine bypass needed; grants die
+     on every update because each build has a different cdhash. Users
+     re-grant permissions per upgrade — worst case the same poisoning
+     behavior appears on user machines.
+  2. *Consistent self-signed certificate*: one locally created code-signing
+     certificate (no Apple account needed) signs every release. Quarantine
+     bypass still needed, but the stable identity means TCC grants survive
+     updates — continuity of identity, not proof of authenticity. Requires
+     protecting the private key (CI secret) and choosing a long expiry.
+     Notable fit for a free/open-source macOS app with permission-heavy
+     features.
+  3. *Apple Developer ID + notarization ($99/yr)*: no quarantine warning,
+     grants survive updates, full distribution trust.
+  Whichever row is chosen, W7.9 evidence must include upgrading across two
+  signed builds and confirming Accessibility/Screen Recording grants and
+  capture survive without re-prompting or hangs.
 
 ## Non-Goals
 

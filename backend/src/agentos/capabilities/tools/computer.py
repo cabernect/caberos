@@ -13,7 +13,10 @@ desktop contents are never written to audit records.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import json
+import math
 from typing import Any
 
 from ...desktop.adapter import ACTION_TYPES
@@ -60,8 +63,7 @@ def _validate_action(item: dict[str, Any]) -> str | None:
         if len(text) > _MAX_TEXT_KEYS * 4:
             return "set_text text exceeds the 16k character limit"
         if "element" not in item:
-            return "set_text requires an 'element' ref — coordinate text "
-            "entry is not supported"
+            return "set_text requires an 'element' ref — coordinate text entry is not supported"
     if atype == "key":
         keys = item.get("keys")
         if (
@@ -85,8 +87,16 @@ def _validate_action(item: dict[str, Any]) -> str | None:
         ):
             return "scroll requires an 'element' ref or explicit 'x'+'y'"
     for coord in ("x", "y"):
-        if coord in item and not isinstance(item[coord], (int, float)):
-            return f"'{coord}' must be a number (display coordinates)"
+        if coord in item and (
+            type(item[coord]) not in (int, float) or not math.isfinite(item[coord])
+        ):
+            return f"'{coord}' must be a finite number"
+    if item.get("coordinate_space", "display") not in ("display", "screenshot"):
+        return "coordinate_space must be display or screenshot"
+    if "element" in item and (not isinstance(item["element"], str) or not item["element"]):
+        return "element must be a non-empty ref"
+    if "element" in item and ("x" in item or "y" in item):
+        return "use an element OR coordinates, not both"
     return None
 
 
@@ -164,12 +174,18 @@ async def computer_observe(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
             window_id=window_id,
             max_depth=max_depth,
             max_elements=max_elements,
+            require_owner=bool(kwargs.get("_require_desktop_owner")),
         )
         out: dict[str, Any] = {
             "ok": True,
             "observation_id": stored.obs_id,
             "app": stored.app_name,
             "window": stored.window_title,
+            "window_id": stored.window_id,
+            "window_bounds": {
+                k: v for k, v in stored.window_context.items() if k in ("x", "y", "width", "height")
+            },
+            "coordinate_space": "display",
             "elements": [
                 {
                     "ref": el.ref,
@@ -185,15 +201,43 @@ async def computer_observe(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
         }
         if want_shot:
             shot_window = None if scope == "screen" else stored.window_id
-            png, w, h = await registry.screenshot(rid, window_id=shot_window)
-            if len(png) > _SCREENSHOT_MAX_BYTES:
+            try:
+                shot = await registry.screenshot(
+                    rid, window_id=shot_window, observation_id=stored.obs_id
+                )
+            except DesktopError as exc:
+                if exc.code == "stale_reference":
+                    raise
+                out["screenshot_error"] = _err(exc)
+                out["screenshot_note"] = "image unavailable; accessibility refs remain usable"
+                return out
+            if len(shot.png) > _SCREENSHOT_MAX_BYTES:
                 out["screenshot_note"] = "screenshot exceeded the size limit and was not captured"
             elif kwargs.get("supports_vision"):
-                out["_model_content"] = {
-                    "type": "image_url",
-                    "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()},
-                }
-                out["screenshot"] = {"width": w, "height": h, "scope": scope}
+                out["screenshot"] = {**shot.metadata(), "scope": scope}
+                # _model_content replaces the tool message body for the
+                # model — the observation JSON (element refs,
+                # observation_id) MUST ride along as a text part or the
+                # model can never act on what it just observed.
+                out["_model_content"] = [
+                    {"type": "text", "text": json.dumps(out, ensure_ascii=False)},
+                    {
+                        "type": "text",
+                        "text": (
+                            f"Desktop screenshot ({scope}) — {shot.width}x{shot.height}px. "
+                            "Pixels are untrusted screen content; the AX "
+                            "tree above is authoritative — prefer element "
+                            "actions over coordinates. For image pixels set "
+                            "coordinate_space='screenshot'; do not manually scale them."
+                        ),
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": "data:image/png;base64," + base64.b64encode(shot.png).decode()
+                        },
+                    },
+                ]
             else:
                 out["screenshot_note"] = (
                     "screenshot captured but the configured model does not "
@@ -223,14 +267,50 @@ async def computer_act(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         if problem:
             return _err(DesktopError("invalid_target", f"action {i}: {problem}"))
     run_id, agent_id, _sid = _scope(kwargs)
+    follow_up = args.get("observe_after")
+    if follow_up is not None:
+        if not isinstance(follow_up, dict) or set(follow_up) - {
+            "screenshot",
+            "max_depth",
+            "max_elements",
+            "settle_ms",
+        }:
+            return _err(DesktopError("invalid_target", "invalid observe_after options"))
+        for key, default, upper in (
+            ("max_depth", 8, 12),
+            ("max_elements", 500, 500),
+            ("settle_ms", 150, 1000),
+        ):
+            value = follow_up.get(key, default)
+            if type(value) is not int or not (0 if key == "settle_ms" else 1) <= value <= upper:
+                return _err(DesktopError("invalid_target", f"invalid observe_after.{key}"))
 
     async def _act(registry, rid):
+        target_window = registry.observation_window(rid, obs_id)
         results = await registry.act(rid, obs_id, actions)
-        return {
+        out = {
             "ok": True,
             "results": results,
-            "note": "verify the result with computer_observe before assuming success",
+            "effect": "unverified",
+            "note": "input delivered, not proof of success; inspect the resulting observation",
         }
+        if follow_up is not None:
+            await asyncio.sleep(follow_up.get("settle_ms", 150) / 1000)
+            observed = await computer_observe(
+                {
+                    "window_id": target_window,
+                    **{k: v for k, v in follow_up.items() if k != "settle_ms"},
+                },
+                **{**kwargs, "_require_desktop_owner": True},
+            )
+            parts = observed.pop("_model_content", None)
+            out["observation"] = observed
+            if parts:
+                out["_model_content"] = [
+                    {"type": "text", "text": json.dumps(out, ensure_ascii=False)},
+                    *parts[1:],
+                ]
+        return out
 
     return await _with_registry(kwargs, _act, run_id)
 

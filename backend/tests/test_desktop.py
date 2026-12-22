@@ -2,10 +2,12 @@
 surfaces, tool validation and mediation gates. All run against
 FixtureAdapter: no real desktop or helper process required."""
 
+import json
 import time
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import select
 
 from agentos.capabilities.builtin import register_builtin_capabilities
 from agentos.capabilities.registry import registry
@@ -22,6 +24,7 @@ from agentos.desktop.errors import (
 )
 from agentos.desktop.fixture import FixtureAdapter
 from agentos.desktop.registry import DesktopRegistry
+from agentos.models.audit import AuditRecord
 from agentos.syscall.mediator import SyscallHandler
 from agentos.syscall.protocol import ToolCall
 
@@ -233,6 +236,154 @@ class TestProtectedSurfaces:
         assert len(adapter.act_log) == 1
 
 
+class TestDesktopRecovery:
+    async def test_failed_screenshot_preserves_accessibility_refs(self):
+        reg, adapter = _desktop()
+        adapter.set_permission("screen_recording", "denied")
+        out = await computer_tools.computer_observe(
+            {"app": "TextEdit", "screenshot": True}, **_kwargs(reg, supports_vision=True)
+        )
+        assert out["ok"] is True
+        assert out["elements"][0]["ref"] == "e1"
+        assert out["screenshot_error"]["code"] == PERMISSION_DENIED
+        assert "_model_content" not in out
+
+    async def test_follow_up_does_not_reacquire_released_ownership(self):
+        class ReleasedAfterActRegistry(DesktopRegistry):
+            async def act(self, run_id, obs_id, actions):
+                result = await super().act(run_id, obs_id, actions)
+                await self.release_for_run(run_id)
+                return result
+
+        _, adapter = _desktop()
+        reg = ReleasedAfterActRegistry(adapter)
+        before = await computer_tools.computer_observe({"app": "TextEdit"}, **_kwargs(reg))
+        out = await computer_tools.computer_act(
+            {
+                "observation_id": before["observation_id"],
+                "actions": [{"type": "press", "element": "e1"}],
+                "observe_after": {"settle_ms": 0},
+            },
+            **_kwargs(reg),
+        )
+        assert out["ok"] is True  # input was delivered before release
+        assert out["observation"]["code"] == UNAVAILABLE
+        assert reg.owner_run_id() is None
+
+    async def test_input_consumes_observations_for_its_window(self):
+        reg, adapter = _desktop()
+        older, _ = await reg.observe("run-1", "agent-1", "sess-1", app="TextEdit")
+        newest, _ = await reg.observe("run-1", "agent-1", "sess-1", app="TextEdit")
+        await reg.act("run-1", newest.obs_id, [{"type": "press", "element": "e1"}])
+        for obs in (older, newest):
+            with pytest.raises(DesktopError) as exc:
+                await reg.act("run-1", obs.obs_id, [{"type": "press", "element": "e1"}])
+            assert exc.value.code == STALE_REFERENCE
+        assert len(adapter.act_log) == 1
+
+    async def test_repeated_unchanged_state_stops_more_input(self):
+        reg, adapter = _desktop()
+        for _ in range(3):
+            stored, _ = await reg.observe("run-1", "agent-1", "sess-1", app="TextEdit")
+            await reg.act("run-1", stored.obs_id, [{"type": "press", "element": "e1"}])
+        stored, _ = await reg.observe("run-1", "agent-1", "sess-1", app="TextEdit")
+        with pytest.raises(DesktopError) as exc:
+            await reg.act("run-1", stored.obs_id, [{"type": "press", "element": "e1"}])
+        assert exc.value.code == "no_observed_change"
+        assert len(adapter.act_log) == 3
+
+    async def test_screenshot_pixels_map_to_retina_window_points(self):
+        reg, adapter = _desktop()
+        adapter.apps[0].windows[0] = DesktopWindow(1, "Doc", -100, 33, 800, 600)
+        adapter.screenshot_size = (1600, 1200)
+        out = await computer_tools.computer_observe(
+            {"app": "TextEdit", "screenshot": True}, **_kwargs(reg, supports_vision=True)
+        )
+        shot = out["screenshot"]
+        assert shot["coordinate_space"] == "screenshot"
+        assert shot["bounds"] == {"x": -100, "y": 33, "width": 800, "height": 600}
+        result = await computer_tools.computer_act(
+            {
+                "observation_id": out["observation_id"],
+                "actions": [
+                    {"type": "click", "x": 800, "y": 600, "coordinate_space": "screenshot"}
+                ],
+            },
+            **_kwargs(reg),
+        )
+        assert result["ok"] is True
+        assert adapter.act_log[-1]["x"] == 300
+        assert adapter.act_log[-1]["y"] == 333
+
+    async def test_unknown_later_ref_does_not_deliver_first_key(self):
+        reg, adapter = _desktop()
+        stored, _ = await reg.observe("run-1", "agent-1", "sess-1", app="TextEdit")
+        with pytest.raises(DesktopError):
+            await reg.act(
+                "run-1",
+                stored.obs_id,
+                [{"type": "key", "keys": ["cmd", "l"]}, {"type": "press", "element": "e7"}],
+            )
+        assert adapter.act_log == []
+
+    async def test_observation_cannot_redirect_to_another_window(self):
+        reg, adapter = _desktop()
+        stored, _ = await reg.observe("run-1", "agent-1", "sess-1", app="TextEdit")
+        with pytest.raises(DesktopError):
+            await reg.act(
+                "run-1",
+                stored.obs_id,
+                [{"type": "press", "element": "e1", "window_id": 999}],
+            )
+        assert adapter.act_log == []
+
+    async def test_moved_window_requires_new_observation(self):
+        reg, adapter = _desktop()
+        stored, _ = await reg.observe("run-1", "agent-1", "sess-1", app="TextEdit")
+        adapter.apps[0].windows[0].x = 100
+        with pytest.raises(DesktopError) as exc:
+            await reg.act("run-1", stored.obs_id, [{"type": "click", "x": 20, "y": 30}])
+        assert exc.value.code == STALE_REFERENCE
+        assert adapter.act_log == []
+
+    async def test_keyboard_cannot_go_to_different_app(self):
+        reg, adapter = _desktop()
+        stored, _ = await reg.observe("run-1", "agent-1", "sess-1", app="TextEdit")
+        adapter.apps[0].active = False
+        adapter.add_app("Other", active=True, windows=[_window(2)])
+        with pytest.raises(DesktopError):
+            await reg.act("run-1", stored.obs_id, [{"type": "key", "keys": ["return"]}])
+        assert adapter.act_log == []
+
+    async def test_act_can_return_fresh_observation_and_image(self):
+        reg, _ = _desktop()
+        kw = _kwargs(reg, supports_vision=True)
+        before = await computer_tools.computer_observe({"app": "TextEdit"}, **kw)
+        out = await computer_tools.computer_act(
+            {
+                "observation_id": before["observation_id"],
+                "actions": [{"type": "press", "element": "e1"}],
+                "observe_after": {"screenshot": True},
+            },
+            **kw,
+        )
+        assert out["ok"] is True
+        assert out["observation"]["observation_id"] != before["observation_id"]
+        parts = out["_model_content"]
+        assert json.loads(parts[0]["text"])["observation"]["elements"]
+        assert any(p["type"] == "image_url" for p in parts)
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf"), True])
+    async def test_nonfinite_or_boolean_coordinates_are_rejected(self, value):
+        reg, adapter = _desktop()
+        out = await computer_tools.computer_act(
+            {"observation_id": "obs_1", "actions": [{"type": "click", "x": value, "y": 0}]},
+            **_kwargs(reg),
+        )
+        assert out["code"] == "invalid_target"
+        assert adapter.act_log == []
+
+
 class TestPermissions:
     async def test_accessibility_denied(self):
         reg, adapter = _desktop()
@@ -336,7 +487,14 @@ class TestToolValidation:
         out = await computer_tools.computer_observe({"app": "TextEdit", "screenshot": True}, **kw)
         assert out["ok"] is True
         assert "_model_content" in out
-        assert out["_model_content"]["image_url"]["url"].startswith("data:image/png")
+        parts = out["_model_content"]
+        assert isinstance(parts, list)
+        image_parts = [p for p in parts if p.get("type") == "image_url"]
+        assert image_parts and image_parts[0]["image_url"]["url"].startswith("data:image/png")
+        # The observation JSON must ride along — the model needs
+        # observation_id + element refs to act on what it just saw.
+        text_parts = [p for p in parts if p.get("type") == "text"]
+        assert any("observation_id" in p.get("text", "") for p in text_parts)
 
     async def test_observe_screenshot_without_vision(self):
         reg, _ = _desktop()
@@ -390,6 +548,60 @@ def desktop_reg(monkeypatch):
 
 
 class TestMediation:
+    async def test_follow_up_observation_requires_its_own_grant(self, db, workspace, desktop_reg):
+        reg, adapter = desktop_reg
+        stored, _ = await reg.observe("run-1", "test-agent", "sess-1", app="TextEdit")
+        handler = SyscallHandler(db=db, workspace_path=workspace)
+        config = _agent_config(["computer_act"])
+        config.yolo_mode = True
+        result = await handler.mediate(
+            call=ToolCall(
+                id="a",
+                name="computer_act",
+                args={
+                    "observation_id": stored.obs_id,
+                    "actions": [{"type": "press", "element": "e1"}],
+                    "observe_after": {},
+                },
+            ),
+            session=_session(),
+            agent_config=config,
+            run_id="run-1",
+        )
+        assert result.allowed is False
+        assert "computer_observe" in result.denied_reason
+        assert adapter.act_log == []
+
+    async def test_follow_up_image_crosses_mediation_not_audit(self, db, workspace, desktop_reg):
+        reg, _ = desktop_reg
+        stored, _ = await reg.observe("run-1", "test-agent", "sess-1", app="TextEdit")
+        handler = SyscallHandler(db=db, workspace_path=workspace)
+        handler.supports_vision = True
+        config = _agent_config(["computer_act", "computer_observe"])
+        config.yolo_mode = True
+        result = await handler.mediate(
+            call=ToolCall(
+                id="a",
+                name="computer_act",
+                args={
+                    "observation_id": stored.obs_id,
+                    "actions": [{"type": "press", "element": "e1"}],
+                    "observe_after": {"screenshot": True, "settle_ms": 0},
+                },
+            ),
+            session=_session(),
+            agent_config=config,
+            run_id="run-1",
+        )
+        assert result.allowed is True
+        assert result.output["observation"]["ok"] is True
+        assert any(p["type"] == "image_url" for p in result.model_content)
+        audit = (
+            await db.execute(select(AuditRecord).where(AuditRecord.call_id == "a"))
+        ).scalar_one()
+        assert "base64" not in audit.result
+        assert "_model_content" not in audit.result
+
     async def test_legacy_all_tools_grant_excludes_desktop(self, db, workspace, desktop_reg):
         """capabilities=None must never silently enable desktop access."""
         handler = SyscallHandler(db=db, workspace_path=workspace)
