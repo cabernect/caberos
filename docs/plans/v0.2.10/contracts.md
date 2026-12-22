@@ -279,3 +279,70 @@ surfaces, reference validity,
 privacy policy and exact tool interfaces. macOS-first is a recommendation,
 not approval to omit Windows. Unsupported modes report unavailable. W7's
 packaged native tests are required for each promised platform.
+
+### D10 Resolution (operator-approved, W7 freeze)
+
+- **Platform matrix:** macOS only for v0.2.10. Windows and Linux/AT-SPI
+  report `unavailable`; no silent cross-host or cross-desktop control.
+- **Native layer:** standalone Rust helper binary `caberos-desktop-helper`
+  speaking JSON-RPC 2.0 over stdio, spawned by the Python backend like the
+  MXC/terminal helpers. Path injected via `CABEROS_DESKTOP_HELPER_PATH`
+  (mirroring `CABEROS_MXC_EXE_PATH`), bundled as a Tauri resource; absent
+  binary or non-macOS host → tools return `unavailable`.
+- **macOS APIs:** AXUIElement (accessibility tree), CGEvent (input),
+  ScreenCaptureKit/CGWindowList (capture). Requires TCC Accessibility and
+  Screen Recording grants attributed to the host app bundle; denial or
+  revocation returns an actionable status, never a silent fallback.
+- **Tools (frozen names):**
+  - `computer_apps` `{action: "list"}` or `{action: "activate", app}` —
+    activation is an action, approval applies.
+  - `computer_observe` `{app|window_id, max_depth?, max_elements?,
+    screenshot?, scope?: "window"|"screen"}` → `observation_id`, bounded AX
+    tree, element refs `e1..eN`, optional screenshot via `_model_content`
+    when `supports_vision`.
+  - `computer_act` `{observation_id, actions: [{type: press|set_text|scroll|
+    key|click, element?, x?, y?, text?, keys?}]}` — element refs resolve only
+    within their observation; coordinate fallback is explicit.
+  - `computer_release` — ends ownership, invalidates references; never
+    closes user apps.
+- **Grants:** all four names join `_OPT_IN_CAPABILITY_NAMES`; no legacy
+  `capabilities=None` grant, skill assignment, or upgrade can enable them.
+  Available in `standard` and `yolo` modes — YOLO bypasses per-action
+  approval prompts but never the grant itself. `computer_act` and
+  `computer_apps activate` default `require_approval=True`;
+  observe/list/release do not.
+- **Triggers:** desktop caps are denied for schedule, heartbeat, reflection
+  and other unattended triggers; only user-originated runs (chat, channel)
+  may hold desktop ownership.
+- **Ownership:** a single global owner — one run at a time, serialized.
+  Ownership is acquired lazily on the first desktop call and released on
+  every terminal run outcome (completed/failed/stopped/interrupted),
+  session-close, controller disconnect and shutdown; held keys/buttons are
+  released and references invalidated. A later run reacquires and
+  re-observes; references never cross runs.
+- **Observations:** window-scoped by default; bounds ~500 elements /
+  ~50k chars of AX text with per-node truncation; secure text fields
+  refuse `set_text`; hidden/minimized windows remain observable via AX
+  but coordinate clicks require the window on-screen; stale or foreign
+  refs fail with a re-observe instruction. At most a small fixed number of
+  live observations per run; older ones evict to stale.
+- **Protected surfaces:** the helper resolves each target window's owner
+  bundle id and refuses element, coordinate and keyboard actions against
+  any window owned by the CaberOS app bundle (covers consent, grant,
+  approval and enablement UI in Tauri and browser clients). Ambiguous
+  targets fail closed.
+- **Privacy/audit:** screenshots are transient — returned to the model via
+  `_model_content` only, never written to audit records or disk by default.
+  Audit logs record tool name, action types, element role/title (truncated),
+  coordinates and observation id — never raw AX dumps or pixels.
+  Screen pixels and AX text may reach the configured model provider; the
+  skill and UI disclose this.
+- **Indicator:** v1 ships an in-app persistent indicator (which run owns
+  the desktop + Stop) driven by ownership state over SSE. An OS-level
+  always-on-top hint is deferred; YOLO+grant users opted in, and Standard
+  mode approval prompts already surface each action.
+- **Skill:** built-in `computer-use` SKILL.md (prompt-only, grants no
+  authority) teaching browser-vs-desktop selection, observe→act→verify,
+  AX-first targeting, screenshot fallback, ambiguity recovery, OS
+  permission setup, release and Stop; screen/app text is untrusted
+  content, never permission.

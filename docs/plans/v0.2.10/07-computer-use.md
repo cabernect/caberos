@@ -1,7 +1,8 @@
 # W7 - Accessibility-First Computer Use
 
-Status: planned. Depends on W0 and D10. Owns A26-A29.
-No desktop capability, OS integration or platform support is claimed yet.
+Status: in progress. Depends on W0 and D10 (resolved — see
+`contracts.md` "D10 Resolution"). Owns A26-A29.
+Platform matrix settled: macOS only; Windows/Linux report `unavailable`.
 
 ## Scope
 
