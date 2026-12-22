@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import require_operator
 from ..config import env_pinned, settings
-from ..db import get_db
+from ..db import get_db, retry_locked_transaction
 from ..models.operator import Operator, OperatorAuditLog
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
@@ -516,38 +516,43 @@ async def put_tool_binding(
         if not service_search and (req.model is None or not req.model.strip()):
             raise HTTPException(status_code=422, detail="a model name is required")
 
-    binding = await db.scalar(select(ToolBinding).where(ToolBinding.key == key))
-    if binding is not None:
-        if req.expected_revision is not None and req.expected_revision != binding.revision:
-            raise HTTPException(
-                status_code=409,
-                detail=f"binding changed since you loaded it "
-                f"(revision {binding.revision}) — reload and retry",
+    async def _save() -> None:
+        # Re-read inside the retry — a lock rollback expires ORM state and
+        # discards the mutations, so fetch + check + write all re-apply.
+        binding = await db.scalar(select(ToolBinding).where(ToolBinding.key == key))
+        if binding is not None:
+            if req.expected_revision is not None and req.expected_revision != binding.revision:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"binding changed since you loaded it "
+                    f"(revision {binding.revision}) — reload and retry",
+                )
+            binding.provider_id = provider.id if provider else None
+            binding.model = req.model.strip() if req.model else ""
+            binding.options = json.dumps(options)
+            binding.revision += 1
+        else:
+            binding = ToolBinding(
+                id=str(uuid.uuid4()),
+                key=key,
+                provider_id=provider.id if provider else None,
+                model=req.model.strip() if req.model else "",
+                options=json.dumps(options),
+                revision=1,
             )
-        binding.provider_id = provider.id if provider else None
-        binding.model = req.model.strip() if req.model else ""
-        binding.options = json.dumps(options)
-        binding.revision += 1
-    else:
-        binding = ToolBinding(
-            id=str(uuid.uuid4()),
-            key=key,
-            provider_id=provider.id if provider else None,
-            model=req.model.strip() if req.model else "",
-            options=json.dumps(options),
-            revision=1,
-        )
-        db.add(binding)
+            db.add(binding)
 
-    db.add(
-        OperatorAuditLog(
-            id=str(uuid.uuid4()),
-            operator_id=operator.id,
-            action="tool_binding.update",
-            target=f"{key} rev {binding.revision}",
+        db.add(
+            OperatorAuditLog(
+                id=str(uuid.uuid4()),
+                operator_id=operator.id,
+                action="tool_binding.update",
+                target=f"{key} rev {binding.revision}",
+            )
         )
-    )
-    await db.commit()
+        await db.commit()
+
+    await retry_locked_transaction(_save, db, "update tool binding")
     return await _binding_out(db, spec)
 
 
@@ -562,14 +567,21 @@ async def reset_tool_binding(
         raise HTTPException(status_code=404, detail=f"unknown tool binding: {key}")
     binding = await db.scalar(select(ToolBinding).where(ToolBinding.key == key))
     if binding is not None:
-        await db.delete(binding)
-        db.add(
-            OperatorAuditLog(
-                id=str(uuid.uuid4()),
-                operator_id=operator.id,
-                action="tool_binding.reset",
-                target=key,
+
+        async def _reset() -> None:
+            # Re-fetch inside the retry — a lock rollback expires ORM state.
+            row = await db.scalar(select(ToolBinding).where(ToolBinding.key == key))
+            if row is not None:
+                await db.delete(row)
+            db.add(
+                OperatorAuditLog(
+                    id=str(uuid.uuid4()),
+                    operator_id=operator.id,
+                    action="tool_binding.reset",
+                    target=key,
+                )
             )
-        )
-        await db.commit()
+            await db.commit()
+
+        await retry_locked_transaction(_reset, db, "reset tool binding")
     return await _binding_out(db, spec)

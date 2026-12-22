@@ -18,7 +18,7 @@ only needed for the HTTP/SSE transport (reconnectable streams).
 import asyncio
 from dataclasses import dataclass, field
 
-from .db import async_session_factory
+from .db import async_session_factory, retry_locked_transaction
 from .notifications import call_brief, create_notification, one_line
 from .pipeline import Attachment
 from .runner import run_agent
@@ -38,35 +38,40 @@ async def _notify_run_event(
     action_path = f"/agents/{agent_id}/chat?session={session_id}"
     try:
         async with async_session_factory() as db:
-            if excerpt_reply:
-                # run_completed carries the tail of the assistant reply so the
-                # ping itself tells the operator what came back.
-                from sqlalchemy import select
 
-                from .models.run import Message
+            async def _notify() -> None:
+                nonlocal message
+                if excerpt_reply:
+                    # run_completed carries the tail of the assistant reply so
+                    # the ping itself tells the operator what came back.
+                    from sqlalchemy import select
 
-                last = await db.scalar(
-                    select(Message.content)
-                    .where(Message.run_id == run_id, Message.role == "assistant")
-                    .order_by(Message.seq.desc())
-                    .limit(1)
+                    from .models.run import Message
+
+                    last = await db.scalar(
+                        select(Message.content)
+                        .where(Message.run_id == run_id, Message.role == "assistant")
+                        .order_by(Message.seq.desc())
+                        .limit(1)
+                    )
+                    if last:
+                        from .notifications import one_line
+
+                        message = one_line(last)
+                await create_notification(
+                    db,
+                    notification_type=notification_type,
+                    severity=severity,
+                    title=title,
+                    message=message,
+                    action_path=action_path,
+                    entity_id=run_id,
+                    entity_type="run",
+                    agent_id=agent_id,
                 )
-                if last:
-                    from .notifications import one_line
+                await db.commit()
 
-                    message = one_line(last)
-            await create_notification(
-                db,
-                notification_type=notification_type,
-                severity=severity,
-                title=title,
-                message=message,
-                action_path=action_path,
-                entity_id=run_id,
-                entity_type="run",
-                agent_id=agent_id,
-            )
-            await db.commit()
+            await retry_locked_transaction(_notify, db, "run event notification")
     except Exception:
         import logging
 
@@ -81,15 +86,19 @@ async def _update_run_status(run_id: str, status: str, error: str | None = None)
 
     try:
         async with async_session_factory() as db:
-            values: dict = {"status": status}
-            if error:
-                values["error"] = error
-            if status in ("completed", "failed", "stopped", "interrupted"):
-                from datetime import UTC, datetime
 
-                values["completed_at"] = datetime.now(UTC)
-            await db.execute(update(Run).where(Run.id == run_id).values(**values))
-            await db.commit()
+            async def _update() -> None:
+                values: dict = {"status": status}
+                if error:
+                    values["error"] = error
+                if status in ("completed", "failed", "stopped", "interrupted"):
+                    from datetime import UTC, datetime
+
+                    values["completed_at"] = datetime.now(UTC)
+                await db.execute(update(Run).where(Run.id == run_id).values(**values))
+                await db.commit()
+
+            await retry_locked_transaction(_update, db, "persist run status")
     except Exception:
         import logging
 

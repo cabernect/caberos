@@ -42,12 +42,20 @@ export function ProvidersSettings() {
   const [loading, setLoading] = useState(true);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [searchParams] = useSearchParams();
-  const initialTab = searchParams.get("tab");
+  const tabParam = searchParams.get("tab");
   const [activeTab, setActiveTab] = useState<SettingsTab>(
-    SETTINGS_TABS.includes(initialTab as SettingsTab)
-      ? (initialTab as SettingsTab)
+    SETTINGS_TABS.includes(tabParam as SettingsTab)
+      ? (tabParam as SettingsTab)
       : "general",
   );
+  // Deep links can arrive while Settings stays mounted (e.g. an update
+  // notification clicked from another page) — resync whenever the query
+  // param changes, not only on first render. Unknown values are ignored.
+  useEffect(() => {
+    if (tabParam && SETTINGS_TABS.includes(tabParam as SettingsTab)) {
+      setActiveTab(tabParam as SettingsTab);
+    }
+  }, [tabParam]);
   const navigate = useNavigate();
   const { confirm, toast } = useConfirm();
 

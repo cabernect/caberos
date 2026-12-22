@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, act, fireEvent } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useNavigate } from "react-router-dom";
 import { ThemeProvider } from "@/lib/theme";
 import { refreshUpdates, resetUpdater } from "@/lib/updater";
 
@@ -159,6 +159,28 @@ describe("General settings (W11 internal catalog)", () => {
     // Its sibling cards remain.
     expect(screen.getByText("Optional Tools & Runtimes")).toBeTruthy();
     expect(screen.getAllByText("Notifications").length).toBeGreaterThan(0);
+  });
+
+  it("resyncs the active tab when ?tab= changes while Settings stays mounted", async () => {
+    function JumpToAbout() {
+      const navigate = useNavigate();
+      return <button onClick={() => navigate("/settings?tab=about")}>jump-to-about</button>;
+    }
+    render(
+      <MemoryRouter initialEntries={["/settings?tab=providers"]}>
+        <ThemeProvider>
+          <ProvidersSettings />
+          <JumpToAbout />
+        </ThemeProvider>
+      </MemoryRouter>,
+    );
+    await act(async () => {});
+    // Providers tab is active — About's manual check is absent.
+    expect(screen.queryByRole("button", { name: "Check for updates" })).toBeNull();
+
+    fireEvent.click(screen.getByText("jump-to-about"));
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "Check for updates" })).toBeInTheDocument();
   });
 
   it("installation-wide capture retention lives here, fetched on mount", async () => {

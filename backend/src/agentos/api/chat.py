@@ -23,7 +23,7 @@ from sqlalchemy import String, and_, case, cast, func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import require_operator
-from ..db import get_db
+from ..db import get_db, retry_locked_transaction
 from ..models.agent import Agent
 from ..models.contact import Contact
 from ..models.operator import Operator
@@ -262,8 +262,17 @@ async def compact_session(
         from ..memory.core import CoreConflict, load_or_pin_core
 
         try:
-            pinned_core = await load_or_pin_core(db, config, session)
-            await db.commit()
+
+            async def _pin_core() -> Any:
+                # Re-read inside the retried op: a lock rollback expires ORM
+                # state, and load_or_pin_core reads session/config attributes.
+                await db.refresh(session)
+                c = await get_active_config(db, agent_id)
+                snapshot = await load_or_pin_core(db, c, session)
+                await db.commit()
+                return snapshot
+
+            pinned_core = await retry_locked_transaction(_pin_core, db, "pin core")
         except CoreConflict as exc:
             raise HTTPException(status_code=409, detail=str(exc))
         system_prompt = assemble_system_prompt(
@@ -276,20 +285,25 @@ async def compact_session(
         # Manual /compact is real work with real tokens — record an honest
         # Run row so the summary call shows up in traces instead of
         # floating run-less in the ledger.
-        compact_run = Run(
-            session_id=session.id,
-            agent_id=agent_id,
-            contact_id=session.contact_id,
-            status="running",
-            trigger="compaction",
-        )
-        db.add(compact_run)
-        await db.flush()
-        # Commit BEFORE the summary call — an uncommitted flush holds
-        # SQLite's single-writer lock across the whole LLM request and
-        # starves the capture/ledger writers (separate sessions), silently
-        # dropping the compaction's observability rows.
-        await db.commit()
+        async def _open_compact_run() -> str:
+            await db.refresh(session)
+            run = Run(
+                session_id=session.id,
+                agent_id=agent_id,
+                contact_id=session.contact_id,
+                status="running",
+                trigger="compaction",
+            )
+            db.add(run)
+            await db.flush()
+            # Commit BEFORE the summary call — an uncommitted flush holds
+            # SQLite's single-writer lock across the whole LLM request and
+            # starves the capture/ledger writers (separate sessions), silently
+            # dropping the compaction's observability rows.
+            await db.commit()
+            return run.id
+
+        compact_run_id = await retry_locked_transaction(_open_compact_run, db, "compact run row")
 
         # Run compaction (force=True) against uncovered originals; the
         # summary already renders inside the result exactly once.
@@ -310,16 +324,28 @@ async def compact_session(
                 accounting=accounting,
                 reserved_tokens=reserved_tokens,
                 session_id=body.session_id,
-                run_id=compact_run.id,
+                run_id=compact_run_id,
             )
         except Exception:
-            compact_run.status = "failed"
-            compact_run.completed_at = datetime.now(UTC)
-            await db.commit()
+
+            async def _fail_compact_run() -> None:
+                run = await db.get(Run, compact_run_id, populate_existing=True)
+                if run is not None:
+                    run.status = "failed"
+                    run.completed_at = datetime.now(UTC)
+                    await db.commit()
+
+            await retry_locked_transaction(_fail_compact_run, db, "compact run fail")
             raise
-        compact_run.status = "completed"
-        compact_run.completed_at = datetime.now(UTC)
-        await db.commit()
+
+        async def _complete_compact_run() -> None:
+            run = await db.get(Run, compact_run_id, populate_existing=True)
+            if run is not None:
+                run.status = "completed"
+                run.completed_at = datetime.now(UTC)
+                await db.commit()
+
+        await retry_locked_transaction(_complete_compact_run, db, "compact run complete")
 
         # Persist summary + coverage + version in one conditional write —
         # only after a valid compaction, even when the text is unchanged
@@ -721,6 +747,23 @@ async def get_session_learning(
                 }
             )
 
+    # Bounded close-retry policy (W5.8): attempts, next eligible retry,
+    # exhaustion, and the redacted last failure — surfaced so the operator
+    # can see WHY a failed close isn't retrying yet.
+    close_retry = None
+    if session.close_retry_state:
+        try:
+            retry_parsed = _j.loads(session.close_retry_state)
+        except (TypeError, ValueError):
+            retry_parsed = None
+        if isinstance(retry_parsed, dict):
+            close_retry = {
+                "attempts": retry_parsed.get("attempts"),
+                "next_retry_at": retry_parsed.get("next_retry_at"),
+                "exhausted": bool(retry_parsed.get("exhausted")),
+                "last_error": retry_parsed.get("last_error"),
+            }
+
     # Learning receipts — the model calls the close itself made, for
     # trace drill-down (never reconstructed from timestamps).
     receipt_rows = list(
@@ -760,10 +803,66 @@ async def get_session_learning(
         "learning_state": state,
         "summary": session.summary,
         "receipt": receipt,
+        "close_retry": close_retry,
         "contributions": contributions,
         "contributions_truncated": len(contributions) >= 100,
         "receipts": receipts,
     }
+
+
+@router.post("/{agent_id}/sessions/{session_id}/retry-close")
+async def retry_session_close(
+    agent_id: str,
+    session_id: str,
+    operator: Operator = Depends(require_operator),
+) -> dict:
+    """Operator retry for a failed or exhausted session close (W5.8).
+
+    Re-arms the persisted backoff policy (``force``) and runs one close
+    attempt on its own DB session — the active-run and CAS guards inside
+    ``close_session`` still apply, so this can never close under live work.
+    """
+    from ..agent_service import get_active_config
+    from ..db import async_session_factory
+    from ..memory.episodic import close_session, spawn_close_task
+
+    async with async_session_factory() as db:
+        session = await db.get(Session, session_id)
+        if session is None or session.agent_id != agent_id:
+            raise HTTPException(status_code=404, detail="Session not found")
+        if session.closed:
+            raise HTTPException(status_code=409, detail="Session already closed")
+
+        # Only retry closes that were actually warranted: a persisted
+        # failed/exhausted attempt, or a session already past the agent's
+        # idle timeout (the sweeper would close it anyway). An active
+        # conversation is never close-eligible through this endpoint.
+        agent_config = await get_active_config(db, agent_id)
+        idle_min = (
+            agent_config.limits.session_idle_timeout_min if agent_config is not None else None
+        )
+        idle_eligible = False
+        last_activity = session.last_activity_at
+        if last_activity is not None and idle_min is not None:
+            if last_activity.tzinfo is None:
+                last_activity = last_activity.replace(tzinfo=UTC)
+            idle_eligible = (datetime.now(UTC) - last_activity).total_seconds() >= idle_min * 60
+        if not session.close_retry_state and not idle_eligible:
+            raise HTTPException(
+                status_code=409,
+                detail="Session is not close-eligible",
+            )
+
+        async def _attempt() -> None:
+            async with async_session_factory() as owned:
+                sess = await owned.get(Session, session_id)
+                agent_config = await get_active_config(owned, agent_id)
+                if sess is None or sess.closed or agent_config is None:
+                    return
+                await close_session(owned, agent_config, sess, sess.contact_id, force=True)
+
+        spawn_close_task(_attempt())
+    return {"status": "retry_scheduled"}
 
 
 @router.get("/{agent_id}/session-activity/stream")
@@ -815,50 +914,55 @@ async def create_session(
     if result.scalar_one_or_none() is None:
         raise HTTPException(status_code=404, detail="Agent not found")
 
-    # Resolve or create the operator's contact
-    result = await db.execute(
-        select(Contact).where(
-            Contact.channel == "dashboard_chat",
-            Contact.bot_id == agent_id,
-            Contact.external_user_id == operator.id,
+    # Resolve or create the operator's contact, then the session — one
+    # lock-retried transaction so a SQLITE_BUSY can't strand a contact
+    # without its session (or vice versa).
+    async def _create() -> dict:
+        result = await db.execute(
+            select(Contact).where(
+                Contact.channel == "dashboard_chat",
+                Contact.bot_id == agent_id,
+                Contact.external_user_id == operator.id,
+            )
         )
-    )
-    contact = result.scalar_one_or_none()
-    if contact is None:
-        contact = Contact(
+        contact = result.scalar_one_or_none()
+        if contact is None:
+            contact = Contact(
+                id=str(uuid.uuid4()),
+                channel="dashboard_chat",
+                bot_id=agent_id,
+                external_user_id=operator.id,
+                display_name=operator.id,
+            )
+            db.add(contact)
+            await db.flush()
+
+        # Pin the agent's current default workspace — a later default change
+        # must not re-anchor conversations that started elsewhere.
+        from ..agent_service import get_active_config
+        from ..sandbox.workspace import WorkspaceManager
+
+        cfg = await get_active_config(db, agent_id)
+        session = Session(
             id=str(uuid.uuid4()),
-            channel="dashboard_chat",
-            bot_id=agent_id,
-            external_user_id=operator.id,
-            display_name=operator.id,
+            contact_id=contact.id,
+            agent_id=agent_id,
+            status="active",
+            title=body.title,
+            workspace_path=str(
+                WorkspaceManager().resolve_agent_root(agent_id, cfg.workspace if cfg else "")
+            ),
         )
-        db.add(contact)
-        await db.flush()
+        db.add(session)
+        await db.commit()
+        return {
+            "id": session.id,
+            "title": session.title or "New conversation",
+            "status": session.status,
+            "workspace_path": session.workspace_path,
+        }
 
-    # Pin the agent's current default workspace — a later default change
-    # must not re-anchor conversations that started elsewhere.
-    from ..agent_service import get_active_config
-    from ..sandbox.workspace import WorkspaceManager
-
-    cfg = await get_active_config(db, agent_id)
-    session = Session(
-        id=str(uuid.uuid4()),
-        contact_id=contact.id,
-        agent_id=agent_id,
-        status="active",
-        title=body.title,
-        workspace_path=str(
-            WorkspaceManager().resolve_agent_root(agent_id, cfg.workspace if cfg else "")
-        ),
-    )
-    db.add(session)
-    await db.commit()
-    return {
-        "id": session.id,
-        "title": session.title or "New conversation",
-        "status": session.status,
-        "workspace_path": session.workspace_path,
-    }
+    return await retry_locked_transaction(_create, db, "create session")
 
 
 def _source_response(source: RunSource) -> dict:
@@ -1102,17 +1206,21 @@ async def delete_session(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Delete a session and all its messages."""
-    result = await db.execute(
-        select(Session).where(Session.id == session_id, Session.agent_id == agent_id)
-    )
-    session = result.scalar_one_or_none()
-    if session is None:
-        raise HTTPException(status_code=404, detail="Session not found")
 
-    run_ids_result = await db.execute(select(Run.id).where(Run.session_id == session_id))
-    run_ids = [r[0] for r in run_ids_result.all()]
-    await delete_runs(db, run_ids)
+    async def _delete() -> None:
+        result = await db.execute(
+            select(Session).where(Session.id == session_id, Session.agent_id == agent_id)
+        )
+        session = result.scalar_one_or_none()
+        if session is None:
+            raise HTTPException(status_code=404, detail="Session not found")
 
-    await db.delete(session)
-    await db.commit()
+        run_ids_result = await db.execute(select(Run.id).where(Run.session_id == session_id))
+        run_ids = [r[0] for r in run_ids_result.all()]
+        await delete_runs(db, run_ids)
+
+        await db.delete(session)
+        await db.commit()
+
+    await retry_locked_transaction(_delete, db, "delete session")
     return {"deleted": True}

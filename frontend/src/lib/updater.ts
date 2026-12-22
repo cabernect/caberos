@@ -153,7 +153,11 @@ export async function restartApp(): Promise<void> {
   await invoke("restart_app");
 }
 
-export function resetUpdater(): void {
-  if (pendingCheck || ["downloading", "installing", "ready"].includes(state.status)) return;
+export function resetUpdater(force = false): void {
+  if (
+    !force &&
+    (pendingCheck || ["downloading", "installing", "ready"].includes(state.status))
+  )
+    return;
   setState(initialState);
 }

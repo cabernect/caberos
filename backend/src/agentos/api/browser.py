@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..auth import require_operator
 from ..browser import runtime
-from ..db import get_db
+from ..db import get_db, retry_locked_transaction
 from ..models.browser_profile import BrowserProfile
 from ..models.operator import Operator
 
@@ -152,8 +152,14 @@ async def create_profile(
         allowed_domains=json.dumps(domains),
         description=body.description,
     )
-    db.add(p)
-    await db.commit()
+
+    async def _create() -> None:
+        # Re-add inside the op — a lock rollback expunges the pending row;
+        # the client-side uuid keeps the id stable across attempts.
+        db.add(p)
+        await db.commit()
+
+    await retry_locked_transaction(_create, db, "create browser profile")
     await db.refresh(p)
     return _profile_json(p)
 
@@ -167,6 +173,13 @@ async def delete_profile(
     p = await db.get(BrowserProfile, profile_id)
     if p is None:
         raise HTTPException(404, "profile not found")
-    await db.delete(p)
-    await db.commit()
+
+    async def _delete() -> None:
+        # Re-fetch inside the retry — a lock rollback expires ORM state.
+        row = await db.get(BrowserProfile, profile_id, populate_existing=True)
+        if row is not None:
+            await db.delete(row)
+        await db.commit()
+
+    await retry_locked_transaction(_delete, db, "delete browser profile")
     return {"deleted": profile_id}

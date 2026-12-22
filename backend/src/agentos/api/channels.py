@@ -25,7 +25,7 @@ from ..auth import require_operator
 from ..channels import get_channel, reload_channel, remove_channel
 from ..channels.base import OutboundMessage
 from ..channels.modes import default_mode, supported_modes, valid_mode
-from ..db import get_db
+from ..db import get_db, retry_locked_transaction
 from ..models.channel_config import ChannelConfig
 from ..redaction import (
     SECRET_KEY_RE,
@@ -242,8 +242,14 @@ async def create_channel(
         extra_config=json.dumps(extra) if extra else None,
         approval_policy=req.approval_policy,
     )
-    db.add(config)
-    await db.commit()
+
+    async def _create() -> None:
+        # Re-add inside the op — a lock rollback expunges the pending row;
+        # the client-side uuid keeps the id stable across attempts.
+        db.add(config)
+        await db.commit()
+
+    await retry_locked_transaction(_create, db, "create channel")
     await db.refresh(config)
 
     # Reload the channel in the registry
@@ -277,53 +283,64 @@ async def update_channel(
     if req.remove_webhook_secret and webhook_secret:
         raise HTTPException(422, "Replace or remove the webhook secret, not both")
 
-    if req.remove_bot_token:
-        config.encrypted_bot_token = ""
-    elif bot_token:
-        config.encrypted_bot_token = encrypt(bot_token)
-    if req.remove_app_token:
-        config.encrypted_app_token = None
-    elif app_token:
-        config.encrypted_app_token = encrypt(app_token)
-    if req.remove_webhook_secret:
-        config.webhook_secret = ""
-    elif webhook_secret:
-        config.webhook_secret = webhook_secret
-    if req.enabled is not None:
-        config.enabled = req.enabled
-    if req.mode is not None:
-        _validate_mode(config.platform, req.mode)
-        config.mode = req.mode
-    if (
-        config.platform == "slack"
-        and config.mode == "socket"
-        and config.enabled
-        and not config.encrypted_app_token
-    ):
-        raise HTTPException(422, "Slack socket mode requires an app-level token")
-    if req.approval_policy is not None:
-        config.approval_policy = req.approval_policy
-    if req.agent_id is not None and req.agent_id != config.agent_id:
-        # The registry keys channels by (platform, agent_id) — a duplicate
-        # row would shadow the existing channel for the target agent.
-        existing = await db.execute(
-            select(ChannelConfig).where(
-                ChannelConfig.platform == config.platform,
-                ChannelConfig.agent_id == req.agent_id,
-            )
-        )
-        if existing.scalar_one_or_none() is not None:
-            raise HTTPException(409, f"Channel {config.platform} already configured for that agent")
-        config.agent_id = req.agent_id
-    if "allowed_chat_ids" in req.model_fields_set:
-        extra = json.loads(config.extra_config) if config.extra_config else {}
-        if req.allowed_chat_ids is None:
-            extra.pop("allowed_chat_ids", None)
-        else:
-            extra["allowed_chat_ids"] = [str(c) for c in req.allowed_chat_ids]
-        config.extra_config = json.dumps(extra) if extra else None
+    async def _apply() -> None:
+        # Re-fetch inside the retry — a lock rollback expires ORM state and
+        # discards every mutation below, so the whole span re-applies.
+        cfg = await db.get(ChannelConfig, config_id, populate_existing=True)
+        if cfg is None:
+            raise HTTPException(404, "Channel not found")
 
-    await db.commit()
+        if req.remove_bot_token:
+            cfg.encrypted_bot_token = ""
+        elif bot_token:
+            cfg.encrypted_bot_token = encrypt(bot_token)
+        if req.remove_app_token:
+            cfg.encrypted_app_token = None
+        elif app_token:
+            cfg.encrypted_app_token = encrypt(app_token)
+        if req.remove_webhook_secret:
+            cfg.webhook_secret = ""
+        elif webhook_secret:
+            cfg.webhook_secret = webhook_secret
+        if req.enabled is not None:
+            cfg.enabled = req.enabled
+        if req.mode is not None:
+            _validate_mode(cfg.platform, req.mode)
+            cfg.mode = req.mode
+        if (
+            cfg.platform == "slack"
+            and cfg.mode == "socket"
+            and cfg.enabled
+            and not cfg.encrypted_app_token
+        ):
+            raise HTTPException(422, "Slack socket mode requires an app-level token")
+        if req.approval_policy is not None:
+            cfg.approval_policy = req.approval_policy
+        if req.agent_id is not None and req.agent_id != cfg.agent_id:
+            # The registry keys channels by (platform, agent_id) — a duplicate
+            # row would shadow the existing channel for the target agent.
+            existing = await db.execute(
+                select(ChannelConfig).where(
+                    ChannelConfig.platform == cfg.platform,
+                    ChannelConfig.agent_id == req.agent_id,
+                )
+            )
+            if existing.scalar_one_or_none() is not None:
+                raise HTTPException(
+                    409, f"Channel {cfg.platform} already configured for that agent"
+                )
+            cfg.agent_id = req.agent_id
+        if "allowed_chat_ids" in req.model_fields_set:
+            extra = json.loads(cfg.extra_config) if cfg.extra_config else {}
+            if req.allowed_chat_ids is None:
+                extra.pop("allowed_chat_ids", None)
+            else:
+                extra["allowed_chat_ids"] = [str(c) for c in req.allowed_chat_ids]
+            cfg.extra_config = json.dumps(extra) if extra else None
+
+        await db.commit()
+
+    await retry_locked_transaction(_apply, db, "update channel")
     await db.refresh(config)
 
     # Reload the channel in the registry. If the agent moved, the old
@@ -350,8 +367,15 @@ async def delete_channel(
 
     platform = config.platform
     agent_id = config.agent_id
-    await db.delete(config)
-    await db.commit()
+
+    async def _delete() -> None:
+        # Re-fetch inside the retry — a lock rollback expires ORM state.
+        row = await db.get(ChannelConfig, config_id, populate_existing=True)
+        if row is not None:
+            await db.delete(row)
+        await db.commit()
+
+    await retry_locked_transaction(_delete, db, "delete channel")
 
     # Remove from active registry
     await remove_channel(platform, agent_id)

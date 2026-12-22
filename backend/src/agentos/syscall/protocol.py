@@ -14,6 +14,11 @@ class ToolCall:
     id: str
     name: str
     args: dict[str, Any]
+    # Set by the harness when a pre-dispatch gate (e.g. the run budget)
+    # already decided this call must not execute. The mediator still
+    # owns the terminal decision — it settles the approval barrier and
+    # writes the audit denial — so the call is never silently dropped.
+    budget_denial: str | None = None
 
 
 @dataclass(frozen=True)

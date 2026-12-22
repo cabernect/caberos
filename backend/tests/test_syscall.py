@@ -437,6 +437,62 @@ class TestSyscallHandler:
         assert [result.allowed for result in results] == [False, True]
         assert executed == ["allowed"]
 
+    async def test_budget_denial_settles_approval_batch(self, db, workspace, monkeypatch):
+        """A call marked budget_denial by the harness still goes through
+        mediate: it arrives at the approval barrier (so admitted siblings
+        never hang) and produces an audited denial without executing."""
+        handler = SyscallHandler(db=db, workspace_path=workspace)
+        agent_config = AgentConfig(
+            id="test-agent",
+            name="Test Agent",
+            model=ModelConfig(provider_id="test-provider", name="test-model"),
+            capabilities=[CapabilityGrant(name="terminal", require_approval=True)],
+        )
+        session = _make_session("contact-1")
+        executed: list[str] = []
+
+        async def fake_approval(*, call, **kwargs):
+            return "approved"
+
+        async def fake_execute(**kwargs):
+            executed.append(kwargs["args"]["command"])
+            return {"stdout": kwargs["args"]["command"]}
+
+        monkeypatch.setattr(handler, "_await_approval", fake_approval)
+        monkeypatch.setattr(registry.get("terminal"), "execute", fake_execute)
+        batch = ApprovalBatch(["budget-denied", "allow"])
+
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                handler.mediate(
+                    call=ToolCall(
+                        id="budget-denied",
+                        name="terminal",
+                        args={"command": "denied"},
+                        budget_denial="Run cost limit reached before dispatch",
+                    ),
+                    session=session,
+                    agent_config=agent_config,
+                    run_id="run-budget-batch",
+                    approval_batch=batch,
+                ),
+                handler.mediate(
+                    call=ToolCall(id="allow", name="terminal", args={"command": "allowed"}),
+                    session=session,
+                    agent_config=agent_config,
+                    run_id="run-budget-batch",
+                    approval_batch=batch,
+                ),
+            ),
+            timeout=1,
+        )
+
+        assert [result.allowed for result in results] == [False, True]
+        assert results[0].status == "denied"
+        assert "cost limit" in (results[0].denied_reason or "")
+        assert executed == ["allowed"]
+        assert batch.pending_count == 0
+
     async def test_agent_yolo_skips_approval_gate(self, db, workspace, monkeypatch):
         """Per-agent yolo_mode bypasses the approval gate for that agent's
         calls — same effect as the global flag, but scoped."""

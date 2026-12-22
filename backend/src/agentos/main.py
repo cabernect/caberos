@@ -106,8 +106,10 @@ async def _sweep_once() -> float:
     from .agent_service import get_active_config
     from .db import async_session_factory
     from .memory.episodic import (
+        close_retry_blocked,
         close_session,
         find_idle_sessions,
+        scheduled_close_retry_at,
         session_idle_age_minutes,
     )
     from .models.session import Session
@@ -118,22 +120,28 @@ async def _sweep_once() -> float:
     # a failing close never starves the rest of the pass.
     async with async_session_factory() as db:
         open_sessions = [
-            (s.id, s.agent_id, s.contact_id, s.last_activity_at)
+            (s.id, s.agent_id, s.contact_id, s.last_activity_at, s.close_retry_state)
             for s in await find_idle_sessions(db)
         ]
         configs: dict[str, object] = {}
-        for _, aid, _, _ in open_sessions:
+        for _, aid, _, _, _ in open_sessions:
             if aid not in configs:
                 configs[aid] = await get_active_config(db, aid)
 
     due: list[tuple[str, str, str]] = []
     next_deadline = _SWEEP_FALLBACK_SECONDS
-    for sid, aid, cid, last_activity in open_sessions:
+    for sid, aid, cid, last_activity, retry_state in open_sessions:
         cfg = configs.get(aid)
         timeout_min = cfg.limits.session_idle_timeout_min if cfg is not None else 30
         last = last_activity
         if last.tzinfo is None:
             last = last.replace(tzinfo=UTC)
+        # A persisted close-retry deadline can fall due before the next
+        # idle deadline — wake for it so backoff is honored, not rounded
+        # up to the fallback sleep.
+        retry_at = scheduled_close_retry_at(last, retry_state, now=now)
+        if retry_at is not None:
+            next_deadline = min(next_deadline, max(0.0, (retry_at - now).total_seconds()))
         remaining = timeout_min * 60 - (now - last).total_seconds()
         if remaining <= 0:
             due.append((sid, aid, cid))
@@ -144,7 +152,9 @@ async def _sweep_once() -> float:
         try:
             async with async_session_factory() as owned:
                 sess = await owned.get(Session, sid)
-                if sess is None:
+                # Backoff/exhaustion gate — cheap skip; close_session
+                # enforces the same policy for every entry point.
+                if sess is None or close_retry_blocked(sess):
                     continue
                 agent_config = await get_active_config(owned, aid)
                 if agent_config is None:
@@ -535,8 +545,12 @@ async def lifespan(app: FastAPI):
     from .skills.reconcile import reconcile_skills
 
     async with async_session_factory() as db:
-        await retry_locked_transaction(lambda: reconcile_skills(db), db, "startup_reconcile_skills")
-        await db.commit()
+
+        async def _reconcile_skills() -> None:
+            await reconcile_skills(db)
+            await db.commit()
+
+        await retry_locked_transaction(_reconcile_skills, db, "startup_reconcile_skills")
 
     # Clean up expired auth sessions from previous runs
     from .auth import cleanup_expired_sessions

@@ -115,6 +115,7 @@ class PostgresBackend(DatabaseBackend):
             ("model_calls", "purpose", "VARCHAR(20) NOT NULL DEFAULT 'reasoning'"),
             ("model_calls", "thinking_tokens", "INTEGER"),
             ("model_calls", "detail", "JSONB"),
+            ("model_calls", "budget_run_id", "VARCHAR(36)"),
             ("sessions", "title_generated", "BOOLEAN DEFAULT FALSE"),
             ("model_calls", "session_id", "VARCHAR(36)"),
             # W10 correlation columns.
@@ -158,6 +159,8 @@ class PostgresBackend(DatabaseBackend):
             ("memory_entries", "corrected_by", "VARCHAR(36)"),
             ("memory_entries", "corrected_at", "TIMESTAMPTZ"),
             ("sessions", "learning_receipt", "TEXT"),
+            # v0.2.10/W5 bounded close-retry policy state.
+            ("sessions", "close_retry_state", "TEXT"),
             # v0.2.10/D03 channel provenance + reply-address metadata.
             ("sessions", "channel_config_id", "VARCHAR(36)"),
             ("sessions", "conversation_key", "VARCHAR(512)"),
@@ -208,6 +211,7 @@ class PostgresBackend(DatabaseBackend):
             "ON model_calls(kind, created_at)",
             "CREATE INDEX IF NOT EXISTS ix_model_calls_session_created "
             "ON model_calls(session_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_model_calls_budget_run ON model_calls(budget_run_id)",
             "CREATE INDEX IF NOT EXISTS ix_audit_run_call_sub "
             "ON audit_records(run_id, call_id, sub_agent_id)",
             "CREATE INDEX IF NOT EXISTS ix_approval_run_call_sub "

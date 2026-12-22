@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .. import scheduler as svc
 from ..agent_service import get_active_config
 from ..auth import require_operator
-from ..db import get_db
+from ..db import get_db, retry_locked_transaction
 from ..models.operator import Operator
 from ..models.schedule import Schedule, ScheduleOccurrence, ScheduleRevision
 
@@ -210,12 +210,17 @@ async def create_schedule(
     ):
         raise HTTPException(status_code=400, detail=dest_error)
 
-    sched = Schedule(agent_id=req.agent_id, name=req.name or "Schedule", enabled=req.enabled)
-    db.add(sched)
-    await db.flush()
-    rev = await svc.write_revision(db, sched, cfg, change_summary="created")
-    sched.next_fire_at = svc.next_fire(cfg["trigger"], svc._now()) if sched.enabled else None
-    await db.commit()
+    async def _create() -> tuple[Schedule, ScheduleRevision]:
+        # Re-stage inside the retry — a lock rollback discards pending rows.
+        sched = Schedule(agent_id=req.agent_id, name=req.name or "Schedule", enabled=req.enabled)
+        db.add(sched)
+        await db.flush()
+        rev = await svc.write_revision(db, sched, cfg, change_summary="created")
+        sched.next_fire_at = svc.next_fire(cfg["trigger"], svc._now()) if sched.enabled else None
+        await db.commit()
+        return sched, rev
+
+    sched, rev = await retry_locked_transaction(_create, db, "create schedule")
     return _schedule_out(sched, rev, await _agent_name(db, sched.agent_id))
 
 
@@ -258,22 +263,34 @@ async def update_schedule(
     ):
         raise HTTPException(status_code=400, detail=dest_error)
 
-    rev = await svc.current_revision(db, sched)
-    trigger_changed = rev is None or svc._rev_config(rev).get("trigger") != cfg["trigger"]
-    if rev is None or svc._rev_config(rev) != cfg:
-        rev = await svc.write_revision(db, sched, cfg, change_summary="edited")
-    sched.name = req.name or sched.name
-    was_enabled = sched.enabled
-    sched.enabled = req.enabled
-    if not req.enabled:
-        pass  # next_fire_at stays frozen — resume computes the gap from it
-    elif trigger_changed:
-        # New trigger → fresh anchor; sweeping old-trigger instants is meaningless
-        sched.next_fire_at = svc.next_fire(cfg["trigger"], svc._now())
-    elif not was_enabled:
-        # Resume under the same trigger — the missed policy decides the gap
-        await svc._sweep_schedule(db, sched, svc._now())
-    await db.commit()
+    schedule_id_for_op = sched.id
+
+    async def _update() -> tuple[Schedule, ScheduleRevision | None]:
+        # Re-fetch inside the retry — a lock rollback expires ORM state and
+        # discards the staged revision, so fetch + mutate + sweep re-apply.
+        row = await db.get(Schedule, schedule_id_for_op, populate_existing=True)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Schedule not found")
+
+        rev = await svc.current_revision(db, row)
+        trigger_changed = rev is None or svc._rev_config(rev).get("trigger") != cfg["trigger"]
+        if rev is None or svc._rev_config(rev) != cfg:
+            rev = await svc.write_revision(db, row, cfg, change_summary="edited")
+        row.name = req.name or row.name
+        was_enabled = row.enabled
+        row.enabled = req.enabled
+        if not req.enabled:
+            pass  # next_fire_at stays frozen — resume computes the gap from it
+        elif trigger_changed:
+            # New trigger → fresh anchor; sweeping old-trigger instants is meaningless
+            row.next_fire_at = svc.next_fire(cfg["trigger"], svc._now())
+        elif not was_enabled:
+            # Resume under the same trigger — the missed policy decides the gap
+            await svc._sweep_schedule(db, row, svc._now())
+        await db.commit()
+        return row, rev
+
+    sched, rev = await retry_locked_transaction(_update, db, "update schedule")
     return _schedule_out(sched, rev, await _agent_name(db, sched.agent_id))
 
 
@@ -285,8 +302,15 @@ async def pause_schedule(
 ) -> dict:
     sched = await _get_schedule(db, schedule_id)
     _reject_managed(sched)
-    sched.enabled = False
-    await db.commit()
+    schedule_id_for_op = sched.id
+
+    async def _pause() -> None:
+        row = await db.get(Schedule, schedule_id_for_op, populate_existing=True)
+        if row is not None:
+            row.enabled = False
+        await db.commit()
+
+    await retry_locked_transaction(_pause, db, "pause schedule")
     return {"id": sched.id, "enabled": False}
 
 
@@ -298,10 +322,18 @@ async def resume_schedule(
 ) -> dict:
     sched = await _get_schedule(db, schedule_id)
     _reject_managed(sched)
-    sched.enabled = True
-    # Frozen next_fire_at + now define the gap — the missed policy applies
-    await svc._sweep_schedule(db, sched, svc._now())
-    await db.commit()
+    schedule_id_for_op = sched.id
+
+    async def _resume() -> None:
+        # Re-fetch inside the retry — a lock rollback expires ORM state.
+        row = await db.get(Schedule, schedule_id_for_op, populate_existing=True)
+        if row is not None:
+            row.enabled = True
+            # Frozen next_fire_at + now define the gap — the missed policy applies
+            await svc._sweep_schedule(db, row, svc._now())
+        await db.commit()
+
+    await retry_locked_transaction(_resume, db, "resume schedule")
     rev = await svc.current_revision(db, sched)
     return _schedule_out(sched, rev, await _agent_name(db, sched.agent_id))
 
@@ -314,20 +346,29 @@ async def duplicate_schedule(
 ) -> dict:
     sched = await _get_schedule(db, schedule_id)
     rev = await svc.current_revision(db, sched)
-    clone = Schedule(
-        agent_id=sched.agent_id,
-        name=f"{sched.name} copy",
-        enabled=False,  # duplicates start off — arming is a deliberate act
-    )
-    db.add(clone)
-    await db.flush()
-    clone_rev = None
-    if rev is not None:
-        await svc.write_revision(
-            db, clone, svc._rev_config(rev), change_summary=f"duplicated from {sched.id}"
+    source_cfg = svc._rev_config(rev) if rev is not None else None
+    agent_id = sched.agent_id
+    source_id = sched.id
+
+    async def _duplicate() -> tuple[Schedule, ScheduleRevision | None]:
+        # Re-stage inside the retry — a lock rollback discards pending rows.
+        clone = Schedule(
+            agent_id=agent_id,
+            name=f"{sched.name} copy",
+            enabled=False,  # duplicates start off — arming is a deliberate act
         )
-        clone_rev = await svc.current_revision(db, clone)
-    await db.commit()
+        db.add(clone)
+        await db.flush()
+        clone_rev = None
+        if source_cfg is not None:
+            await svc.write_revision(
+                db, clone, source_cfg, change_summary=f"duplicated from {source_id}"
+            )
+            clone_rev = await svc.current_revision(db, clone)
+        await db.commit()
+        return clone, clone_rev
+
+    clone, clone_rev = await retry_locked_transaction(_duplicate, db, "duplicate schedule")
     return _schedule_out(clone, clone_rev, await _agent_name(db, clone.agent_id))
 
 
@@ -349,20 +390,37 @@ async def delete_schedule(
             raise HTTPException(
                 status_code=400, detail="Archive the schedule before deleting it permanently"
             )
-        await db.execute(
-            delete(ScheduleOccurrence).where(ScheduleOccurrence.schedule_id == sched.id)
-        )
-        await db.execute(delete(ScheduleRevision).where(ScheduleRevision.schedule_id == sched.id))
-        await db.delete(sched)
-        await db.commit()
+
+        async def _hard_delete() -> None:
+            # Re-run the deletes inside the retry — a lock rollback expires
+            # ORM state and discards the staged deletes.
+            await db.execute(
+                delete(ScheduleOccurrence).where(ScheduleOccurrence.schedule_id == schedule_id)
+            )
+            await db.execute(
+                delete(ScheduleRevision).where(ScheduleRevision.schedule_id == schedule_id)
+            )
+            row = await db.get(Schedule, schedule_id, populate_existing=True)
+            if row is not None:
+                await db.delete(row)
+            await db.commit()
+
+        await retry_locked_transaction(_hard_delete, db, "hard delete schedule")
         return {"id": sched.id, "deleted": True}
 
     if sched.archived_at is not None:
         raise HTTPException(status_code=404, detail="Schedule not found")
-    sched.enabled = False
-    sched.next_fire_at = None
-    sched.archived_at = datetime.now(UTC)
-    await db.commit()
+    schedule_id_for_op = sched.id
+
+    async def _archive() -> None:
+        row = await db.get(Schedule, schedule_id_for_op, populate_existing=True)
+        if row is not None:
+            row.enabled = False
+            row.next_fire_at = None
+            row.archived_at = datetime.now(UTC)
+        await db.commit()
+
+    await retry_locked_transaction(_archive, db, "archive schedule")
     return {"id": sched.id, "archived": True}
 
 
@@ -378,8 +436,15 @@ async def unarchive_schedule(
         raise HTTPException(status_code=400, detail="Schedule is not archived")
     # Restores paused — archive cleared `enabled`, so the operator re-enables
     # explicitly. next_fire_at recomputes on that toggle.
-    sched.archived_at = None
-    await db.commit()
+    schedule_id_for_op = sched.id
+
+    async def _unarchive() -> None:
+        row = await db.get(Schedule, schedule_id_for_op, populate_existing=True)
+        if row is not None:
+            row.archived_at = None
+        await db.commit()
+
+    await retry_locked_transaction(_unarchive, db, "unarchive schedule")
     rev = await svc.current_revision(db, sched)
     return _schedule_out(sched, rev, await _agent_name(db, sched.agent_id))
 

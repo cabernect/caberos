@@ -1139,6 +1139,11 @@ export const api = {
     request<SessionInfo[]>(`/api/chat/${agentId}/sessions`),
   getSessionLearning: (agentId: string, sessionId: string) =>
     request<SessionLearning>(`/api/chat/${agentId}/sessions/${sessionId}/learning`),
+  retrySessionClose: (agentId: string, sessionId: string) =>
+    request<{ status: string }>(
+      `/api/chat/${agentId}/sessions/${sessionId}/retry-close`,
+      { method: "POST" },
+    ),
   createSession: (agentId: string, title?: string) =>
     request<{ id: string; title: string; status: string; workspace_path?: string | null }>(
       `/api/chat/${agentId}/sessions`,

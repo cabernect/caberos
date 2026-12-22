@@ -55,6 +55,7 @@ export function Conversation() {
   const [learnedDismissedFor, setLearnedDismissedFor] = useState<string | null>(null);
   const [sessionLearning, setSessionLearning] = useState<SessionLearning | null>(null);
   const [learningExpanded, setLearningExpanded] = useState(false);
+  const [retryingClose, setRetryingClose] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [streaming, setStreaming] = useState<StreamingResponse | null>(null);
@@ -1516,6 +1517,25 @@ export function Conversation() {
       .catch(() => setSessionLearning(null));
   }, [learningAgentId, learningSessionId]);
 
+  // Operator retry for a failed/exhausted close — the attempt runs in the
+  // background; refresh the projection shortly so the card flips to
+  // still_learning/failed without a manual reload.
+  const handleRetryClose = async () => {
+    if (!learningAgentId || !learningSessionId || retryingClose) return;
+    setRetryingClose(true);
+    try {
+      await api.retrySessionClose(learningAgentId, learningSessionId);
+      window.setTimeout(() => {
+        api.getSessionLearning(learningAgentId, learningSessionId)
+          .then(setSessionLearning)
+          .catch(() => {});
+        setRetryingClose(false);
+      }, 1500);
+    } catch {
+      setRetryingClose(false);
+    }
+  };
+
   const [sessionElapsed, setSessionElapsed] = useState("");
   useEffect(() => {
     if (!activeSession?.started_at) {
@@ -1938,14 +1958,32 @@ export function Conversation() {
                       </p>
                     )}
                   {sessionLearning.learning_state === "failed" && (
-                    <p className="mt-0.5 text-[12px] leading-[1.5] text-ink-muted">
-                      The last learning attempt failed
-                      {typeof sessionLearning.receipt?.stage === "string"
-                        ? ` at the ${String(sessionLearning.receipt.stage)} step`
-                        : ""}
-                      {" "}— the session stays open and will retry on a later
-                      sweep.
-                    </p>
+                    <div className="mt-0.5">
+                      <p className="text-[12px] leading-[1.5] text-ink-muted">
+                        The last learning attempt failed
+                        {typeof sessionLearning.receipt?.stage === "string"
+                          ? ` at the ${String(sessionLearning.receipt.stage)} step`
+                          : ""}
+                        {" "}— the session stays open and will retry on a later
+                        sweep.
+                      </p>
+                      {sessionLearning.close_retry && (
+                        <p className="mt-0.5 text-[12px] leading-[1.5] text-ink-muted">
+                          {sessionLearning.close_retry.exhausted
+                            ? "Automatic retries are exhausted — use Retry now or wait for new activity."
+                            : sessionLearning.close_retry.next_retry_at
+                              ? `Attempt ${sessionLearning.close_retry.attempts ?? "?"} — next automatic retry ${new Date(sessionLearning.close_retry.next_retry_at).toLocaleString()}.`
+                              : `Attempt ${sessionLearning.close_retry.attempts ?? "?"}.`}
+                        </p>
+                      )}
+                      <button
+                        onClick={handleRetryClose}
+                        disabled={retryingClose}
+                        className="mt-1 cursor-pointer border-none bg-transparent p-0 text-[11px] font-medium text-accent hover:underline disabled:cursor-default disabled:opacity-50"
+                      >
+                        {retryingClose ? "Retrying…" : "Retry now"}
+                      </button>
+                    </div>
                   )}
                   {sessionLearning.learning_state === "not_recorded" && (
                     <p className="mt-0.5 text-[12px] leading-[1.5] text-ink-muted">

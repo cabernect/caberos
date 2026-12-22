@@ -195,45 +195,61 @@ class Conversation:
         """
         import uuid as _uuid
 
+        from ..db import retry_locked_transaction
         from ..models.conversation_summary import ConversationSummary
         from ..models.session import Session
 
-        snapshot_id = _uuid.uuid4().hex
         new_version = self.summary_version + 1
-        stmt = (
-            update(Session)
-            .where(
-                Session.id == self.session_id,
-                Session.conversation_summary_version == self.summary_version,
+        session_id = self.session_id
+        expected_version = self.summary_version
+        summary_json = json.dumps(sorted(covered_ids))
+        head_json = json.dumps(sorted(retained_head_ids or set()))
+        tail_json = json.dumps(sorted(retained_tail_ids or set()))
+        coverage_known = self.coverage_known
+
+        async def _persist() -> str | None:
+            # Fresh snapshot id per attempt — a lock rollback discards the
+            # losing attempt's row, so only the committed id is returned.
+            snapshot_id = _uuid.uuid4().hex
+            stmt = (
+                update(Session)
+                .where(
+                    Session.id == session_id,
+                    Session.conversation_summary_version == expected_version,
+                )
+                .values(
+                    conversation_summary=summary,
+                    conversation_summary_coverage=summary_json,
+                    conversation_summary_version=new_version,
+                    active_conversation_summary_id=snapshot_id,
+                    conversation_summary_coverage_known=coverage_known,
+                )
             )
-            .values(
-                conversation_summary=summary,
-                conversation_summary_coverage=json.dumps(sorted(covered_ids)),
-                conversation_summary_version=new_version,
-                active_conversation_summary_id=snapshot_id,
-                conversation_summary_coverage_known=self.coverage_known,
+            result = await db.execute(stmt)
+            if result.rowcount == 0:
+                return None
+            db.add(
+                ConversationSummary(
+                    id=snapshot_id,
+                    session_id=session_id,
+                    version=new_version,
+                    prior_summary_id=self.summary_id,
+                    summary=summary,
+                    covered_message_ids=summary_json,
+                    retained_head_ids=head_json,
+                    retained_tail_ids=tail_json,
+                    coverage_known=coverage_known,
+                    created_at=datetime.now(UTC),
+                )
             )
-        )
-        result = await db.execute(stmt)
-        if result.rowcount == 0:
+            await db.commit()
+            return snapshot_id
+
+        stored_id = await retry_locked_transaction(_persist, db, "conversation summary")
+        if stored_id is None:
             return False
-        db.add(
-            ConversationSummary(
-                id=snapshot_id,
-                session_id=self.session_id,
-                version=new_version,
-                prior_summary_id=self.summary_id,
-                summary=summary,
-                covered_message_ids=json.dumps(sorted(covered_ids)),
-                retained_head_ids=json.dumps(sorted(retained_head_ids or set())),
-                retained_tail_ids=json.dumps(sorted(retained_tail_ids or set())),
-                coverage_known=self.coverage_known,
-                created_at=datetime.now(UTC),
-            )
-        )
-        await db.commit()
         self.summary = summary
-        self.summary_id = snapshot_id
+        self.summary_id = stored_id
         self.covered_ids = set(covered_ids)
         self.summary_version += 1
         return True

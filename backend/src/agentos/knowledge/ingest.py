@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..db import retry_locked_transaction
 from ..fts import fts5_match_query
 from ..models.document import Document, DocumentChunk
 from .chunker import ChunkingConfig, ChunkNode, chunk_blocks
@@ -150,66 +151,82 @@ async def ingest_document(
         raise ValueError(f"Document does not exist: {source_file.name}")
     logical_path = source_path or source_file.name
     content_hash = _content_hash(source_file)
-    result = await db.execute(
-        select(Document).where(
-            Document.agent_id == agent_id,
-            Document.source_path == logical_path,
+
+    async def _ingest() -> tuple[Document, list | None]:
+        # The whole corpus-write transaction retries as one unit. A lock
+        # rollback expires ORM state and discards staged writes, so the
+        # document lookup/create, extraction, chunk rewrite, tabular persist
+        # and commit all re-run inside the op. Extraction is CPU-bound and
+        # idempotent — only the committed attempt's rows persist.
+        result = await db.execute(
+            select(Document).where(
+                Document.agent_id == agent_id,
+                Document.source_path == logical_path,
+            )
         )
-    )
-    document = result.scalar_one_or_none()
-    if document is None:
-        document = Document(
-            agent_id=agent_id,
-            source_path=logical_path,
-            storage_path=str(source_file.relative_to(vault_root)),
-            display_name=source_file.name,
-            mime_type="application/octet-stream",
-            content_hash=content_hash,
-            size_bytes=source_file.stat().st_size,
-            status="pending",
+        document = result.scalar_one_or_none()
+        if document is None:
+            document = Document(
+                agent_id=agent_id,
+                source_path=logical_path,
+                storage_path=str(source_file.relative_to(vault_root)),
+                display_name=source_file.name,
+                mime_type="application/octet-stream",
+                content_hash=content_hash,
+                size_bytes=source_file.stat().st_size,
+                status="pending",
+            )
+            db.add(document)
+            await db.flush()
+        elif document.content_hash == content_hash and document.status == "indexed":
+            return document, None
+
+        # Extraction is CPU-bound (pypdf/openpyxl/docx) — never block the
+        # event loop on a large document.
+        extracted = await asyncio.to_thread(extract_document, source_file)
+        await db.execute(
+            text("DELETE FROM document_chunks_fts WHERE document_id = :document_id"),
+            {"document_id": document.id},
         )
-        db.add(document)
-        await db.flush()
-    elif document.content_hash == content_hash and document.status == "indexed":
+        await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == document.id))
+
+        document.display_name = source_file.name
+        document.storage_path = str(source_file.relative_to(vault_root))
+        document.mime_type = extracted.mime_type
+        document.content_hash = content_hash
+        document.size_bytes = source_file.stat().st_size
+        document.structure_json = json.dumps(extracted.structure, ensure_ascii=False)
+        document.status = "indexed"
+        document.error = None
+        document.indexed_at = datetime.now(UTC)
+
+        config = await _chunking_config(db)
+        nodes = chunk_blocks(extracted.blocks, config)
+        retrievable = await _write_chunk_nodes(db, nodes, document, agent_id)
+
+        # Tabular sources also persist queryable rows — same transaction, so
+        # a failed parse leaves the document (and its earlier rows)
+        # unpublished.
+        if source_file.suffix.lower() in TABULAR_SUFFIXES:
+            parsed = await asyncio.to_thread(parse_tabular, source_file)
+            await persist_tabular(db, document, parsed)
+
+        # Commit the corpus write before embedding: a large document's embed
+        # phase runs hundreds of batches, and holding this transaction through
+        # it starves every other writer. The document is honest here —
+        # indexed and lexically searchable, 'pending' when a generation
+        # expects vectors.
+        from .indexing import get_active_generation
+
+        document.semantic_state = "pending" if await get_active_generation(db) else "na"
+        await db.commit()
+        return document, retrievable
+
+    document, retrievable = await retry_locked_transaction(_ingest, db, "ingest document")
+    if retrievable is None:
         return document
 
-    # Extraction is CPU-bound (pypdf/openpyxl/docx) — never block the event
-    # loop on a large document.
-    extracted = await asyncio.to_thread(extract_document, source_file)
-    await db.execute(
-        text("DELETE FROM document_chunks_fts WHERE document_id = :document_id"),
-        {"document_id": document.id},
-    )
-    await db.execute(delete(DocumentChunk).where(DocumentChunk.document_id == document.id))
-
-    document.display_name = source_file.name
-    document.storage_path = str(source_file.relative_to(vault_root))
-    document.mime_type = extracted.mime_type
-    document.content_hash = content_hash
-    document.size_bytes = source_file.stat().st_size
-    document.structure_json = json.dumps(extracted.structure, ensure_ascii=False)
-    document.status = "indexed"
-    document.error = None
-    document.indexed_at = datetime.now(UTC)
-
-    config = await _chunking_config(db)
-    nodes = chunk_blocks(extracted.blocks, config)
-    retrievable = await _write_chunk_nodes(db, nodes, document, agent_id)
-
-    # Tabular sources also persist queryable rows — same transaction, so a
-    # failed parse leaves the document (and its earlier rows) unpublished.
-    if source_file.suffix.lower() in TABULAR_SUFFIXES:
-        parsed = await asyncio.to_thread(parse_tabular, source_file)
-        await persist_tabular(db, document, parsed)
-
-    # Commit the corpus write before embedding: a large document's embed
-    # phase runs hundreds of batches, and holding this transaction through
-    # it starves every other writer. The document is honest here — indexed
-    # and lexically searchable, 'pending' when a generation expects vectors.
-    from .indexing import embed_chunks_at_ingest, get_active_generation
-
-    document.semantic_state = "pending" if await get_active_generation(db) else "na"
-    await db.commit()
+    from .indexing import embed_chunks_at_ingest
 
     document.semantic_state = await embed_chunks_at_ingest(db, document, retrievable)
     await db.flush()

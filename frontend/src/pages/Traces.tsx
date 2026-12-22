@@ -592,6 +592,14 @@ export function Traces() {
                   <StatCard label="Cost" value={fmtCost(runDetail.cost)} />
                 </div>
 
+                {(runDetail.context_breakdown?.budget_unpriced_calls ?? 0) > 0 && (
+                  <p className="mt-3 text-[12px] text-amber-700">
+                    {runDetail.context_breakdown.budget_unpriced_calls} model call
+                    {runDetail.context_breakdown.budget_unpriced_calls === 1 ? "" : "s"} had
+                    unknown pricing — the cost ceiling was not fully enforceable for this run.
+                  </p>
+                )}
+
                 {/* Context-share insight → opens the pinned-config details */}
                 {inShare >= 0.9 && (
                   <p className="mt-3 flex flex-wrap items-center gap-x-2 text-[13px] text-ink-muted">

@@ -246,12 +246,23 @@ async def deliver_run_reply(
     bytes, never reruns tools or rereads workspace paths.
     """
     from .channels.base import OutboundMessage
-    from .db import async_session_factory
+    from .db import async_session_factory, retry_locked_transaction
 
     async with async_session_factory() as db:
         answer, files, rows, file_errors = await collect_reply_payload(db, run_id=run_id)
         if not answer and not files:
-            await db.commit()
+
+            async def _persist_failures() -> None:
+                # Re-apply the integrity-failure marks inside the retried op —
+                # a lock rollback discards the mutations collect_reply_payload
+                # staged on these rows.
+                for row in rows:
+                    if row.id in file_errors:
+                        row.status = "failed"
+                        row.last_error = file_errors[row.id][:500]
+                await db.commit()
+
+            await retry_locked_transaction(_persist_failures, db, "outbound failure marks")
             file_error = "; ".join(str(error) for error in file_errors.values())
             result = {
                 "success": False,
@@ -276,17 +287,32 @@ async def deliver_run_reply(
             # Ambiguous acceptance — mark uncertain, never claim sent/failed.
             redacter = getattr(channel, "_redact_exception", None)
             safe = (redacter(exc) if redacter else exception_text(exc))[:300]
-            await mark_uncertain(db, rows, f"{type(exc).__name__}: {safe}")
-            await db.commit()
-            return {"success": False, "error": f"{type(exc).__name__}: {safe}", "uncertain": True}
+            uncertain_error = f"{type(exc).__name__}: {safe}"
+
+            async def _mark_uncertain() -> None:
+                await mark_uncertain(db, rows, uncertain_error)
+                await db.commit()
+
+            await retry_locked_transaction(_mark_uncertain, db, "outbound uncertain marks")
+            return {"success": False, "error": uncertain_error, "uncertain": True}
         await apply_delivery_result(db, rows, result)
         uncovered = [r for r in rows if r.status == "pending"]
-        if uncovered:
-            await mark_failed(db, uncovered, "no delivery receipt for this file")
         if file_errors:
             result = dict(result)
             result["file_errors"] = file_errors
-        await db.commit()
+
+        async def _persist_receipts() -> None:
+            await apply_delivery_result(db, rows, result)
+            for row in uncovered:
+                # Rows untouched by apply_delivery_result stay expired after
+                # a rollback — refresh so mark_failed's pending check reads
+                # live state.
+                await db.refresh(row)
+            if uncovered:
+                await mark_failed(db, uncovered, "no delivery receipt for this file")
+            await db.commit()
+
+        await retry_locked_transaction(_persist_receipts, db, "outbound delivery receipts")
         return result
 
 

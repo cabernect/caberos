@@ -23,6 +23,14 @@ class CapabilityDef:
     # anything else is mutating. Plan Mode denies any call whose effects are
     # not exactly {"read"}.
     effects: frozenset[str] = READ_ONLY
+    # W5.12/D09 — the call spends money outside the reasoning path (e.g.
+    # image generation). The harness gates and reserves each dispatch
+    # against the run's cost envelope before executing it.
+    # `estimated_cost_usd` is a conservative per-dispatch reservation held
+    # only while the call is in flight — the actual cost settles through
+    # the model-call ledger, so an estimate never becomes reported spend.
+    cost_bearing: bool = False
+    estimated_cost_usd: float | None = None
     execute: Callable[..., Any] = field(default=lambda: None)
 
     def __post_init__(self) -> None:

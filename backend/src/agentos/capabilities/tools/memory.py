@@ -9,6 +9,7 @@ These are called by the syscall mediator with extra_kwargs:
 import asyncio
 from typing import Any
 
+from ...db import retry_locked_transaction
 from ...memory import recall, triples
 
 
@@ -147,7 +148,14 @@ async def memory_update(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 
     try:
         snapshot = await update_core(db, config, content, expected_hash=expected_hash)
-        await db.commit()
+
+        async def _commit() -> None:
+            # update_core commits its own evidence inside retry ops; this
+            # commit only flushes any residual pending state — nothing is
+            # staged outside the ops, so a bare commit retry is safe.
+            await db.commit()
+
+        await retry_locked_transaction(_commit, db, "memory_update commit")
     except CoreConflict as exc:
         return {
             "updated": False,

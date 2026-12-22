@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import notifications as notif
 from ..auth import require_operator
-from ..db import get_db
+from ..db import get_db, retry_locked_transaction
 from ..models.notification import Notification, NotificationDelivery, NotificationPrefs
 
 router = APIRouter(prefix="/api/notifications", tags=["notifications"])
@@ -101,9 +101,14 @@ async def mark_all_notifications_read(
     db: AsyncSession = Depends(get_db),
     _operator=Depends(require_operator),
 ):
-    await db.execute(update(Notification).where(Notification.read.is_(False)).values(read=True))
-    notif.notify_inbox_changed(db)
-    await db.commit()
+    async def _mark_all() -> None:
+        await db.execute(update(Notification).where(Notification.read.is_(False)).values(read=True))
+        # Registered inside the op — a lock rollback disarms it, so the
+        # SSE invalidation only fires for the commit that actually lands.
+        notif.notify_inbox_changed(db)
+        await db.commit()
+
+    await retry_locked_transaction(_mark_all, db, "mark all notifications read")
     return {"updated": True}
 
 
@@ -117,9 +122,16 @@ async def mark_notification_read(
     notification = result.scalar_one_or_none()
     if notification is None:
         raise HTTPException(status_code=404, detail="Notification not found")
-    notification.read = True
-    notif.notify_inbox_changed(db)
-    await db.commit()
+
+    async def _mark() -> None:
+        # Re-fetch inside the retry — a lock rollback expires ORM state.
+        row = await db.get(Notification, notification_id, populate_existing=True)
+        if row is not None:
+            row.read = True
+        notif.notify_inbox_changed(db)
+        await db.commit()
+
+    await retry_locked_transaction(_mark, db, "mark notification read")
     return {"updated": True}
 
 
@@ -176,25 +188,33 @@ async def report_delivery(
     notif_row = await db.get(Notification, notification_id)
     if notif_row is None:
         raise HTTPException(status_code=404, detail="Notification not found")
-    insert = sqlite_insert(NotificationDelivery).values(
-        notification_id=notification_id,
-        adapter=report.adapter,
-        state=report.state,
-        attempts=1,
-        error=report.error,
-    )
-    await db.execute(
-        insert.on_conflict_do_update(
-            index_elements=["notification_id", "adapter"],
-            set_={
-                "state": report.state,
-                "attempts": NotificationDelivery.attempts + 1,
-                "error": report.error,
-                "updated_at": datetime.now(UTC),
-            },
+
+    async def _report() -> None:
+        # ON CONFLICT upsert is atomic — re-running the statement after a
+        # lock rollback re-applies it cleanly (the rolled-back attempt's
+        # increment never landed).
+        await db.execute(
+            sqlite_insert(NotificationDelivery)
+            .values(
+                notification_id=notification_id,
+                adapter=report.adapter,
+                state=report.state,
+                attempts=1,
+                error=report.error,
+            )
+            .on_conflict_do_update(
+                index_elements=["notification_id", "adapter"],
+                set_={
+                    "state": report.state,
+                    "attempts": NotificationDelivery.attempts + 1,
+                    "error": report.error,
+                    "updated_at": datetime.now(UTC),
+                },
+            )
         )
-    )
-    await db.commit()
+        await db.commit()
+
+    await retry_locked_transaction(_report, db, "report notification delivery")
     return {"recorded": True}
 
 
@@ -235,9 +255,19 @@ def _default_prefs() -> dict:
 async def _get_prefs(db: AsyncSession) -> NotificationPrefs:
     row = await db.scalar(select(NotificationPrefs).limit(1))
     if row is None:
-        row = NotificationPrefs(prefs=json.dumps(_default_prefs()))
-        db.add(row)
-        await db.commit()
+
+        async def _create() -> NotificationPrefs:
+            # Re-check inside the retry — a concurrent creator or a lock
+            # rollback both re-run the existence check before inserting.
+            existing = await db.scalar(select(NotificationPrefs).limit(1))
+            if existing is not None:
+                return existing
+            created = NotificationPrefs(prefs=json.dumps(_default_prefs()))
+            db.add(created)
+            await db.commit()
+            return created
+
+        row = await retry_locked_transaction(_create, db, "create notification prefs")
     return row
 
 
@@ -264,31 +294,41 @@ async def put_prefs(
       override, `null` deletes it (omission can't express deletion);
     - scalars replace.
     """
-    row = await _get_prefs(db)
-    try:
-        stored = json.loads(row.prefs)
-    except (TypeError, json.JSONDecodeError):
-        stored = {}
-    merged = _default_prefs()
-    for key, value in stored.items():
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key].update(value)
-        else:
-            merged[key] = value
-    for key, value in body.items():
-        if key == "overrides" and isinstance(value, dict):
-            for event_type, override in value.items():
-                if override is None:
-                    merged["overrides"].pop(event_type, None)
-                else:
-                    merged["overrides"][event_type] = override
-        elif isinstance(value, dict) and isinstance(merged.get(key), dict):
-            merged[key].update(value)
-        else:
-            merged[key] = value
-    row.prefs = json.dumps(merged)
-    await db.commit()
-    return merged
+
+    async def _save() -> dict:
+        # Re-read + re-merge inside the retry — a lock rollback expires ORM
+        # state, so the stored prefs must be re-fetched and the merge
+        # recomputed on every attempt.
+        row = await db.scalar(select(NotificationPrefs).limit(1))
+        if row is None:
+            row = NotificationPrefs(prefs=json.dumps(_default_prefs()))
+            db.add(row)
+        try:
+            stored = json.loads(row.prefs)
+        except (TypeError, json.JSONDecodeError):
+            stored = {}
+        merged = _default_prefs()
+        for key, value in stored.items():
+            if isinstance(value, dict) and isinstance(merged.get(key), dict):
+                merged[key].update(value)
+            else:
+                merged[key] = value
+        for key, value in body.items():
+            if key == "overrides" and isinstance(value, dict):
+                for event_type, override in value.items():
+                    if override is None:
+                        merged["overrides"].pop(event_type, None)
+                    else:
+                        merged["overrides"][event_type] = override
+            elif isinstance(value, dict) and isinstance(merged.get(key), dict):
+                merged[key].update(value)
+            else:
+                merged[key] = value
+        row.prefs = json.dumps(merged)
+        await db.commit()
+        return merged
+
+    return await retry_locked_transaction(_save, db, "update notification prefs")
 
 
 # -- frontend-driven emits ----------------------------------------------------
@@ -302,16 +342,23 @@ async def emit_notification(
 ):
     """Let the client emit events that have no backend source (e.g.
     update_available) so they flow through inbox/dedup/prefs like the rest."""
-    item = await notif.create_notification(
-        db,
-        notification_type=req.notification_type,
-        severity=req.severity,
-        title=req.title,
-        message=req.message,
-        action_path=req.action_path,
-        entity_id=req.entity_id,
-        entity_type=req.entity_type,
-        event_id=req.event_id,
-    )
-    await db.commit()
+
+    async def _emit() -> Notification:
+        # create_notification re-runs its dedup SELECT + insert inside the
+        # op, so a lock rollback re-stages the row and its SSE listener.
+        item = await notif.create_notification(
+            db,
+            notification_type=req.notification_type,
+            severity=req.severity,
+            title=req.title,
+            message=req.message,
+            action_path=req.action_path,
+            entity_id=req.entity_id,
+            entity_type=req.entity_type,
+            event_id=req.event_id,
+        )
+        await db.commit()
+        return item
+
+    item = await retry_locked_transaction(_emit, db, "emit notification")
     return item

@@ -396,3 +396,125 @@ async def test_session_messages_expose_channel_provenance(db):
     assert row["event_id"] == "evt-99"
     assert row["conversation_key"] == "telegram:cfg-1:chat-42"
     assert row["reply_address"] == {"chat_id": "chat-42", "thread_id": "topic-7"}
+
+
+async def _seed_retry_close_session(db, *, closed=False, retry_state=None, idle=False):
+    agent_id = "retry-close-agent"
+    session_id = "retry-close-session"
+    now = datetime.now(UTC)
+    last_activity = now - timedelta(days=2) if idle else now
+    db.add(Agent(id=agent_id, name="Retry Close Agent"))
+    db.add(
+        Contact(
+            id="retry-close-contact",
+            channel="dashboard_chat",
+            bot_id=agent_id,
+            external_user_id="operator-1",
+        )
+    )
+    db.add(
+        Session(
+            id=session_id,
+            agent_id=agent_id,
+            contact_id="retry-close-contact",
+            status="closed" if closed else "active",
+            closed=closed,
+            last_activity_at=last_activity,
+            close_retry_state=retry_state,
+        )
+    )
+    await db.commit()
+    return agent_id, session_id
+
+
+@pytest.mark.asyncio
+async def test_retry_close_rejects_active_session(db):
+    """W5.8 guard: an open, recently-active session with no prior failed
+    close is not close-eligible — the endpoint must not close live work."""
+    from fastapi import HTTPException
+
+    from agentos.api.chat import retry_session_close
+
+    agent_id, session_id = await _seed_retry_close_session(db)
+    with pytest.raises(HTTPException) as exc:
+        await retry_session_close(
+            agent_id,
+            session_id,
+            operator=SimpleNamespace(id="operator-1"),
+        )
+    assert exc.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_retry_close_allows_failed_attempt(db):
+    """A persisted failed/exhausted close_retry_state makes the session
+    eligible for an operator-forced retry."""
+    from agentos.api.chat import retry_session_close
+
+    agent_id, session_id = await _seed_retry_close_session(
+        db, retry_state='{"attempts": 6, "exhausted": true}'
+    )
+    result = await retry_session_close(
+        agent_id,
+        session_id,
+        operator=SimpleNamespace(id="operator-1"),
+    )
+    assert result == {"status": "retry_scheduled"}
+
+
+@pytest.mark.asyncio
+async def test_retry_close_allows_idle_session(db):
+    """A session already past the idle timeout is eligible even without a
+    prior failed attempt — the sweeper would close it anyway."""
+    from agentos.agent_service import create_agent
+    from agentos.api.chat import retry_session_close
+    from agentos.config_schema import AgentConfig, ModelConfig
+
+    config = AgentConfig(
+        id="retry-close-idle-agent",
+        name="Idle Agent",
+        model=ModelConfig(provider_id="p", name="m"),
+    )
+    await create_agent(db, config)
+    session_id = "retry-close-idle-session"
+    db.add(
+        Contact(
+            id="retry-close-idle-contact",
+            channel="dashboard_chat",
+            bot_id=config.id,
+            external_user_id="operator-1",
+        )
+    )
+    db.add(
+        Session(
+            id=session_id,
+            agent_id=config.id,
+            contact_id="retry-close-idle-contact",
+            status="active",
+            last_activity_at=datetime.now(UTC) - timedelta(days=2),
+        )
+    )
+    await db.commit()
+
+    result = await retry_session_close(
+        config.id,
+        session_id,
+        operator=SimpleNamespace(id="operator-1"),
+    )
+    assert result == {"status": "retry_scheduled"}
+
+
+@pytest.mark.asyncio
+async def test_retry_close_rejects_closed_session(db):
+    from fastapi import HTTPException
+
+    from agentos.api.chat import retry_session_close
+
+    agent_id, session_id = await _seed_retry_close_session(db, closed=True)
+    with pytest.raises(HTTPException) as exc:
+        await retry_session_close(
+            agent_id,
+            session_id,
+            operator=SimpleNamespace(id="operator-1"),
+        )
+    assert exc.value.status_code == 409

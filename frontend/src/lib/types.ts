@@ -714,6 +714,14 @@ export interface SessionLearning {
   learning_state: string;
   summary: string | null;
   receipt: Record<string, unknown> | null;
+  /** Persisted close-retry policy — attempts/deadline/exhaustion for a
+   * failed close (v0.2.10/W5). Null when no failure is recorded. */
+  close_retry?: {
+    attempts: number | null;
+    next_retry_at: string | null;
+    exhausted: boolean;
+    last_error: { stage?: string; error?: string } | null;
+  } | null;
   contributions: SessionLearningContribution[];
   contributions_truncated: boolean;
   receipts: SessionLearningReceipt[];
@@ -1183,6 +1191,9 @@ export interface RunDetail {
     system_prompt: number;
     conversation: number;
     tools: number;
+    // W5.11 — billable calls whose cost could not be assessed; the run's
+    // cost ceiling was not fully enforceable.
+    budget_unpriced_calls?: number;
   };
   loaded_capabilities: string[];
   manifest: ManifestOut | null;

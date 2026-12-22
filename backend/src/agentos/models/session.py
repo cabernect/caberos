@@ -67,3 +67,8 @@ class Session(Base, IdMixin):
     # last learning attempt — {status, saved, core_updated, clarifications,
     # rejected} or {status: "failed", stage}. NULL on open/legacy sessions.
     learning_receipt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Bounded close-retry policy (v0.2.10/W5): JSON {attempts, next_retry_at,
+    # exhausted, last_error, activity_token, generation}. Persisted so the
+    # sweeper and run-start lazy closes share one backoff schedule across
+    # restarts. NULL = no recorded failure.
+    close_retry_state: Mapped[str | None] = mapped_column(Text, nullable=True)

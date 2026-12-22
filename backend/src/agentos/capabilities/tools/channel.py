@@ -231,7 +231,17 @@ async def channel_send_file(args: dict[str, Any], workspace_path: str, **kwargs:
             caption=caption,
             reply_address=dest.get("reply_address"),
         )
-        await db.commit()
+
+        async def _commit_row() -> None:
+            # Re-add the pending row inside the retry — the snapshot bytes
+            # are already on disk (register_snapshot ran once), and the row
+            # id is a stable client-side uuid.
+            db.add(row)
+            await db.commit()
+
+        from ...db import retry_locked_transaction
+
+        await retry_locked_transaction(_commit_row, db, "queue channel file")
 
     return {
         "ok": True,

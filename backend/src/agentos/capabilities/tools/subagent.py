@@ -144,6 +144,28 @@ async def read_subagent(
     return result
 
 
+def _parent_cost_ceiling(
+    parent_config: AgentConfig, parent_trigger: Any, parent_handler: Any
+) -> float:
+    """Effective cost ceiling of the parent run for the shared envelope.
+
+    A heartbeat parent's ``heartbeat.max_cost_per_heartbeat`` governs, not
+    the regular per-run limit — otherwise delegated work could overspend
+    the heartbeat budget (W5 review). ``trigger`` arrives via the
+    mediator's extra kwargs; a nested sub-agent inherits the tightest
+    ceiling up the chain.
+    """
+    ceiling = (
+        parent_config.heartbeat.max_cost_per_heartbeat
+        if parent_trigger == "heartbeat"
+        else parent_config.limits.max_cost_per_run
+    )
+    inherited = getattr(parent_handler, "_parent_cost_ceiling", None)
+    if inherited is not None:
+        ceiling = min(ceiling, inherited)
+    return ceiling
+
+
 async def _execute_subagent(
     subagent_id: str,
     args: dict[str, Any],
@@ -225,11 +247,21 @@ async def _execute_subagent(
         sandbox_mode=parent_config.sandbox_mode,
     )
 
+    parent_ceiling = _parent_cost_ceiling(
+        parent_config,
+        # The spawn context is written by the running harness itself, so
+        # it carries the parent run's real trigger; kwargs["trigger"] is
+        # only a fallback for callers that bypass the loop.
+        spawn_context.get("trigger") or kwargs.get("trigger"),
+        parent_syscall_handler,
+    )
+
     sub_syscall = _SubAgentSyscallHandler(
         parent_handler=parent_syscall_handler,
         sub_agent_id=subagent_id,
         parent_run_id=parent_run_id,
         parent_config=parent_config,
+        parent_cost_ceiling=parent_ceiling,
     )
 
     # Wrap the event emitter so sub-agent events are tagged with subagent_id.
@@ -293,11 +325,13 @@ class _SubAgentSyscallHandler:
         sub_agent_id: str,
         parent_run_id: str,
         parent_config: Any = None,
+        parent_cost_ceiling: float | None = None,
     ) -> None:
         self._parent = parent_handler
         self._sub_agent_id = sub_agent_id
         self._parent_run_id = parent_run_id
         self._parent_config = parent_config
+        self._parent_cost_ceiling = parent_cost_ceiling
 
     @property
     def workspace_path(self) -> str:

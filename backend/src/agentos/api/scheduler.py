@@ -105,8 +105,16 @@ async def update_heartbeat(
     config.heartbeat = hb
 
     version = await save_agent(db, config)
-    await scheduler_service.sync_heartbeat_schedule(db, agent_id)
-    await db.commit()
+
+    from ..db import retry_locked_transaction
+
+    async def _sync() -> None:
+        # sync_heartbeat_schedule is content-hash idempotent — a lock retry
+        # re-derives the managed schedule from the committed config.
+        await scheduler_service.sync_heartbeat_schedule(db, agent_id)
+        await db.commit()
+
+    await retry_locked_transaction(_sync, db, "sync heartbeat schedule")
     return {
         "agent_id": agent_id,
         "version": version.version_number,

@@ -13,6 +13,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..db import retry_locked_transaction
 from ..harness.compaction import count_tokens
 from ..harness.memory_prompts import MEMORY_CREDENTIAL_ASSIGNMENT_PATTERN, MEMORY_EXTRACTION_PROMPT
 from ..models.memory import MemoryEntry
@@ -26,6 +27,7 @@ from ..services import model_ledger
 from ..services.context_capture import capture_scope
 from . import core as core_mod
 from . import recall
+from .episodic import SessionClosePermanentError
 
 TERMINAL_STATUSES = ("completed", "failed", "stopped", "interrupted")
 
@@ -265,7 +267,9 @@ async def auto_extract_memory(
     )["tokens"]
     request_msgs = [{"role": "user", "content": f"{MEMORY_EXTRACTION_PROMPT}\n\n{payload}"}]
     if count_tokens(request_msgs, info["model_str"]) > budget:
-        raise RuntimeError("Memory extraction input exceeds the resolved input budget")
+        raise SessionClosePermanentError(
+            "Memory extraction input exceeds the resolved input budget"
+        )
 
     await db.commit()
     # Session-scoped extraction has no run of its own — link the latest
@@ -354,142 +358,162 @@ async def auto_extract_memory(
     # First: durable contact+agent scoped entries — via store_snippet so the
     # FTS index is maintained; dedup key is a stable hash of kind+text so a
     # repeat extraction reuses the same entry with merged sources.
+    #
+    # The whole durable-write section is one lock-retried transaction: a
+    # SQLITE_BUSY rollback expires ORM state and discards staged writes, so
+    # entry persistence, the core publish, notifications, scratch cleanup
+    # and learned-coverage all re-derive inside the op on every attempt.
+    # The extraction model call already happened — nothing here repeats an
+    # external side effect beyond idempotent DB writes and the core file
+    # publish (whose own CAS keeps a retry honest).
+    async def _persist() -> None:
+        sess = await db.get(Session, session_id, populate_existing=True)
+        # Reset mutable outcome keys — a retried attempt must not inherit a
+        # previous attempt's core result.
+        outcome["core_updated"] = False
+        outcome.pop("core_conflict", None)
+        outcome.pop("core_revision_id", None)
 
-    saved = 0
-    rejected = 0
-    clarification_requested = bool(clarifications)
-    safe_clarifications = [question for question in clarifications if not _has_secret(question)]
-    rejected += len(clarifications) - len(safe_clarifications)
-    clarifications = safe_clarifications
-    for mem in memories:
-        text = str(mem.get("text") or "").strip()
-        kind = str(mem.get("kind") or "")
-        if not text or kind not in ("fact", "preference", "lesson"):
-            rejected += 1
-            continue
-        if _has_secret(text):
-            rejected += 1
-            continue  # reject without persisting the rejected secret
-        cites = _all_valid_cites(mem.get("source_ids"))
-        if cites is None:
-            rejected += 1
-            continue  # unconfirmed — never publish
-        dedup_key = hashlib.sha256((kind + "\0" + text.casefold()).encode("utf-8")).hexdigest()
-        existing = await db.scalar(
-            select(MemoryEntry).where(
-                MemoryEntry.agent_id == agent_id,
-                MemoryEntry.contact_id == (contact_id or ""),
-                MemoryEntry.key == f"extracted-{dedup_key[:24]}",
+        saved = 0
+        rejected = 0
+        clarification_requested = bool(clarifications)
+        safe_clarifications = [question for question in clarifications if not _has_secret(question)]
+        rejected += len(clarifications) - len(safe_clarifications)
+        clarified = safe_clarifications
+        for mem in memories:
+            text = str(mem.get("text") or "").strip()
+            kind = str(mem.get("kind") or "")
+            if not text or kind not in ("fact", "preference", "lesson"):
+                rejected += 1
+                continue
+            if _has_secret(text):
+                rejected += 1
+                continue  # reject without persisting the rejected secret
+            cites = _all_valid_cites(mem.get("source_ids"))
+            if cites is None:
+                rejected += 1
+                continue  # unconfirmed — never publish
+            dedup_key = hashlib.sha256((kind + "\0" + text.casefold()).encode("utf-8")).hexdigest()
+            existing = await db.scalar(
+                select(MemoryEntry).where(
+                    MemoryEntry.agent_id == agent_id,
+                    MemoryEntry.contact_id == (contact_id or ""),
+                    MemoryEntry.key == f"extracted-{dedup_key[:24]}",
+                )
             )
-        )
-        if existing is not None:
-            if existing.revoked_at is not None:
-                continue  # revoked stays revoked — never revived or re-saved
-            merged = set(json.loads(existing.source_refs or "[]")) | set(cites)
-            existing.source_refs = json.dumps(sorted(merged))
-            await db.flush()
+            if existing is not None:
+                if existing.revoked_at is not None:
+                    continue  # revoked stays revoked — never revived or re-saved
+                merged = set(json.loads(existing.source_refs or "[]")) | set(cites)
+                existing.source_refs = json.dumps(sorted(merged))
+                await db.flush()
+                saved += 1
+                continue
+            await recall.store_snippet(
+                db,
+                contact_id=contact_id or "",
+                agent_id=agent_id,
+                key=f"extracted-{dedup_key[:24]}",
+                value=text,
+                tags=[kind],
+                run_id=None,
+                source_refs=cites,
+            )
             saved += 1
-            continue
-        await recall.store_snippet(
-            db,
-            contact_id=contact_id or "",
-            agent_id=agent_id,
-            key=f"extracted-{dedup_key[:24]}",
-            value=text,
-            tags=[kind],
-            run_id=None,
-            source_refs=cites,
-        )
-        saved += 1
-    outcome["saved"] = saved
-    if saved:
-        await db.flush()
+        outcome["saved"] = saved
+        if saved:
+            await db.flush()
 
-    # Then: optional full curated core — requires confirmed user cites AND
-    # must pass the same credential guard.
-    core_markdown = data.get("core_markdown")
-    core_cites = _all_valid_cites(data.get("core_source_ids"))
-    if (
-        isinstance(core_markdown, str)
-        and core_markdown.strip()
-        and (core_cites is None or _has_secret(core_markdown))
-    ):
-        # A core proposal we can't confirm/publish (unverified cites or
-        # credential-looking content) counts as rejected — scratch stays.
-        rejected += 1
-        core_markdown = None
-    if core_markdown is not None and not isinstance(core_markdown, str):
-        rejected += 1
-    if not isinstance(data.get("core_source_ids"), list):
-        rejected += 1
-    if (
-        isinstance(core_markdown, str)
-        and core_markdown.strip()
-        and core_markdown != curated_existing
-        and core_cites
-        and not clarification_requested
-    ):
-        try:
-            snap = await core_mod.update_core(
-                db,
-                agent_config,
-                core_markdown,
-                expected_hash=_disk_hash,
-                source_refs=core_cites,
-            )
-            outcome["core_updated"] = True
-            outcome["core_revision_id"] = snap.revision_id
-        except core_mod.CoreConflict as exc:
-            outcome["core_conflict"] = str(exc)
+        # Then: optional full curated core — requires confirmed user cites
+        # AND must pass the same credential guard.
+        core_markdown = data.get("core_markdown")
+        core_cites = _all_valid_cites(data.get("core_source_ids"))
+        if (
+            isinstance(core_markdown, str)
+            and core_markdown.strip()
+            and (core_cites is None or _has_secret(core_markdown))
+        ):
+            # A core proposal we can't confirm/publish (unverified cites or
+            # credential-looking content) counts as rejected — scratch stays.
+            rejected += 1
+            core_markdown = None
+        if core_markdown is not None and not isinstance(core_markdown, str):
+            rejected += 1
+        if not isinstance(data.get("core_source_ids"), list):
+            rejected += 1
+        if (
+            isinstance(core_markdown, str)
+            and core_markdown.strip()
+            and core_markdown != curated_existing
+            and core_cites
+            and not clarification_requested
+        ):
+            try:
+                snap = await core_mod.update_core(
+                    db,
+                    agent_config,
+                    core_markdown,
+                    expected_hash=_disk_hash,
+                    source_refs=core_cites,
+                )
+                outcome["core_updated"] = True
+                outcome["core_revision_id"] = snap.revision_id
+            except core_mod.CoreConflict as exc:
+                outcome["core_conflict"] = str(exc)
 
-    # Clarifications — existing operator notification, session action link.
-    clarifications = [c for c in clarifications if c.strip()]
-    outcome["clarifications"] = clarifications
-    if clarifications and session_id:
-        try:
-            await create_notification(
-                db,
-                notification_type="memory_clarification",
-                severity="info",
-                title="Memory question needs clarification",
-                message=clarifications[0],
-                action_path=f"/agents/{agent_id}/chat?session={session_id}",
-                entity_id=session_id,
-                entity_type="session",
-                agent_id=agent_id,
-            )
-        except Exception:
-            pass
+        # Clarifications — existing operator notification, session action link.
+        clarified = [c for c in clarified if c.strip()]
+        outcome["clarifications"] = clarified
+        if clarified and session_id:
+            try:
+                await create_notification(
+                    db,
+                    notification_type="memory_clarification",
+                    severity="info",
+                    title="Memory question needs clarification",
+                    message=clarified[0],
+                    action_path=f"/agents/{agent_id}/chat?session={session_id}",
+                    entity_id=session_id,
+                    entity_type="session",
+                    agent_id=agent_id,
+                )
+            except Exception:
+                pass
 
-    if "core_conflict" in outcome and session_id:
-        try:
-            await create_notification(
-                db,
-                notification_type="memory_update_failed",
-                severity="warning",
-                title="Core memory update was not published",
-                message="The original conversation and run scratch remain available for review.",
-                action_path=f"/agents/{agent_id}/chat?session={session_id}",
-                entity_id=run_id,
-                entity_type="run",
-                agent_id=agent_id,
-            )
-        except Exception:
-            pass
+        if "core_conflict" in outcome and session_id:
+            try:
+                await create_notification(
+                    db,
+                    notification_type="memory_update_failed",
+                    severity="warning",
+                    title="Core memory update was not published",
+                    message=(
+                        "The original conversation and run scratch remain available for review."
+                    ),
+                    action_path=f"/agents/{agent_id}/chat?session={session_id}",
+                    entity_id=run_id,
+                    entity_type="run",
+                    agent_id=agent_id,
+                )
+            except Exception:
+                pass
 
-    # Scratch clears ONLY after a fully-clean extraction + durable
-    # retention — clarifications, rejected candidates, or a core conflict
-    # all mean the run's evidence stays put for the next attempt.
-    clean = not clarification_requested and rejected == 0 and "core_conflict" not in outcome
-    if clean:
-        for rid, ids in scratch_by_run.items():
-            await recall.clear_run_entries(db, rid, entry_ids=ids)
-        # Extend learned coverage by exactly what the learner was shown —
-        # same commit as the scratch clear, so coverage and scratch never
-        # disagree about whether the evidence was consumed.
-        if run_id is None:
-            session.learned_coverage = json.dumps(
-                sorted(learned_ids | {m.id for m in extractable_rows})
-            )
-    await db.commit()
+        # Scratch clears ONLY after a fully-clean extraction + durable
+        # retention — clarifications, rejected candidates, or a core
+        # conflict all mean the run's evidence stays put for the next
+        # attempt.
+        clean = not clarification_requested and rejected == 0 and "core_conflict" not in outcome
+        if clean:
+            for rid, ids in scratch_by_run.items():
+                await recall.clear_run_entries(db, rid, entry_ids=ids)
+            # Extend learned coverage by exactly what the learner was shown —
+            # same commit as the scratch clear, so coverage and scratch never
+            # disagree about whether the evidence was consumed.
+            if run_id is None and sess is not None:
+                sess.learned_coverage = json.dumps(
+                    sorted(learned_ids | {m.id for m in extractable_rows})
+                )
+        await db.commit()
+
+    await retry_locked_transaction(_persist, db, "session memory extract persist")
     return outcome

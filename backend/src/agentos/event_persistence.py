@@ -21,6 +21,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .db import retry_locked_transaction
 from .models.run import Message, Run
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,9 @@ class RunEventPersister:
     ) -> None:
         self._db = db
         self._run = run
+        # Plain PK survives rollback() — it expires every ORM attribute,
+        # and expired access in async context raises MissingGreenlet.
+        self._run_id = run.id
         self._forward = event_emitter
         self._agent_id = agent_id
         self._session_id = session_id
@@ -92,6 +96,9 @@ class RunEventPersister:
     async def flush_partial(self) -> None:
         """Preserve unfinished parent output when execution stops or fails."""
         async with self.db_lock:
+            new_rows: list[tuple[str, str, int]] = []
+            partial_id: str | None = None
+            partial_content: str | None = None
             for role, buffers in (
                 ("thinking", self._thinking_buffers),
                 ("assistant", self._token_buffers),
@@ -99,19 +106,33 @@ class RunEventPersister:
                 content = "".join(buffers.get(None, []))
                 if content:
                     if role == "assistant" and self._partial_message is not None:
-                        self._partial_message.content = content
+                        partial_id = self._partial_message.id
+                        partial_content = content
                         self._partial_message = None
                         continue
+                    new_rows.append((role, content, self._msg_seq))
+                    self._msg_seq += 1
+
+            async def _flush() -> None:
+                # Re-fetch so a lock rollback can't strand expired ORM
+                # state; re-apply every staged write inside the retry.
+                await self._db.get(Run, self._run_id, populate_existing=True)
+                for role, content, seq in new_rows:
                     self._db.add(
                         Message(
-                            run_id=self._run.id,
+                            run_id=self._run_id,
                             role=role,
                             content=content,
-                            seq=self._msg_seq,
+                            seq=seq,
                         )
                     )
-                    self._msg_seq += 1
-            await self._db.commit()
+                if partial_id is not None:
+                    pm = await self._db.get(Message, partial_id, populate_existing=True)
+                    if pm is not None:
+                        pm.content = partial_content
+                await self._db.commit()
+
+            await retry_locked_transaction(_flush, self._db, "flush partial messages")
             self._thinking_buffers[None] = []
             self._token_buffers[None] = []
 
@@ -130,8 +151,15 @@ class RunEventPersister:
             if self._run.status in ("pending", "running", "awaiting_approval"):
                 run_status = "awaiting_approval" if self._pending_approvals else "running"
                 if self._run.status != run_status:
-                    self._run.status = run_status
-                    await self._db.commit()
+
+                    async def _set_run_status() -> None:
+                        # Re-fetch by PK — a lock rollback expires ORM state.
+                        r = await self._db.get(Run, self._run_id, populate_existing=True)
+                        if r is not None:
+                            r.status = run_status
+                        await self._db.commit()
+
+                    await retry_locked_transaction(_set_run_status, self._db, "run status event")
                 payload = {**payload, "run_status": run_status}
         # Forward to the real emitter (SSE broadcast)
         if self._forward:
@@ -168,39 +196,61 @@ class RunEventPersister:
             thinking_text = "".join(tb)
             tb.clear()
             if thinking_text:
-                self._db.add(
-                    Message(
-                        id=str(uuid.uuid4()),
-                        run_id=self._run.id,
-                        role="thinking",
-                        content=thinking_text,
-                        seq=self._msg_seq,
-                        subagent_id=sub_id,
-                    )
+                thinking_msg = Message(
+                    id=str(uuid.uuid4()),
+                    run_id=self._run_id,
+                    role="thinking",
+                    content=thinking_text,
+                    seq=self._msg_seq,
+                    subagent_id=sub_id,
                 )
                 self._msg_seq += 1
-                await self._db.commit()
+
+                async def _flush_thinking() -> None:
+                    # Heal ORM state a lock rollback may have expired.
+                    await self._db.get(Run, self._run_id, populate_existing=True)
+                    self._db.add(thinking_msg)
+                    await self._db.commit()
+
+                await retry_locked_transaction(_flush_thinking, self._db, "persist thinking")
 
         if event_type == "token" and sub_id is None and payload.get("content"):
             # Reuse ordinary Message rows. Checkpoint at most once per second
             # after the first chunk; never write a second streaming event ledger.
             now = time.monotonic()
             if self._partial_message is None:
-                self._partial_message = Message(
+                partial = Message(
                     id=str(uuid.uuid4()),
-                    run_id=self._run.id,
+                    run_id=self._run_id,
                     role="assistant",
                     content="".join(tkb),
                     seq=self._msg_seq,
                 )
                 self._msg_seq += 1
-                self._db.add(self._partial_message)
+
+                async def _add_partial() -> None:
+                    await self._db.get(Run, self._run_id, populate_existing=True)
+                    self._db.add(partial)
+                    await self._db.commit()
+
+                await retry_locked_transaction(_add_partial, self._db, "partial message")
+                self._partial_message = partial
                 self._checkpoint_at = now
-                await self._db.commit()
             elif now - self._checkpoint_at >= 1:
-                self._partial_message.content = "".join(tkb)
+                partial_id = self._partial_message.id
+                partial_content = "".join(tkb)
+
+                async def _update_partial() -> None:
+                    await self._db.get(Run, self._run_id, populate_existing=True)
+                    pm = await self._db.get(Message, partial_id, populate_existing=True)
+                    if pm is not None:
+                        pm.content = partial_content
+                    await self._db.commit()
+
+                await retry_locked_transaction(
+                    _update_partial, self._db, "partial message checkpoint"
+                )
                 self._checkpoint_at = now
-                await self._db.commit()
 
         # Flush token buffer when a tool_call arrives — the model
         # produced narration text before the tool call, save it
@@ -209,23 +259,38 @@ class RunEventPersister:
             text_content = "".join(tkb)
             tkb.clear()
             if text_content.strip():
-                narration_msg = self._partial_message if sub_id is None else None
-                if narration_msg is not None:
-                    narration_msg.content = text_content
-                    self._partial_message = None
+                reuse_partial = sub_id is None and self._partial_message is not None
+                if reuse_partial:
+                    narration_id = self._partial_message.id
+                    narration_msg = self._partial_message
                 else:
                     narration_msg = Message(
                         id=str(uuid.uuid4()),
-                        run_id=self._run.id,
+                        run_id=self._run_id,
                         role="assistant",
                         content=text_content,
                         seq=self._msg_seq,
                         subagent_id=sub_id,
                     )
                     self._msg_seq += 1
-                self._db.add(narration_msg)
-                await self._db.commit()
-                self._narration_ids[sub_id] = narration_msg.id
+                    narration_id = narration_msg.id
+
+                async def _persist_narration() -> None:
+                    await self._db.get(Run, self._run_id, populate_existing=True)
+                    if reuse_partial:
+                        # Re-apply the content overwrite inside the retry —
+                        # a rollback reverts dirty attributes to DB state.
+                        pm = await self._db.get(Message, narration_id, populate_existing=True)
+                        if pm is not None:
+                            pm.content = text_content
+                    else:
+                        self._db.add(narration_msg)
+                    await self._db.commit()
+
+                await retry_locked_transaction(_persist_narration, self._db, "persist narration")
+                if reuse_partial:
+                    self._partial_message = None
+                self._narration_ids[sub_id] = narration_id
 
         # Persist tool_call events (only on final status to avoid duplicates)
         if event_type == "tool_call":
@@ -238,29 +303,35 @@ class RunEventPersister:
                 return self._tool_call_receipts[call_key]
             if status in _TERMINAL_TOOL_STATUSES and call_key not in self._tool_calls_seen:
                 self._tool_calls_seen.add(call_key)
+                tool_content = json.dumps(
+                    {
+                        "id": tc_id,
+                        "capability": payload.get("capability", ""),
+                        "args": payload.get("args", {}),
+                        "status": status,
+                        "result": payload.get("result"),
+                        "denied_reason": payload.get("reason"),
+                        "approval_id": payload.get("approval_id"),
+                        "approval_batch_id": payload.get("approval_batch_id"),
+                        "approval_batch_size": payload.get("approval_batch_size"),
+                    }
+                )
                 tool_msg = Message(
                     id=str(uuid.uuid4()),
-                    run_id=self._run.id,
+                    run_id=self._run_id,
                     role="tool_call",
-                    content=json.dumps(
-                        {
-                            "id": tc_id,
-                            "capability": payload.get("capability", ""),
-                            "args": payload.get("args", {}),
-                            "status": status,
-                            "result": payload.get("result"),
-                            "denied_reason": payload.get("reason"),
-                            "approval_id": payload.get("approval_id"),
-                            "approval_batch_id": payload.get("approval_batch_id"),
-                            "approval_batch_size": payload.get("approval_batch_size"),
-                        }
-                    ),
+                    content=tool_content,
                     seq=self._msg_seq,
                     subagent_id=sub_id,
                 )
-                self._db.add(tool_msg)
                 self._msg_seq += 1
-                await self._db.commit()
+
+                async def _persist_tool_call() -> None:
+                    await self._db.get(Run, self._run_id, populate_existing=True)
+                    self._db.add(tool_msg)
+                    await self._db.commit()
+
+                await retry_locked_transaction(_persist_tool_call, self._db, "persist tool call")
                 tool_message_id = tool_msg.id
                 receipt = {
                     "assistant_message_id": self._narration_ids.get(sub_id),
@@ -278,9 +349,18 @@ class RunEventPersister:
         if event_type == "guardrail_correction":
             tkb.clear()
             if sub_id is None and self._partial_message is not None:
-                self._partial_message.content = payload.get("content", "")
-                tkb.append(self._partial_message.content)
-                await self._db.commit()
+                correction_content = payload.get("content", "")
+                partial_id = self._partial_message.id
+
+                async def _correct_partial() -> None:
+                    await self._db.get(Run, self._run_id, populate_existing=True)
+                    pm = await self._db.get(Message, partial_id, populate_existing=True)
+                    if pm is not None:
+                        pm.content = correction_content
+                    await self._db.commit()
+
+                await retry_locked_transaction(_correct_partial, self._db, "guardrail correction")
+                tkb.append(correction_content)
 
         # A parked approval flips the run to awaiting_approval so the
         # operator can discover it — persist it here (not in the
@@ -293,20 +373,25 @@ class RunEventPersister:
     async def _notify_approval_required(self, payload: dict) -> None:
         try:
             from .db import async_session_factory
-            from .notifications import call_brief, create_notification
 
             async with async_session_factory() as ndb:
-                await create_notification(
-                    ndb,
-                    notification_type="approval_required",
-                    severity="warning",
-                    title="Approval required",
-                    message=(f"Waiting to run {call_brief(payload)}."),
-                    action_path=(f"/agents/{self._agent_id}/chat?session={self._session_id}"),
-                    entity_id=self._run.id,
-                    entity_type="run",
-                    agent_id=self._agent_id,
-                )
-                await ndb.commit()
+
+                async def _notify() -> None:
+                    from .notifications import call_brief, create_notification
+
+                    await create_notification(
+                        ndb,
+                        notification_type="approval_required",
+                        severity="warning",
+                        title="Approval required",
+                        message=(f"Waiting to run {call_brief(payload)}."),
+                        action_path=(f"/agents/{self._agent_id}/chat?session={self._session_id}"),
+                        entity_id=self._run_id,
+                        entity_type="run",
+                        agent_id=self._agent_id,
+                    )
+                    await ndb.commit()
+
+                await retry_locked_transaction(_notify, ndb, "approval notification")
         except Exception:
             logger.debug("approval_required notification failed", exc_info=True)
