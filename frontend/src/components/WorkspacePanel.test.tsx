@@ -78,3 +78,61 @@ describe("Workspace file browser", () => {
     expect(screen.getByRole("button", { name: "artifacts" })).toBeVisible();
   });
 });
+
+describe("Workspace file drag (W6)", () => {
+  function dragData() {
+    const store = new Map<string, string>();
+    return {
+      store,
+      types: [] as string[],
+      setData(t: string, v: string) {
+        store.set(t, v);
+        if (!this.types.includes(t)) this.types.push(t);
+      },
+      getData: (t: string) => store.get(t) ?? "",
+      effectAllowed: "",
+    };
+  }
+
+  it("rows are draggable and carry provenance — files and directories", async () => {
+    render(
+      <WorkspacePanel
+        agentId="agent-1"
+        agentName="Caber"
+        sessionId="session-1"
+        workspacePath="/ws/root"
+        selected={null}
+        onSelect={() => {}}
+        changedPaths={new Set()}
+        citations={[]}
+        runStatus={null}
+      />,
+    );
+    const folder = await screen.findByRole("button", { name: "artifacts" });
+    expect(folder).toHaveAttribute("draggable", "true");
+    const folderDt = dragData();
+    fireEvent.dragStart(folder, { dataTransfer: folderDt });
+    expect(JSON.parse(folderDt.store.get("application/x-caberos-workspace-file")!)).toMatchObject({
+      agent_id: "agent-1",
+      workspace_path: "/ws/root",
+      session_id: "session-1",
+      path: "artifacts",
+    });
+    fireEvent.click(folder);
+    const file = await screen.findByRole("button", { name: "report.docx" });
+    expect(file).toHaveAttribute("draggable", "true");
+
+    const dt = dragData();
+    fireEvent.dragStart(file, { dataTransfer: dt });
+    const raw = dt.store.get("application/x-caberos-workspace-file");
+    expect(raw).toBeTruthy();
+    expect(JSON.parse(raw!)).toEqual({
+      v: 1,
+      agent_id: "agent-1",
+      workspace_path: "/ws/root",
+      session_id: "session-1",
+      path: "artifacts/report.docx",
+    });
+    expect(dt.effectAllowed).toBe("copy");
+  });
+});

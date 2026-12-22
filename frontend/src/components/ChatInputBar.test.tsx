@@ -261,3 +261,80 @@ describe("ChatInputBar slash commands", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 });
+
+describe("ChatInputBar workspace file drops (W6)", () => {
+  const MIME = "application/x-caberos-workspace-file";
+
+  function workspaceDt(payload: unknown, extraTypes: string[] = []) {
+    const raw = typeof payload === "string" ? payload : JSON.stringify(payload);
+    return {
+      types: [MIME, ...extraTypes],
+      files: [],
+      getData: (t: string) => (t === MIME ? raw : ""),
+    } as unknown as DataTransfer;
+  }
+
+  const goodPayload = {
+    v: 1,
+    agent_id: "a1",
+    workspace_path: "/ws/root",
+    session_id: "s1",
+    path: "reports/q4.md",
+  };
+
+  function textarea(): HTMLTextAreaElement {
+    return screen.getByRole("textbox") as HTMLTextAreaElement;
+  }
+
+  it("inserts a validated path at the caret without clobbering the draft", async () => {
+    mount({ workspacePath: "/ws/root" });
+    const ta = textarea();
+    fireEvent.change(ta, { target: { value: "check this " } });
+    ta.setSelectionRange(12, 12);
+    fireEvent.drop(ta, { dataTransfer: workspaceDt(goodPayload) });
+    await act(async () => {});
+    expect(textarea().value).toBe("check this reports/q4.md");
+  });
+
+  it("rejects a payload from a different agent", async () => {
+    mount({ workspacePath: "/ws/root" });
+    fireEvent.change(textarea(), { target: { value: "draft" } });
+    fireEvent.drop(textarea(), {
+      dataTransfer: workspaceDt({ ...goodPayload, agent_id: "other-agent" }),
+    });
+    await act(async () => {});
+    expect(textarea().value).toBe("draft");
+  });
+
+  it("rejects a payload pinned to a different workspace", async () => {
+    mount({ workspacePath: "/ws/root" });
+    fireEvent.change(textarea(), { target: { value: "draft" } });
+    fireEvent.drop(textarea(), {
+      dataTransfer: workspaceDt({ ...goodPayload, workspace_path: "/elsewhere" }),
+    });
+    await act(async () => {});
+    expect(textarea().value).toBe("draft");
+  });
+
+  it("rejects a malformed payload without attaching anything", async () => {
+    mount({ workspacePath: "/ws/root" });
+    fireEvent.change(textarea(), { target: { value: "draft" } });
+    fireEvent.drop(textarea(), { dataTransfer: workspaceDt("{not json") });
+    await act(async () => {});
+    expect(textarea().value).toBe("draft");
+    expect(screen.queryByText(/already attached|Could not read/)).not.toBeInTheDocument();
+  });
+
+  it("OS file drops still stage attachments", async () => {
+    const onSend = vi.fn(async () => true);
+    mount({ onSend });
+    const file = readable(new File(["hi"], "note.txt", { type: "text/plain" }));
+    const dt = {
+      types: ["Files"],
+      files: [file],
+      getData: () => "",
+    } as unknown as DataTransfer;
+    fireEvent.drop(textarea(), { dataTransfer: dt });
+    expect(await screen.findByText("note.txt")).toBeInTheDocument();
+  });
+});

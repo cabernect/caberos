@@ -10,6 +10,10 @@ import {
   Search,
 } from "lucide-react";
 import { api, workspaceBackend, type PreviewSource } from "@/lib/api";
+import {
+  WORKSPACE_FILE_MIME,
+  encodeWorkspaceFileDrag,
+} from "@/lib/workspaceDrag";
 import type { Citation, RunSummary, WorkspaceEntry } from "@/lib/types";
 import { formatRelative } from "@/lib/time";
 import { PreviewPanel } from "@/components/previews/PreviewPanel";
@@ -156,6 +160,7 @@ export function WorkspacePanel({
               <WorkspaceTree
                 agentId={agentId}
                 sessionId={sessionId}
+                workspacePath={workspacePath}
                 filter={filter}
                 selectedPath={selected?.path ?? null}
                 changedPaths={changedPaths}
@@ -409,6 +414,7 @@ function formatDuration(ms: number): string {
 function WorkspaceTree({
   agentId,
   sessionId,
+  workspacePath,
   filter,
   selectedPath,
   changedPaths,
@@ -416,6 +422,7 @@ function WorkspaceTree({
 }: {
   agentId: string;
   sessionId: string | null;
+  workspacePath?: string | null;
   filter: string;
   selectedPath: string | null;
   changedPaths: Set<string>;
@@ -460,6 +467,24 @@ function WorkspaceTree({
     [q],
   );
 
+  // W6: rows drag a provenance payload — files AND directories. A dir drop
+  // inserts the directory path as a plain reference; the agent enumerates
+  // contents with its own tools. The drop target re-validates agent +
+  // pinned workspace before inserting anything.
+  const startRowDrag = (e: React.DragEvent, path: string) => {
+    e.dataTransfer.setData(
+      WORKSPACE_FILE_MIME,
+      encodeWorkspaceFileDrag({
+        v: 1,
+        agent_id: agentId,
+        workspace_path: workspacePath ?? null,
+        session_id: sessionId,
+        path,
+      }),
+    );
+    e.dataTransfer.effectAllowed = "copy";
+  };
+
   const renderDir = (dirPath: string, depth: number): React.ReactNode => {
     const entries = (children[dirPath] ?? [])
       .filter((e) => matches(e.name))
@@ -476,6 +501,8 @@ function WorkspaceTree({
               variant="ghost"
               size="sm"
               onClick={() => toggle(path)}
+              draggable
+              onDragStart={(e) => startRowDrag(e, path)}
               aria-expanded={open}
               className="w-full justify-start gap-1 rounded-sm px-1.5 text-left text-xs font-normal text-ink-muted"
               style={{ paddingLeft: `${6 + depth * 14}px` }}
@@ -503,6 +530,8 @@ function WorkspaceTree({
           variant="ghost"
           size="sm"
           key={path}
+          draggable
+          onDragStart={(e) => startRowDrag(e, path)}
           onClick={() =>
             onSelect({ path, sessionId: sessionId ?? undefined })
           }

@@ -7,6 +7,7 @@ import { AttachmentCard } from "@/components/AttachmentCard";
 import { Markdown } from "@/components/Markdown";
 import { api } from "@/lib/api";
 import { fileHash, formatAttachmentSize, moveItem } from "@/lib/attachmentUtils";
+import { resolveDrop } from "@/lib/workspaceDrag";
 import { useDictation } from "@/lib/useDictation";
 import type { SkillInfo } from "@/lib/types";
 
@@ -31,6 +32,8 @@ export interface Attachment {
 export interface ChatInputBarHandle {
   addFiles: (files: File[]) => Promise<void>;
   prefill: (text: string) => void;
+  /** Insert a workspace-relative path at the caret (W6 drag-to-chat). */
+  insertPath: (path: string) => void;
 }
 
 export interface ContextItem {
@@ -55,6 +58,9 @@ export interface ActiveElicitation {
 
 interface ChatInputBarProps {
   agentId: string;
+  /** Canonical workspace root this composer is pinned to — workspace-file
+      drags are only honoured when their payload matches it (W6). */
+  workspacePath?: string | null;
   /** Display name for the "Ask {name} anything…" placeholder. */
   agentName?: string;
   /** Standard follows tool approval settings; YOLO skips approval prompts. */
@@ -91,6 +97,7 @@ interface ChatInputBarProps {
 
 export const ChatInputBar = forwardRef<ChatInputBarHandle, ChatInputBarProps>(function ChatInputBar({
   agentId,
+  workspacePath,
   agentName,
   autonomyLevel = "standard",
   onAutonomyChange,
@@ -456,7 +463,16 @@ export const ChatInputBar = forwardRef<ChatInputBarHandle, ChatInputBarProps>(fu
     textareaRef.current?.focus();
   }, []);
 
-  useImperativeHandle(ref, () => ({ addFiles, prefill }), [addFiles, prefill]);
+  const insertPath = useCallback(
+    (path: string) => insertTranscript(path),
+    [insertTranscript],
+  );
+
+  useImperativeHandle(ref, () => ({ addFiles, prefill, insertPath }), [
+    addFiles,
+    prefill,
+    insertPath,
+  ]);
 
   const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -672,6 +688,15 @@ export const ChatInputBar = forwardRef<ChatInputBarHandle, ChatInputBarProps>(fu
     dragCounter.current = 0;
     setIsDragging(false);
     if (isElicitation) return;
+    // W6: workspace file rows drag a provenance payload — a validated drop
+    // inserts the relative path as text; mismatched/malformed payloads are
+    // rejected without inserting or uploading anything.
+    const resolution = resolveDrop(e.dataTransfer, { agentId, workspacePath });
+    if (resolution.kind === "workspace-path") {
+      insertTranscript(resolution.path);
+      return;
+    }
+    if (resolution.kind === "ignore") return;
     await addFiles(Array.from(e.dataTransfer.files));
   };
 
