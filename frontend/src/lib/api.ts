@@ -311,6 +311,16 @@ function _runsQs(params?: RunFilters): URLSearchParams {
   return qs;
 }
 
+export interface DesktopStatus {
+  supported: boolean;
+  owner: {
+    run_id: string;
+    agent_id: string;
+    session_id: string | null;
+    acquired_at: number;
+  } | null;
+}
+
 export interface BrowserRuntimeInfo {
   status: string;
   binary?: string;
@@ -2025,6 +2035,9 @@ export const api = {
     request<{ deleted: string }>(`/api/browser/profiles/${id}`, {
       method: "DELETE",
     }),
+
+  // Desktop control (W7) — run-bound ownership for the indicator.
+  desktopStatus: () => request<DesktopStatus>("/api/desktop/status"),
 
   // Optional tools & runtimes (W11) — readiness reads only.
   getDependencies: () =>

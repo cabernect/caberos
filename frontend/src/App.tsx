@@ -26,6 +26,7 @@ import { Button } from "./components/ui/button";
 import { UpdateChecker } from "./components/UpdateChecker";
 import { GuidanceHost } from "./components/guidance/GuidanceHost";
 import { NotificationToasts } from "./components/NotificationToasts";
+import { DesktopControlIndicator } from "./components/DesktopControlIndicator";
 import { ThemeProvider } from "./lib/theme";
 
 export default function App() {
@@ -191,6 +192,7 @@ function AppContent() {
         />
       )}
       {authed && <NotificationToasts />}
+      {authed && <DesktopControlIndicator />}
       {authed && <CommandPalette />}
     </BrowserRouter>
     </div>

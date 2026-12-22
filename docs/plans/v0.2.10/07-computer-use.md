@@ -53,16 +53,19 @@ authority. App activation is an action, not a read-only listing.
   `observation_id` + owning run, fingerprint re-validation at act time,
   8 observations/run + 5-min TTL, window-scoped capture, whole-CaberOS-app
   protected surfaces enforced for element/coordinate/keyboard paths.
-- [ ] W7.3 Implement native observation and action adapters for the agreed
+- [x] W7.3 Implement native observation and action adapters for the agreed
   platforms. Prefer supported accessibility actions, with explicit screenshot
   and coordinate fallback. Missing labels/actions, secure controls, hidden
   windows and permission failures remain visible limitations.
-  **Partial:** `desktop/adapter.py` contract + `FixtureAdapter` (synthetic
-  desktop for tests) + `HelperAdapter` (JSON-RPC stdio client,
-  `CABEROS_DESKTOP_HELPER_PATH`/PATH/Tauri-target resolution, process-group
-  lifecycle) are implemented. The Rust `caberos-desktop-helper` binary
-  itself (AXUIElement/CGEvent/ScreenCaptureKit + TCC status + protected
-  bundle-id enforcement) is not yet written.
+  **Done:** `caberos-desktop-helper` (Rust, `frontend/src-tauri/src/bin/`,
+  JSON-RPC over stdio) implements observe/act/apps/screenshot/permissions/
+  release_input on macOS — AXUIElement tree walk with window-scoped element
+  paths + fingerprints, CGEvent input, CGWindowList+ImageIO capture,
+  NSRunningApplication activation, TCC status, protected bundle-id refusal
+  on element/coordinate/keyboard paths (fail-closed). Non-macOS stub
+  reports `unavailable`. Verified live on macOS end-to-end through
+  `HelperAdapter` (real AX tree, PNG screenshots, error paths).
+  **Remaining:** packaged-resource bundling + signed-build evidence (W7.9).
 - [x] W7.4 Register mediated tools with validation, redacted audit records
   and explicit desktop-access grants. Upgrades, omitted legacy grants and
   skill assignment must not silently enable desktop access. Show that host
@@ -89,8 +92,10 @@ authority. App activation is an action, not a read-only listing.
   acquire, `_op_lock` serialization, `release_for_run` hooked into
   `message_complete` (all terminal statuses) + `CancelledError` +
   `release_for_session` in `close_session` + `shutdown_all` in lifespan.
-  **Remaining:** the visible in-app ownership indicator + Stop affordance
-  (frontend) is not yet built.
+  **Done (frontend):** `GET /api/desktop/status` (cheap owner snapshot,
+  never spawns the helper) + `DesktopControlIndicator` — persistent
+  bottom-center pill naming the owning agent with a Stop button routed
+  through `stopRun`; polls every 4s + on window focus.
 - [x] W7.6 Add a governed computer-use skill through existing library/revision
   mechanisms. Teach browser-vs-desktop selection, observe -> act -> verify,
   accessibility-first targeting, screenshot fallback, ambiguity recovery,

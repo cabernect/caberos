@@ -33,6 +33,7 @@ from .api import (  # noqa: E402
     data,
     deck_exports,
     dependencies,
+    desktop,
     elicitation,
     fs,
     home,
@@ -775,6 +776,7 @@ app.include_router(observability.router)
 app.include_router(settings.router)
 app.include_router(data.router)
 app.include_router(browser.router)
+app.include_router(desktop.router)
 app.include_router(dependencies.router)
 app.include_router(fs.router)
 app.include_router(speech.router)

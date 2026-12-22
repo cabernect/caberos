@@ -67,6 +67,7 @@ class _Ownership:
     run_id: str
     agent_id: str
     session_id: str | None
+    acquired_at: float = field(default_factory=time.time)
 
 
 class DesktopRegistry:
@@ -90,6 +91,26 @@ class DesktopRegistry:
 
     def owner_run_id(self) -> str | None:
         return self._owner.run_id if self._owner else None
+
+    def status(self) -> dict[str, Any]:
+        """Cheap ownership snapshot for the operator indicator — never
+        spawns the helper or touches the desktop."""
+        from .helper import platform_supported
+
+        owner = self._owner
+        return {
+            "supported": platform_supported(),
+            "owner": (
+                {
+                    "run_id": owner.run_id,
+                    "agent_id": owner.agent_id,
+                    "session_id": owner.session_id,
+                    "acquired_at": owner.acquired_at,
+                }
+                if owner is not None
+                else None
+            ),
+        }
 
     def _require_owner(self, run_id: str, agent_id: str) -> _Ownership:
         if self._owner is None:
