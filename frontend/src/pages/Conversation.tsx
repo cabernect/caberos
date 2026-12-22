@@ -16,6 +16,7 @@ import { JumpToLatestButton } from "@/components/ui/jump-to-latest";
 import { ChatInputBar, type Attachment, type ChatInputBarHandle, type ContextItem } from "@/components/ChatInputBar";
 import { SettingsOverlay } from "@/components/SettingsOverlay";
 import { useDesktopFileDrop } from "@/lib/desktopFileDrop";
+import { resolveDrop, WORKSPACE_FILE_MIME } from "@/lib/workspaceDrag";
 import {
   markReadForFocusedEntities,
   refreshNotifications,
@@ -1570,10 +1571,31 @@ export function Conversation() {
     }
   };
   const handleViewDragOver = (e: React.DragEvent) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    // Workspace-file drags must also be cancellable here or the drop never
+    // fires outside the composer (W6).
+    if (
+      !e.dataTransfer.types.includes("Files") &&
+      !e.dataTransfer.types.includes(WORKSPACE_FILE_MIME)
+    )
+      return;
     e.preventDefault();
   };
   const handleViewDrop = async (e: React.DragEvent) => {
+    // W6: a workspace file dropped anywhere on the view (outside the
+    // composer, which handles its own drop) inserts the path at the caret.
+    const resolution = resolveDrop(e.dataTransfer, {
+      agentId: agentId || "",
+      workspacePath:
+        sessions.find((s) => s.id === activeSessionId)?.workspace_path,
+    });
+    if (resolution.kind === "workspace-path") {
+      e.preventDefault();
+      dragCounterRef.current = 0;
+      setIsDraggingFile(false);
+      inputBarRef.current?.insertPath(resolution.path);
+      return;
+    }
+    if (resolution.kind === "ignore") return;
     if (!e.dataTransfer.types.includes("Files")) return;
     e.preventDefault();
     dragCounterRef.current = 0;
@@ -2482,6 +2504,9 @@ export function Conversation() {
             <ChatInputBar
               ref={inputBarRef}
               agentId={agentId || ""}
+              workspacePath={
+                sessions.find((s) => s.id === activeSessionId)?.workspace_path
+              }
               agentName={agent?.name}
               autonomyLevel={
                 agent?.yolo_mode === true ? "yolo" : "standard"
