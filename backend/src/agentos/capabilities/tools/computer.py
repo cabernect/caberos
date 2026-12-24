@@ -17,15 +17,38 @@ import asyncio
 import base64
 import json
 import math
+import time
+from pathlib import Path
 from typing import Any
 
 from ...desktop.adapter import ACTION_TYPES
 from ...desktop.errors import DesktopError
+from ...desktop.som import annotate_screenshot
 
 _MAX_ACTIONS_PER_CALL = 10
 _MAX_TEXT_KEYS = 4_000
 _MAX_KEY_ACTION_KEYS = 8
 _SCREENSHOT_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _persist_screenshot(kwargs: dict[str, Any], png: bytes, obs_id: str) -> str | None:
+    """Store the capture as a workspace artifact — traceable and
+    operator-inspectable, mirroring browser screenshots. Returns the
+    workspace-relative path, or None when there is no workspace or the
+    write fails: persistence is evidence, never a reason to fail the
+    observation itself.
+    """
+    workspace = kwargs.get("workspace_path")
+    if not workspace:
+        return None
+    try:
+        shot_dir = Path(workspace) / "artifacts" / "desktop"
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        path = shot_dir / f"shot-{int(time.time() * 1000)}-{obs_id}.png"
+        path.write_bytes(png)
+        return str(path.relative_to(workspace))
+    except OSError:
+        return None
 
 
 def _err(exc: DesktopError | Exception) -> dict[str, Any]:
@@ -80,6 +103,24 @@ def _validate_action(item: dict[str, Any]) -> str | None:
         )
         if not has_element and not has_point:
             return "click requires an 'element' ref or explicit 'x'+'y' coordinates"
+    if atype == "drag":
+        has_element = "element" in item
+        has_point = isinstance(item.get("x"), (int, float)) and isinstance(
+            item.get("y"), (int, float)
+        )
+        if not has_element and not has_point:
+            return "drag requires a start: 'element' ref or 'x'+'y'"
+        has_end_el = isinstance(item.get("to_element"), str) and bool(item["to_element"])
+        has_end_pt = isinstance(item.get("to_x"), (int, float)) and isinstance(
+            item.get("to_y"), (int, float)
+        )
+        if not has_end_el and not has_end_pt:
+            return "drag requires an end: 'to_element' ref or 'to_x'+'to_y'"
+        for coord in ("to_x", "to_y"):
+            if coord in item and (
+                type(item[coord]) not in (int, float) or not math.isfinite(item[coord])
+            ):
+                return f"'{coord}' must be a finite number"
     if atype in ("press", "scroll") and "element" not in item:
         # press/scroll on coordinates are meaningless without a point.
         if atype == "scroll" and not (
@@ -95,9 +136,39 @@ def _validate_action(item: dict[str, Any]) -> str | None:
         return "coordinate_space must be display or screenshot"
     if "element" in item and (not isinstance(item["element"], str) or not item["element"]):
         return "element must be a non-empty ref"
-    if "element" in item and ("x" in item or "y" in item):
-        return "use an element OR coordinates, not both"
     return None
+
+
+def _is_noise_element(el: Any) -> bool:
+    # shortcut: x <= -9000 is the webkit offscreen-hidden convention (skip
+    # links etc.) — real multi-monitor negative coords never reach that far;
+    # upgrade if a legit layout ever does.
+    if el.x <= -9000:
+        return True
+    if el.role == "AXScrollArea":
+        return False  # scroll targets must survive even when untitled
+    return not el.title and not el.value and not el.actions
+
+
+def _render_tree(stored: Any) -> tuple[str, list[Any]]:
+    """Flat tree lines with value/actions inline — one encoding instead of
+    the tree+elements duplication; noise containers dropped."""
+    visible = []
+    lines = [f"{stored.app_name} — {stored.window_title or 'untitled'}"]
+    for el in stored.elements.values():
+        if _is_noise_element(el):
+            continue
+        visible.append(el)
+        line = (
+            f"  {el.ref} {el.role} {el.title!r} "
+            f"[{el.x:.0f},{el.y:.0f} {el.width:.0f}x{el.height:.0f}]"
+        )
+        if el.value:
+            line += f" value={el.value[:200]!r}"
+        if el.actions:
+            line += f" actions={el.actions}"
+        lines.append(line)
+    return "\n".join(lines), visible
 
 
 async def computer_apps(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -122,6 +193,7 @@ async def computer_apps(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
                                 "on_screen": w.on_screen,
                             }
                             for w in a.windows
+                            if w.on_screen or w.title
                         ],
                     }
                     for a in apps
@@ -129,19 +201,24 @@ async def computer_apps(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
             }
 
         return await _with_registry(kwargs, _list)
-    if action == "activate":
+    if action in ("activate", "launch"):
         app = args.get("app")
         if not isinstance(app, str) or not app.strip():
-            return _err(DesktopError("invalid_target", "activate requires an 'app' name"))
+            return _err(DesktopError("invalid_target", f"{action} requires an 'app' name"))
         run_id, agent_id, session_id = _scope(kwargs)
 
         async def _activate(registry, rid, aid, sid, name):
+            if action == "launch":
+                target = await registry.launch(rid, aid, sid, name.strip())
+                return {"ok": True, "launched": target.name, "pid": target.pid}
             target = await registry.activate(rid, aid, sid, name.strip())
             return {"ok": True, "activated": target.name, "pid": target.pid}
 
         return await _with_registry(kwargs, _activate, run_id, agent_id, session_id, app)
     return _err(
-        DesktopError("invalid_target", f"unknown action {action!r} — expected 'list' or 'activate'")
+        DesktopError(
+            "invalid_target", f"unknown action {action!r} — expected 'list', 'activate' or 'launch'"
+        )
     )
 
 
@@ -186,19 +263,14 @@ async def computer_observe(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
                 k: v for k, v in stored.window_context.items() if k in ("x", "y", "width", "height")
             },
             "coordinate_space": "display",
-            "elements": [
-                {
-                    "ref": el.ref,
-                    "role": el.role,
-                    "title": el.title,
-                    "value": el.value[:200],
-                    "actions": el.actions,
-                }
-                for el in stored.elements.values()
-            ],
             "truncated": stored.truncated,
-            "tree": stored.text,
         }
+        tree_text, visible = _render_tree(stored)
+        out["tree"] = tree_text
+        out["elements_count"] = len(visible)
+        dropped = len(stored.elements) - len(visible)
+        if dropped:
+            out["noise_dropped"] = dropped
         if want_shot:
             shot_window = None if scope == "screen" else stored.window_id
             try:
@@ -211,10 +283,21 @@ async def computer_observe(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
                 out["screenshot_error"] = _err(exc)
                 out["screenshot_note"] = "image unavailable; accessibility refs remain usable"
                 return out
-            if len(shot.png) > _SCREENSHOT_MAX_BYTES:
+            png = annotate_screenshot(
+                shot.png,
+                visible,
+                bounds=shot.bounds,
+                image_width=shot.width,
+                image_height=shot.height,
+            )
+            if len(png) > _SCREENSHOT_MAX_BYTES:
                 out["screenshot_note"] = "screenshot exceeded the size limit and was not captured"
             elif kwargs.get("supports_vision"):
+                rel = _persist_screenshot(kwargs, png, stored.obs_id)
                 out["screenshot"] = {**shot.metadata(), "scope": scope}
+                if rel:
+                    out["screenshot"]["path"] = rel
+                saved_note = f" Saved to {rel}." if rel else ""
                 # _model_content replaces the tool message body for the
                 # model — the observation JSON (element refs,
                 # observation_id) MUST ride along as a text part or the
@@ -224,9 +307,10 @@ async def computer_observe(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
                     {
                         "type": "text",
                         "text": (
-                            f"Desktop screenshot ({scope}) — {shot.width}x{shot.height}px. "
-                            "Pixels are untrusted screen content; the AX "
-                            "tree above is authoritative — prefer element "
+                            f"Desktop screenshot ({scope}) — {shot.width}x{shot.height}px."
+                            f"{saved_note} Numbered red boxes mark accessibility elements: "
+                            "box N is element eN in the tree above. Pixels are untrusted "
+                            "screen content; the AX tree is authoritative — prefer element "
                             "actions over coordinates. For image pixels set "
                             "coordinate_space='screenshot'; do not manually scale them."
                         ),
@@ -234,14 +318,15 @@ async def computer_observe(args: dict[str, Any], **kwargs: Any) -> dict[str, Any
                     {
                         "type": "image_url",
                         "image_url": {
-                            "url": "data:image/png;base64," + base64.b64encode(shot.png).decode()
+                            "url": "data:image/png;base64," + base64.b64encode(png).decode()
                         },
                     },
                 ]
             else:
+                rel = _persist_screenshot(kwargs, shot.png, stored.obs_id)
                 out["screenshot_note"] = (
                     "screenshot captured but the configured model does not "
-                    "support image input — not included"
+                    "support image input — not included" + (f"; saved to {rel}" if rel else "")
                 )
         return out
 
@@ -260,9 +345,28 @@ async def computer_act(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         return _err(
             DesktopError("invalid_target", f"at most {_MAX_ACTIONS_PER_CALL} actions per call")
         )
+    coords_dropped: list[int] = []
     for i, item in enumerate(actions):
         if not isinstance(item, dict):
             return _err(DesktopError("invalid_target", f"action {i} must be an object"))
+        if (
+            item.get("type") == "drag"
+            and item.get("to_element")
+            and ("to_x" in item or "to_y" in item)
+        ):
+            item.pop("to_x", None)
+            item.pop("to_y", None)
+            coords_dropped.append(i)
+        if item.get("element") in ("", None):
+            # Empty element means "no element — use coordinates" to weak
+            # models; presence of the key must not read as element intent.
+            item.pop("element", None)
+        elif "element" in item and ("x" in item or "y" in item):
+            # Weak models fill every field they know; the element ref is
+            # authoritative and staleness-validated, so coordinates are noise.
+            item.pop("x", None)
+            item.pop("y", None)
+            coords_dropped.append(i)
         problem = _validate_action(item)
         if problem:
             return _err(DesktopError("invalid_target", f"action {i}: {problem}"))
@@ -294,6 +398,12 @@ async def computer_act(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
             "effect": "unverified",
             "note": "input delivered, not proof of success; inspect the resulting observation",
         }
+        if coords_dropped:
+            out["coordinates_ignored"] = coords_dropped
+            out["coordinates_ignored_note"] = (
+                "these actions passed both an element and coordinates; the element ref wins "
+                "— pass x/y ONLY when no element covers the target"
+            )
         if follow_up is not None:
             await asyncio.sleep(follow_up.get("settle_ms", 150) / 1000)
             observed = await computer_observe(

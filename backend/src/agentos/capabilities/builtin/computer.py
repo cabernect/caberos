@@ -18,11 +18,12 @@ _ACTION_ITEM = {
     "properties": {
         "type": {
             "type": "string",
-            "enum": ["press", "set_text", "scroll", "key", "click"],
+            "enum": ["press", "set_text", "scroll", "key", "click", "drag"],
             "description": (
                 "press: activate element (or click at x,y); set_text: replace "
                 "an element's text; scroll: scroll at element or x,y; "
-                "key: chord e.g. ['cmd','c']; click: element or x,y point"
+                "key: chord e.g. ['cmd','c']; click: element or x,y point; "
+                "drag: hold at element or x,y, move to to_element or to_x/to_y, release"
             ),
         },
         "element": {
@@ -31,6 +32,12 @@ _ACTION_ITEM = {
         },
         "x": {"type": "number", "description": "Display x coordinate"},
         "y": {"type": "number", "description": "Display y coordinate"},
+        "to_element": {
+            "type": "string",
+            "description": "Drag drop target element ref — resolves to its center",
+        },
+        "to_x": {"type": "number", "description": "Drag end x coordinate"},
+        "to_y": {"type": "number", "description": "Drag end y coordinate"},
         "coordinate_space": {
             "type": "string",
             "enum": ["display", "screenshot"],
@@ -62,20 +69,22 @@ def register() -> None:
             egress=False,
             require_approval=False,
             description=(
-                "List running applications and their windows, or activate "
-                "(focus) one. action='list' is read-only and needs no "
-                "ownership; action='activate' takes desktop ownership and "
-                "is an action — it requires approval by default. Returns "
-                "app names, pids, bundle ids and window ids/titles usable "
-                "as computer_observe targets."
+                "List running applications and their windows, activate "
+                "(focus) one, or launch one by its macOS name. action='list' "
+                "is read-only and needs no ownership; 'activate' and "
+                "'launch' take desktop ownership and are actions — they "
+                "require approval by default. Launch accepts the exact app "
+                "name (e.g. 'Microsoft Outlook') and foregrounds the app. "
+                "Returns app names, pids, bundle ids and window ids/titles "
+                "usable as computer_observe targets."
             ),
             parameters_schema={
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "activate"],
-                        "description": "list (default) or activate",
+                        "enum": ["list", "activate", "launch"],
+                        "description": "list (default), activate a running app, or launch one by name",
                     },
                     "app": {
                         "type": "string",
@@ -125,7 +134,12 @@ def register() -> None:
                     },
                     "screenshot": {
                         "type": "boolean",
-                        "description": "Also capture a screenshot",
+                        "description": (
+                            "Also capture a screenshot. Costly: images occupy context on every "
+                            "later turn. Use when the tree lacks the target (unlabeled canvas "
+                            "content) or you must verify visual state — not needed when the "
+                            "element tree already answers your question."
+                        ),
                     },
                     "scope": {
                         "type": "string",
@@ -148,9 +162,11 @@ def register() -> None:
                 "Act on the desktop using an observation_id from "
                 "computer_observe. Each action is {type, element?, x?, y?, "
                 "text?, keys?, direction?, amount?} with type one of "
-                "press, set_text, scroll, key, click. Prefer element refs "
+                "press, set_text, scroll, key, click, drag. Example: "
+                '{"type": "press", "element": "e7"}. Prefer element refs '
                 "(accessibility-first); use x/y coordinates only when no "
-                "element covers the target. Stale or foreign refs are "
+                "element covers the target — never pass both (the element "
+                "wins and coordinates are ignored). Stale or foreign refs are "
                 "rejected — re-observe instead of guessing. Actions on "
                 "CaberOS's own windows are refused. Requires approval by "
                 "default and desktop ownership. Set observe_after={} (or "

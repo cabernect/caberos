@@ -1,6 +1,6 @@
 ---
 title: Computer Use (v0.2.10 Development)
-description: Accessibility-first macOS control, transient screenshots, target safety, and current limitations.
+description: Accessibility-first macOS control, inspectable screenshot artifacts, target safety, and current limitations.
 sidebar:
   order: 10
 ---
@@ -69,10 +69,12 @@ after Stop/release.
 
 ## Privacy And Protected UI
 
-Desktop screenshots stay in memory and may be sent to the configured
-model provider. They are not saved as workspace images; local audit and
-model-request captures omit their image payloads. Provider-side handling
-is subject to that provider's policies.
+Desktop screenshots are stored as workspace artifacts under
+`artifacts/desktop/` so you can inspect exactly what the agent saw, and
+they may be sent to the configured model provider. They persist in the
+workspace until you delete them; local audit and model-request captures
+omit their image payloads. Provider-side handling is subject to that
+provider's policies.
 
 The native CaberOS app is protected. Browser-hosted dashboards are checked
 using the window title and document URL for recognized browsers. Default

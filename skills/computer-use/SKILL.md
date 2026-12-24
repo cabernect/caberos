@@ -29,13 +29,20 @@ a GUI-only workflow (menu-bar apps, dialogs, other apps' windows).
 ## The loop: observe → act → verify
 
 1. `computer_apps(action="list")` — find the app and its `window_id`s.
+   Not running? `computer_apps(action="launch", app=...)` starts it by its
+   macOS name, then re-observe; do not hunt for Dock icons.
 2. `computer_observe(app=..., window_id=...)` — returns an
    `observation_id`, element refs (`e1`, `e2`, …), roles, titles and a
-   serialized tree. Optionally `screenshot=true`.
+   serialized tree. Optionally `screenshot=true` — expensive in context;
+   use it when the tree lacks your target or you need visual verification,
+   not by default. Rich trees answer most questions on their own.
 3. `computer_act(observation_id=..., actions=[...])` — `press`,
-   `set_text`, `scroll`, `key`, `click`. Prefer **element refs**
+   `set_text`, `scroll`, `key`, `click`, `drag` (hold at `element`/`x,y`,
+   move to `to_element`/`to_x,to_y`, release — for moving windows,
+   drag-select, drag-and-drop, sliders). Prefer **element refs**
    (accessibility-first); use `x`/`y` coordinates only when no element
-   covers the target.
+   covers the target — never pass both (`{"type": "press", "element": "e7"}`
+   is the shape).
    Prefer `observe_after={}` to return fresh accessibility state in the
    same call, or `observe_after={"screenshot": true}` for visual verification.
    This requires both `computer_act` and `computer_observe` grants.
@@ -57,7 +64,10 @@ failure. Use the new refs from `observe_after` or a separate fresh read.
   displays. When clicking a screenshot, pass
   `coordinate_space="screenshot"` with coordinates from that observation's
   image. The runtime maps scale and window offset; never guess a conversion.
-  A moved/resized/retitled window requires a new observation.
+  A moved/resized/retitled window requires a new observation. Screenshots
+  carry numbered red boxes: box N is element eN in the tree. Use them to
+  ground yourself — verify a ref names the control you think it does
+  before acting on it.
 - Use short, known action groups only. Do not reference elements that would
   appear after navigation/focus changes within the same batch. All existing
   refs are checked before the first input, then live targets are checked
@@ -116,7 +126,10 @@ failure. Use the new refs from `observe_after` or a separate fresh read.
 - **Privacy:** screenshots and accessibility text may be sent to the
   configured model provider. Capture only what the task needs
   (window scope by default); do not screenshot unrelated private
-  windows "just in case".
+  windows "just in case". Screenshots are also stored as workspace
+  artifacts (`artifacts/desktop/`) so the operator can inspect exactly
+  what you saw — they persist until the operator deletes them, so never
+  treat a capture as ephemeral.
 - **Shared input:** coordinate fallback uses the operator's real cursor and
   keyboard focus. Ask them not to interact with the target during a short
   action batch. Background input and live-video control are not implemented.

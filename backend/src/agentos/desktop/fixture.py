@@ -102,6 +102,9 @@ class FixtureAdapter:
             a.active = a is target
         return target
 
+    async def launch(self, app: str) -> DesktopApp:
+        return await self.activate(app)
+
     async def observe(
         self,
         *,
@@ -141,13 +144,17 @@ class FixtureAdapter:
                 "screen recording permission not granted — enable it in "
                 "System Settings → Privacy & Security → Screen Recording",
             )
-        # 1x1 transparent PNG — enough for plumbing tests; the real helper
-        # returns an actual capture.
-        png = bytes.fromhex(
-            "89504e470d0a1a0a0000000d494844520000000100000001080600000"
-            "01f15c4890000000d49444154789c626001000000ffff030000060005"
-            "57bfabd40000000049454e44ae426082"
-        )
+        # Valid blank PNG at the claimed dimensions — bytes and metadata
+        # must agree or downstream image processing (annotation, vision
+        # providers) breaks in ways the real helper never would.
+        import io
+
+        from PIL import Image
+
+        buf = io.BytesIO()
+        w, h = self.screenshot_size
+        Image.new("RGB", (max(1, w), max(1, h)), (32, 32, 32)).save(buf, format="PNG")
+        png = buf.getvalue()
         _, window = self._resolve_target(None, window_id)
         return DesktopScreenshot(
             png,

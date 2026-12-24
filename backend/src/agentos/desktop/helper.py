@@ -52,16 +52,20 @@ def _candidate_paths() -> list[Path]:
     if env:
         candidates.append(Path(env))
     # Managed dev install: signed with a stable identity so macOS TCC
-    # grants survive rebuilds. Preferred over the raw cargo output, which
-    # cargo overwrites with an unsigned binary on every build.
-    candidates.append(
-        Path.home()
-        / "Library"
-        / "Application Support"
-        / "CaberOS"
-        / "bin"
-        / "caberos-desktop-helper"
-    )
+    # grants survive rebuilds, installed under the binary's own cdhash —
+    # overwriting one path in place poisons it permanently (see the build
+    # script), so the unversioned legacy name is deliberately never used.
+    # Newest mtime wins when several builds coexist.
+    install_dir = Path.home() / "Library" / "Application Support" / "CaberOS" / "bin"
+    try:
+        versioned = sorted(
+            install_dir.glob("caberos-desktop-helper-*"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        versioned = []
+    candidates.extend(versioned)
     on_path = shutil.which("caberos-desktop-helper")
     if on_path:
         candidates.append(Path(on_path))
@@ -274,10 +278,23 @@ class HelperAdapter:
 
     async def activate(self, app: str) -> DesktopApp:
         await self.call("activate", {"app": app})
-        matches = [a for a in await self.list_apps() if app.lower() in a.name.lower()]
+        needle = app.lower()
+        matches = [a for a in await self.list_apps() if needle in a.name.lower()]
         if not matches:
             raise DesktopError(HELPER_ERROR, f"activated but cannot find {app!r}")
+        # Helper-process windows name themselves after the host app
+        # ("AutoFill (Dia)") — exact matches must outrank substring hits.
+        matches.sort(
+            key=lambda a: (a.name.lower() != needle, not a.name.lower().startswith(needle))
+        )
         return matches[0]
+
+    async def launch(self, app: str) -> DesktopApp:
+        result = await self.call("launch", {"app": app}, timeout=15.0)
+        if not isinstance(result, dict):
+            raise DesktopError(HELPER_ERROR, "malformed launch response")
+        # Resolve full app details now that the process exists.
+        return await self.activate(result.get("launched", app))
 
     async def observe(
         self,

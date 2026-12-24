@@ -214,12 +214,15 @@ configure `CABEROS_PROTECTED_WEB_ORIGINS` for nondefault dashboard origins.
 This can refuse browsers with incomplete AX identity. Background input and
 live-video control are not implemented. See `docs/plans/v0.2.10/contracts.md`
 and the EN/VI `guides/computer-use` docs.
-macOS TCC gotcha: cargo rebuilds re-unsign the dev helper and stale TCC
-state makes capture **hang**, not error. Always build via
-`scripts/build-desktop-helper.sh` (signs with a stable identity, installs
-to `~/Library/Application Support/CaberOS/bin/`; the backend prefers that
-copy). Never approve a TCC prompt for the raw `target/debug` binary. See
-`docs/plans/v0.2.10/test_result/2026-12-22-w7-hardening.md`.
+macOS TCC gotcha: capture failure mode is a **hang**, not an error, and the
+poisoning is per-path and permanent once triggered. Overwriting the helper
+binary in place corrupts that path's TCC state even with a stable signing
+identity — while the same bytes at any fresh path capture instantly with no
+new prompt. Always build via `scripts/build-desktop-helper.sh`: it signs
+with a stable identity and installs under the binary's own cdhash, so no
+path is ever reused with different content; the backend resolves the newest
+versioned install. Never approve a TCC prompt for the raw `target/debug`
+binary. See `docs/plans/v0.2.10/test_result/2026-12-22-w7-hardening.md`.
 
 ### Browser automation
 Managed Chrome-for-Testing (explicit first-use install consent), CDP sessions, headless/visible modes, domain-scoped opt-in persistent profiles, domain leash, approval-gated actions, takeover requests, download staging. Browser sessions are scoped to the conversation session with agent ownership checks (sessionless runs fall back to run scope); idle headless sessions reap after `browser_idle_timeout_seconds` (default 8h; `AGENTOS_BROWSER_IDLE_TIMEOUT_SECONDS` or Settings → Browser). Stop preserves the conversation browser; explicit browser close, successful conversation close, and gateway shutdown clean it up. To continue page state across runs use observe/act; browser_open navigates, even on reuse. Registry allocation/profile locking and per-browser operation locks prevent duplicate launches and concurrent page-state races. `web_fetch` stays the non-interactive path.

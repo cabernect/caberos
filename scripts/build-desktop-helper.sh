@@ -9,9 +9,18 @@
 # instead of returning null. Signing with a stable identity keeps the
 # grant valid across rebuilds (same mechanism as normal app updates).
 #
-# The helper is installed to a stable path outside target/ because cargo
-# rebuilds replace (and re-unsign) the build output; the backend prefers
-# this installed copy over the raw build output.
+# WHY VERSIONED INSTALL PATHS (proven experimentally 2026-12-22):
+# overwriting a binary IN PLACE permanently poisons that exact path —
+# capture deadlocks even after the file is cleanly replaced or permission
+# re-granted, while the same bytes at any fresh path capture instantly
+# with no new prompt (the identity-matched grant carries over). The
+# invariant: no path is ever reused with different content. Installing
+# under the binary's own cdhash enforces it — identical rebuilds skip,
+# changed rebuilds get a brand-new path, nothing is ever overwritten.
+#
+# The helper is installed outside target/ because cargo rebuilds replace
+# (and re-unsign) the build output; the backend prefers this installed
+# copy over the raw build output.
 set -euo pipefail
 
 PROFILE="${1:-debug}"
@@ -36,6 +45,28 @@ else
 fi
 
 mkdir -p "$INSTALL_DIR"
-cp "$TARGET_BIN" "$INSTALL_DIR/caberos-desktop-helper"
-chmod 755 "$INSTALL_DIR/caberos-desktop-helper"
-echo "installed: $INSTALL_DIR/caberos-desktop-helper"
+
+CDHASH="$(codesign -dvvv "$TARGET_BIN" 2>&1 | sed -n 's/^CDHash=//p' | head -1)"
+if [ -z "$CDHASH" ]; then
+    CDHASH="unsigned-$(shasum -a 256 "$TARGET_BIN" | cut -c1-12)"
+fi
+VERSIONED="$INSTALL_DIR/caberos-desktop-helper-${CDHASH:0:12}"
+
+if [ -e "$VERSIONED" ]; then
+    echo "install up to date: $VERSIONED"
+else
+    # Write-then-rename within the same directory — never an in-place
+    # overwrite, even on the very first install of this cdhash.
+    cp "$TARGET_BIN" "$VERSIONED.tmp"
+    chmod 755 "$VERSIONED.tmp"
+    mv "$VERSIONED.tmp" "$VERSIONED"
+    echo "installed: $VERSIONED"
+fi
+
+# Older builds are dead weight once replaced — running processes keep
+# their unlinked copy alive, so unlinking is safe on macOS.
+for old in "$INSTALL_DIR"/caberos-desktop-helper-*; do
+    [ "$old" = "$VERSIONED" ] || rm -f "$old"
+done
+# The legacy unversioned path is known-poisoned TCC state — never reinstall it.
+rm -f "$INSTALL_DIR/caberos-desktop-helper"

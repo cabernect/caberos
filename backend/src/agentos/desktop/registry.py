@@ -51,6 +51,12 @@ class _Element:
     value: str
     fingerprint: dict[str, Any]
     actions: list[str]
+    # Geometry in desktop points at observe time — the observation IS this
+    # snapshot; annotation and grounding must not re-resolve live positions.
+    x: float = 0.0
+    y: float = 0.0
+    width: float = 0.0
+    height: float = 0.0
 
 
 @dataclass
@@ -207,6 +213,10 @@ class DesktopRegistry:
                     value=el.value,
                     fingerprint=el.fingerprint,
                     actions=list(el.actions),
+                    x=el.x,
+                    y=el.y,
+                    width=el.width,
+                    height=el.height,
                 )
                 for i, el in enumerate(obs.elements, 1)
             },
@@ -265,6 +275,19 @@ class DesktopRegistry:
         async with self._op_lock:
             self._require_owner(run_id, agent_id).session_id = session_id
             return await self._get_adapter().activate(app)
+
+    async def launch(
+        self, run_id: str, agent_id: str, session_id: str | None, app: str
+    ) -> DesktopApp:
+        async with self._op_lock:
+            self._require_owner(run_id, agent_id).session_id = session_id
+            adapter = self._get_adapter()
+            launch = getattr(adapter, "launch", None)
+            if launch is None:
+                raise DesktopError(
+                    UNAVAILABLE, "desktop helper does not support launch — rebuild it"
+                )
+            return await launch(app)
 
     async def observe(
         self,
@@ -364,22 +387,44 @@ class DesktopRegistry:
                     if item.get("element") is not None
                     else None
                 )
-                x, y = item.get("x"), item.get("y")
-                if x is not None or y is not None:
-                    if not all(type(v) in (int, float) and math.isfinite(v) for v in (x, y)):
+
+                def _convert_point(cx: Any, cy: Any, space: str) -> tuple[float, float]:
+                    if not all(type(v) in (int, float) and math.isfinite(v) for v in (cx, cy)):
                         raise DesktopError(INVALID_TARGET, "coordinates must be finite numbers")
-                    space = item.get("coordinate_space", "display")
                     if space == "screenshot":
                         shot = obs.screenshot
-                        if not shot or not (0 <= x < shot["width"] and 0 <= y < shot["height"]):
+                        if not shot or not (0 <= cx < shot["width"] and 0 <= cy < shot["height"]):
                             raise DesktopError(
                                 INVALID_TARGET, "point requires this observation's screenshot"
                             )
                         b = shot["bounds"]
-                        x = b["x"] + x * b["width"] / shot["width"]
-                        y = b["y"] + y * b["height"] / shot["height"]
-                    elif space != "display":
+                        return (
+                            b["x"] + cx * b["width"] / shot["width"],
+                            b["y"] + cy * b["height"] / shot["height"],
+                        )
+                    if space != "display":
                         raise DesktopError(INVALID_TARGET, "unknown coordinate space")
+                    return float(cx), float(cy)
+
+                space = item.get("coordinate_space", "display")
+                x, y = item.get("x"), item.get("y")
+                if x is not None or y is not None:
+                    x, y = _convert_point(x, y, space)
+                # Drag end point: to_element resolves to the element's center
+                # from THIS observation's geometry — dropping slightly stale is
+                # harmless; grabbing the wrong start element is not (that one
+                # stays live-validated helper-side).
+                if item.get("type") == "drag":
+                    to_ref = item.get("to_element")
+                    if to_ref:
+                        target = self._resolve_element(obs, to_ref)
+                        item = {k: v for k, v in item.items() if k != "to_element"} | {
+                            "to_x": target.x + target.width / 2,
+                            "to_y": target.y + target.height / 2,
+                        }
+                    elif item.get("to_x") is not None or item.get("to_y") is not None:
+                        ex, ey = _convert_point(item.get("to_x"), item.get("to_y"), space)
+                        item = item | {"to_x": ex, "to_y": ey}
                 prepared.append((item, element, x, y))
             results: list[dict[str, Any]] = []
             self._last_action_state[run_id] = (signature, attempts + 1)

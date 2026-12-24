@@ -218,20 +218,31 @@ fn resolve_app(spec: &str) -> Result<(i32, String)> {
             candidates.push((w.owner_pid, w.owner_name.clone()));
         }
     }
-    let mut best: Option<(i32, String)> = None;
+    // Rank by match quality — substring hits like "AutoFill (Microsoft
+    // Teams)" must never win over the exact app, and window z-order must not
+    // decide resolution. Exact name/bundle beats prefix beats substring.
+    let mut best: Option<(u8, i32, String)> = None;
     for (pid, name) in candidates {
         let bundle = bundle_id_for_pid(pid).unwrap_or_default().to_lowercase();
         let lname = name.to_lowercase();
-        if bundle == needle
-            || lname == needle
-            || lname.contains(&needle)
-            || bundle.contains(&needle)
-        {
-            best = Some((pid, name));
-            break;
+        let rank = if lname == needle || bundle == needle {
+            0
+        } else if lname.starts_with(&needle) || bundle.starts_with(&needle) {
+            1
+        } else if lname.contains(&needle) || bundle.contains(&needle) {
+            2
+        } else {
+            continue;
+        };
+        let better = match &best {
+            None => true,
+            Some((r, _, _)) => rank < *r,
+        };
+        if better {
+            best = Some((rank, pid, name));
         }
     }
-    if let Some((pid, name)) = best {
+    if let Some((_, pid, name)) = best {
         return Ok((pid, name));
     }
     // Exact-name fallback via NSRunningApplication list is skipped — window
@@ -308,6 +319,21 @@ fn ax_title(el: &AXUIElement) -> String {
         .unwrap_or_default()
 }
 
+/// Title for the operator/model view: labels first, DOM id as last resort.
+/// Windows use plain ax_title; this is only for walked content elements.
+fn ax_display_title(el: &AXUIElement) -> String {
+    let t = ax_title(el);
+    if !t.is_empty() {
+        return t;
+    }
+    let dom_id = ax_attr_string(el, "AXDOMIdentifier").unwrap_or_default();
+    if dom_id.is_empty() {
+        t
+    } else {
+        format!("#{dom_id}")
+    }
+}
+
 fn ax_value_string(el: &AXUIElement) -> String {
     let Ok(v) = el.value() else {
         return String::new();
@@ -337,6 +363,7 @@ fn walk_ax(root: &AXUIElement, max_depth: u32, max_elements: usize) -> (Vec<AxNo
         path: Vec<u32>,
         depth: u32,
         max_depth: u32,
+        bonus: u32,
         nodes: &mut Vec<AxNode>,
         truncated: &mut bool,
         max_elements: usize,
@@ -353,7 +380,10 @@ fn walk_ax(root: &AXUIElement, max_depth: u32, max_elements: usize) -> (Vec<AxNo
         }
         let _ = el.set_messaging_timeout(0.2);
         let role = ax_attr_string(el, "AXRole").unwrap_or_default();
-        let title = ax_title(el);
+        // Web elements without any aria-label often still carry a semantic
+        // DOM id ("send-button") — ax_display_title surfaces it as "#id".
+        // Class lists are deliberately not used — css-in-js makes them noise.
+        let title = ax_display_title(el);
         let value = ax_value_string(el);
         let has_signal = !title.is_empty()
             || !value.is_empty()
@@ -361,7 +391,13 @@ fn walk_ax(root: &AXUIElement, max_depth: u32, max_elements: usize) -> (Vec<AxNo
             || !ax_actions(el).is_empty();
         let keep = !role.is_empty() && has_signal;
         let mut children = ax_children(el);
-        if depth >= max_depth && !children.is_empty() {
+        // Web content is depth-independent of shell chrome: an AXWebArea
+        // typically starts around depth 7, so a depth-8 budget would cut
+        // off exactly where the real content begins. Entering a web area
+        // grants its whole subtree extra allowance rather than forcing
+        // callers to over-deepen everything around it.
+        let child_bonus = if role == "AXWebArea" { bonus + 6 } else { bonus };
+        if depth >= max_depth + bonus && !children.is_empty() {
             *truncated = true;
             children.clear();
         }
@@ -383,6 +419,7 @@ fn walk_ax(root: &AXUIElement, max_depth: u32, max_elements: usize) -> (Vec<AxNo
                 p,
                 depth + 1,
                 max_depth,
+                child_bonus,
                 nodes,
                 truncated,
                 max_elements,
@@ -399,6 +436,7 @@ fn walk_ax(root: &AXUIElement, max_depth: u32, max_elements: usize) -> (Vec<AxNo
         Vec::new(),
         0,
         max_depth,
+        0,
         &mut nodes,
         &mut truncated,
         max_elements,
@@ -830,17 +868,78 @@ fn perform_key_chord(keys: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn cursor_position() -> Result<CGPoint> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| err(ERR_HELPER, "cannot allocate event source"))?;
+    // A freshly allocated null event carries the current pointer location.
+    let probe =
+        CGEvent::new(source).map_err(|_| err(ERR_HELPER, "cannot allocate position probe"))?;
+    Ok(probe.location())
+}
+
+fn ease_in_out_cubic(t: f64) -> f64 {
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0_f64).powi(3) / 2.0
+    }
+}
+
+/// Interpolated pointer path ending exactly at the target. Duration scales
+/// with distance so long jumps read as deliberate movement, capped so batch
+/// latency stays bounded. Pure — unit-tested without a window server.
+fn glide_path(sx: f64, sy: f64, tx: f64, ty: f64) -> Vec<(f64, f64)> {
+    let dx = tx - sx;
+    let dy = ty - sy;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 1.0 {
+        return vec![(tx, ty)];
+    }
+    let duration_ms = (120.0 + dist * 0.25).min(400.0);
+    let steps = ((duration_ms / 8.0).ceil() as u32).max(2);
+    (1..=steps)
+        .map(|i| {
+            let t = i as f64 / steps as f64;
+            let e = ease_in_out_cubic(t);
+            (sx + dx * e, sy + dy * e)
+        })
+        .collect()
+}
+
+/// Move the pointer on a human-trackable glide instead of teleporting —
+/// the operator can see where the agent is going, which is the only cursor
+/// awareness possible on a single-pointer OS. Short hops jump directly.
+fn smooth_mouse_move(x: f64, y: f64) -> Result<()> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| err(ERR_HELPER, "cannot allocate mouse event source"))?;
+    let start = cursor_position()?;
+    let dist = ((x - start.x).powi(2) + (y - start.y).powi(2)).sqrt();
+    let path = if dist < 30.0 {
+        vec![(x, y)]
+    } else {
+        glide_path(start.x, start.y, x, y)
+    };
+    let last = path.len().saturating_sub(1);
+    for (i, (px, py)) in path.into_iter().enumerate() {
+        let mv = CGEvent::new_mouse_event(
+            source.clone(),
+            CGEventType::MouseMoved,
+            CGPoint::new(px, py),
+            CGMouseButton::Left,
+        )
+        .map_err(|_| err(ERR_HELPER, "cannot allocate mouse move"))?;
+        mv.post(CGEventTapLocation::HID);
+        if i < last {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+    }
+    Ok(())
+}
+
 fn mouse_move_and_click(x: f64, y: f64) -> Result<()> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| err(ERR_HELPER, "cannot allocate mouse event source"))?;
     let point = CGPoint::new(x, y);
-    let mv = CGEvent::new_mouse_event(
-        source.clone(),
-        CGEventType::MouseMoved,
-        point,
-        CGMouseButton::Left,
-    )
-    .map_err(|_| err(ERR_HELPER, "cannot allocate mouse move"))?;
     let down = CGEvent::new_mouse_event(
         source.clone(),
         CGEventType::LeftMouseDown,
@@ -850,8 +949,47 @@ fn mouse_move_and_click(x: f64, y: f64) -> Result<()> {
     .map_err(|_| err(ERR_HELPER, "cannot allocate mouse press"))?;
     let up = CGEvent::new_mouse_event(source, CGEventType::LeftMouseUp, point, CGMouseButton::Left)
         .map_err(|_| err(ERR_HELPER, "cannot allocate mouse release"))?;
-    mv.post(CGEventTapLocation::HID);
+    smooth_mouse_move(x, y)?;
     down.post(CGEventTapLocation::HID);
+    up.post(CGEventTapLocation::HID);
+    Ok(())
+}
+
+/// Hold-release drag: press at the start, glide posting drag events so
+/// apps read a real drag gesture, release at the end. Slower than a click
+/// glide — drop targets need time to highlight.
+fn mouse_drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<()> {
+    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
+        .map_err(|_| err(ERR_HELPER, "cannot allocate mouse event source"))?;
+    smooth_mouse_move(x1, y1)?;
+    let down = CGEvent::new_mouse_event(
+        source.clone(),
+        CGEventType::LeftMouseDown,
+        CGPoint::new(x1, y1),
+        CGMouseButton::Left,
+    )
+    .map_err(|_| err(ERR_HELPER, "cannot allocate mouse press"))?;
+    down.post(CGEventTapLocation::HID);
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    for (px, py) in glide_path(x1, y1, x2, y2) {
+        let mv = CGEvent::new_mouse_event(
+            source.clone(),
+            CGEventType::LeftMouseDragged,
+            CGPoint::new(px, py),
+            CGMouseButton::Left,
+        )
+        .map_err(|_| err(ERR_HELPER, "cannot allocate drag move"))?;
+        mv.post(CGEventTapLocation::HID);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let up = CGEvent::new_mouse_event(
+        source,
+        CGEventType::LeftMouseUp,
+        CGPoint::new(x2, y2),
+        CGMouseButton::Left,
+    )
+    .map_err(|_| err(ERR_HELPER, "cannot allocate mouse release"))?;
     up.post(CGEventTapLocation::HID);
     Ok(())
 }
@@ -860,14 +998,6 @@ fn scroll_at(x: f64, y: f64, direction: &str, amount: i32) -> Result<()> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| err(ERR_HELPER, "cannot allocate scroll event source"))?;
     // Move the pointer first — scroll wheel events go to the hover target.
-    let point = CGPoint::new(x, y);
-    let mv = CGEvent::new_mouse_event(
-        source.clone(),
-        CGEventType::MouseMoved,
-        point,
-        CGMouseButton::Left,
-    )
-    .map_err(|_| err(ERR_HELPER, "cannot allocate mouse move"))?;
     let amt = amount.max(1).min(50);
     let (w1, w2) = match direction {
         "up" => (amt, 0),
@@ -878,7 +1008,7 @@ fn scroll_at(x: f64, y: f64, direction: &str, amount: i32) -> Result<()> {
     };
     let ev = CGEvent::new_scroll_event(source, ScrollEventUnit::LINE, 2, w1, w2, 0)
         .map_err(|_| err(ERR_HELPER, "cannot allocate scroll event"))?;
-    mv.post(CGEventTapLocation::HID);
+    smooth_mouse_move(x, y)?;
     ev.post(CGEventTapLocation::HID);
     Ok(())
 }
@@ -938,7 +1068,9 @@ fn set_ax_text(el: &AXUIElement, text: &str) -> Result<()> {
 
 fn fingerprint_matches(el: &AXUIElement, fp: &Value) -> Result<()> {
     let role = ax_attr_string(el, "AXRole").unwrap_or_default();
-    let title = ax_title(el);
+    // Must match what observe serialized — including the DOM-id fallback —
+    // or DOM-named elements would falsely fail validation.
+    let title = ax_display_title(el);
     let (x, y, w, h) = element_frame(el);
     let fp_role = fp.get("role").and_then(Value::as_str).unwrap_or("");
     let fp_title = fp.get("title").and_then(Value::as_str).unwrap_or("");
@@ -1071,6 +1203,7 @@ pub fn dispatch(method: &str, params: &Value) -> Result<Value> {
         "permissions" => permissions(),
         "list_apps" => list_apps(),
         "activate" => activate(params),
+        "launch" => launch(params),
         "observe" => observe(params),
         "screenshot" => screenshot(params),
         "act" => act(params),
@@ -1151,6 +1284,46 @@ fn activate(params: &Value) -> Result<Value> {
         return Err(err(ERR_HELPER, format!("could not activate {name}")));
     }
     Ok(json!({"ok": true, "activated": name, "pid": pid}))
+}
+
+fn launch(params: &Value) -> Result<Value> {
+    let spec = params
+        .get("app")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err(ERR_INVALID, "launch requires 'app'"))?;
+    let name = spec.trim();
+    if name.is_empty() || name.len() > 200 || name.contains(['/', '\\', '\0']) {
+        return Err(err(ERR_INVALID, "launch requires a plain application name"));
+    }
+    // Already running? Then launch is activate — same result, no duplicate.
+    if let Ok((pid, running_name)) = resolve_app(spec) {
+        let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            .ok_or_else(|| err(ERR_HELPER, format!("app {running_name} vanished")))?;
+        app.activateWithOptions(NSApplicationActivationOptions::empty());
+        return Ok(json!({"ok": true, "launched": running_name, "pid": pid, "already_running": true}));
+    }
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg("-a")
+        .arg(name)
+        .status()
+        .map_err(|e| err(ERR_HELPER, format!("could not run open(1): {e}")))?;
+    if !status.success() {
+        return Err(err(
+            ERR_INVALID,
+            format!("no application named {name:?} — check the exact macOS app name"),
+        ));
+    }
+    for _ in 0..20 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        if let Ok((pid, running_name)) = resolve_app(spec) {
+            return Ok(json!({"ok": true, "launched": running_name, "pid": pid}));
+        }
+    }
+    // open(1) succeeded but nothing appeared — honest weirdness, not a hang
+    Err(err(
+        ERR_HELPER,
+        format!("{name} accepted the launch but no process appeared — the app may be starting slowly; retry activate"),
+    ))
 }
 
 fn winfo_score(wi: &WinInfo, x: f64, y: f64, w: f64, h: f64, title: &str) -> f64 {
@@ -1261,11 +1434,20 @@ fn observe(params: &Value) -> Result<Value> {
             if wins.is_empty() {
                 return Err(err(ERR_INVALID, format!("{n} has no observable windows")));
             }
-            // Prefer main → focused → first.
+            // Prefer main → focused → first, but only accept picks that are
+            // actual AX windows — Chromium apps sometimes report the
+            // application root or a thin overlay as "main", and accepting
+            // that blindly is how observations ended up reading title bars.
+            let valid = |w: &AXUIElement| {
+                ax_attr_string(w, "AXRole").as_deref() == Some("AXWindow")
+                    && ax_size(w).map(|(wd, ht)| wd > 50.0 && ht > 50.0).unwrap_or(false)
+            };
             let pick = app_ax
                 .main_window()
                 .ok()
-                .or_else(|| app_ax.focused_window().ok())
+                .filter(|w| valid(w))
+                .or_else(|| app_ax.focused_window().ok().filter(|w| valid(w)))
+                .or_else(|| wins.iter().find(|w| valid(w)).cloned())
                 .unwrap_or_else(|| wins[0].clone());
             let wi = match_winfo_for_ax(p, &pick).ok_or_else(|| {
                 err(
@@ -1296,13 +1478,25 @@ fn observe(params: &Value) -> Result<Value> {
         };
 
     let _ = window_ax.set_messaging_timeout(0.2);
-    let (nodes, truncated) = walk_ax(&window_ax, max_depth, max_elements);
+    let mut nodes_truncated = walk_ax(&window_ax, max_depth, max_elements);
+    // Chromium/Electron populate the tree lazily after first contact: the
+    // initial walk can return chrome-only even though content is on its way.
+    // Retry once after a short settle — but only when thin, so rich reads
+    // and genuinely minimal apps never pay for it.
+    if nodes_truncated.0.len() < 10 {
+        std::thread::sleep(Duration::from_millis(250));
+        let retry = walk_ax(&window_ax, max_depth, max_elements);
+        if retry.0.len() > nodes_truncated.0.len() {
+            nodes_truncated = retry;
+        }
+    }
+    let (nodes, truncated) = nodes_truncated;
 
     let mut elements = Vec::new();
     let mut lines = vec![format!("{app_name} — {}", ax_title(&window_ax))];
     for (i, node) in nodes.iter().enumerate() {
         let role = ax_attr_string(&node.element, "AXRole").unwrap_or_default();
-        let title = ax_title(&node.element);
+        let title = ax_display_title(&node.element);
         let value = ax_value_string(&node.element);
         let (x, y, w, h) = element_frame(&node.element);
         let actions = ax_actions(&node.element);
@@ -1421,6 +1615,20 @@ fn act(params: &Value) -> Result<Value> {
             let (x, y, w, h) = element_frame(&el);
             check_point_target(x + w / 2.0, y + h / 2.0, &wi)?;
         }
+        if atype == "drag" {
+            let (x, y, w, h) = element_frame(&el);
+            if w <= 0.0 || h <= 0.0 {
+                return Err(err(ERR_INVALID, "element has no frame to drag from"));
+            }
+            check_point_target(x + w / 2.0, y + h / 2.0, &wi)?;
+            // the drop point is as much input as the grab — validate both
+            if let (Some(tx), Some(ty)) = (
+                action.get("to_x").and_then(Value::as_f64),
+                action.get("to_y").and_then(Value::as_f64),
+            ) {
+                check_point_target(tx, ty, &wi)?;
+            }
+        }
         return perform_element_action(&el, atype, &action);
     }
     match atype {
@@ -1458,6 +1666,22 @@ fn act(params: &Value) -> Result<Value> {
             }
             perform_key_chord(&keys)?;
             return Ok(json!({"ok": true, "detail": "key chord delivered"}));
+        }
+        "drag" => {
+            let (sx, sy) = match (x, y) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return Err(err(ERR_INVALID, "drag requires x/y start without an element")),
+            };
+            let ex = action.get("to_x").and_then(Value::as_f64);
+            let ey = action.get("to_y").and_then(Value::as_f64);
+            let (tx, ty) = match (ex, ey) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return Err(err(ERR_INVALID, "drag requires to_x/to_y end point")),
+            };
+            check_point_target(sx, sy, &wi)?;
+            check_point_target(tx, ty, &wi)?;
+            mouse_drag(sx, sy, tx, ty)?;
+            return Ok(json!({"ok": true, "detail": "drag delivered"}));
         }
         "click" | "scroll" | "press" => {
             let (px, py) = match (x, y) {
@@ -1509,6 +1733,17 @@ fn perform_element_action(el: &AXUIElement, atype: &str, action: &Value) -> Resu
                 .ok_or_else(|| err(ERR_INVALID, "set_text requires 'text'"))?;
             set_ax_text(el, text)?;
             Ok(json!({"ok": true, "detail": "text set"}))
+        }
+        "drag" => {
+            let (x, y, w, h) = element_frame(el);
+            let ex = action.get("to_x").and_then(Value::as_f64);
+            let ey = action.get("to_y").and_then(Value::as_f64);
+            let (tx, ty) = match (ex, ey) {
+                (Some(a), Some(b)) => (a, b),
+                _ => return Err(err(ERR_INVALID, "drag requires to_x/to_y end point")),
+            };
+            mouse_drag(x + w / 2.0, y + h / 2.0, tx, ty)?;
+            Ok(json!({"ok": true, "detail": "drag delivered"}))
         }
         "scroll" => {
             let (x, y, w, h) = element_frame(el);
@@ -1565,6 +1800,46 @@ mod tests {
         assert_eq!(out["elements"][0]["role"], "AXWindow");
         root.set_messaging_timeout(0.2).unwrap();
         assert_eq!(ax_attr_string(&root, "AXRole").as_deref(), Some("AXWindow"));
+    }
+
+    #[test]
+    fn glide_path_ends_exactly_on_target() {
+        let path = glide_path(100.0, 100.0, 500.0, 300.0);
+        assert!(path.len() >= 2);
+        let last = path.last().unwrap();
+        assert_eq!(*last, (500.0, 300.0));
+    }
+
+    #[test]
+    fn glide_path_is_bounded_for_long_jumps() {
+        let path = glide_path(0.0, 0.0, 3000.0, 2000.0);
+        // 400ms cap at ~8ms per step — latency stays bounded for batches.
+        assert!(path.len() <= 52, "got {} steps", path.len());
+    }
+
+    #[test]
+    fn glide_path_degenerate_for_same_point() {
+        assert_eq!(glide_path(10.0, 10.0, 10.0, 10.0), vec![(10.0, 10.0)]);
+    }
+
+    #[test]
+    fn ease_in_out_cubic_endpoints_and_midpoint() {
+        assert_eq!(ease_in_out_cubic(0.0), 0.0);
+        assert_eq!(ease_in_out_cubic(1.0), 1.0);
+        assert_eq!(ease_in_out_cubic(0.5), 0.5);
+        // Ease-in: the first half of time covers less than half the distance.
+        assert!(ease_in_out_cubic(0.25) < 0.25);
+        assert!(ease_in_out_cubic(0.75) > 0.75);
+    }
+
+    #[test]
+    fn glide_path_moves_monotonic_in_time_fraction() {
+        let path = glide_path(0.0, 0.0, 400.0, 0.0);
+        let mut prev = -1.0;
+        for (x, _) in &path {
+            assert!(*x > prev, "x must progress monotonically toward target");
+            prev = *x;
+        }
     }
 
     #[test]

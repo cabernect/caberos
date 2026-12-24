@@ -95,7 +95,7 @@ class DesktopScreenshot:
 # coordinate actions carry ``x``/``y`` (+ optional ``window_id``); ``key``
 # carries ``keys``. The adapter enforces protected surfaces for ALL of
 # them — element, coordinate and keyboard paths alike.
-ACTION_TYPES = frozenset({"press", "set_text", "scroll", "key", "click"})
+ACTION_TYPES = frozenset({"press", "set_text", "scroll", "key", "click", "drag"})
 
 
 class DesktopAdapter(Protocol):

@@ -74,6 +74,14 @@ _DESKTOP_CAPS = frozenset({"computer_apps", "computer_observe", "computer_act", 
 _DESKTOP_APPROVAL_CAPS = frozenset({"computer_act"})
 
 
+def _is_desktop_gated(call: Any) -> bool:
+    return call.name in _DESKTOP_APPROVAL_CAPS or (
+        call.name == "computer_apps"
+        and isinstance(call.args, dict)
+        and call.args.get("action") in ("activate", "launch")
+    )
+
+
 class _SessionWriteLock:
     """asyncio.Lock wrapper that also bounds the session's write transaction.
 
@@ -378,11 +386,7 @@ class SyscallHandler:
         # W7/D10: GUI actions prompt in Standard mode even when the grant
         # flag is unset — computer_act always, computer_apps only for
         # activation (listing apps stays read-only).
-        if call.name in _DESKTOP_APPROVAL_CAPS or (
-            call.name == "computer_apps"
-            and isinstance(call.args, dict)
-            and call.args.get("action") == "activate"
-        ):
+        if _is_desktop_gated(call):
             needs_approval = True
         # W3.8: policy provenance recorded on the audit row — which gate
         # path authorized or denied this call. None = no gate applied.
@@ -497,6 +501,13 @@ class SyscallHandler:
                         sub_agent_id,
                         gate_reason="channel_deny",
                     )
+            # Run-scoped desktop approval — the operator approved desktop
+            # input once for THIS run; per-act re-prompting is fatigue, not
+            # containment (operators cannot evaluate clicks without screen
+            # context — the unit they can judge is the task). The handler is
+            # per-run, so the flag dies with the run.
+            elif _is_desktop_gated(call) and getattr(self, "_desktop_run_approved", False):
+                gate_reason = "run_desktop_approval"
             # Check session-scoped allowlist first — if the operator previously
             # approved this exact capability+args with "remember for this session",
             # skip the approval gate.
@@ -541,6 +552,9 @@ class SyscallHandler:
         elif needs_approval:
             # yolo_mode skipped every prompt above.
             gate_reason = "yolo_bypass"
+
+        if gate_reason == "operator_review" and _is_desktop_gated(call):
+            self._desktop_run_approved = True
 
         await _arrive(True)
 

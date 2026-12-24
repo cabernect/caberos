@@ -1085,6 +1085,20 @@ function CapabilityGroup({
                       approval
                     </label>
                   )}
+                  {!viaServer && mode !== "none" && cap.name === "computer_act" && (
+                    <label
+                      className="flex items-center gap-1.5 text-[11px] text-ink-3"
+                      title="Desktop input is irreversible real-world action — approval is mandatory once per run and not configurable. YOLO mode bypasses all approvals."
+                    >
+                      <input
+                        type="checkbox"
+                        checked
+                        disabled
+                        className="accent-[var(--accent)]"
+                      />
+                      approval / run
+                    </label>
+                  )}
                 </div>
               </div>
             );

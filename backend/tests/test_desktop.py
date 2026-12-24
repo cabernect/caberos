@@ -244,7 +244,7 @@ class TestDesktopRecovery:
             {"app": "TextEdit", "screenshot": True}, **_kwargs(reg, supports_vision=True)
         )
         assert out["ok"] is True
-        assert out["elements"][0]["ref"] == "e1"
+        assert "e1 AXButton" in out["tree"]
         assert out["screenshot_error"]["code"] == PERMISSION_DENIED
         assert "_model_content" not in out
 
@@ -370,7 +370,7 @@ class TestDesktopRecovery:
         assert out["ok"] is True
         assert out["observation"]["observation_id"] != before["observation_id"]
         parts = out["_model_content"]
-        assert json.loads(parts[0]["text"])["observation"]["elements"]
+        assert json.loads(parts[0]["text"])["observation"]["elements_count"] == 2
         assert any(p["type"] == "image_url" for p in parts)
 
     @pytest.mark.parametrize("value", [float("nan"), float("inf"), True])
@@ -415,8 +415,164 @@ class TestToolValidation:
         out = await computer_tools.computer_observe({"app": "TextEdit"}, **_kwargs(reg))
         assert out["ok"] is True
         assert out["observation_id"].startswith("obs_")
-        assert [e["ref"] for e in out["elements"]] == ["e1", "e2"]
-        assert "AXButton" in out["tree"]
+        assert "e1 AXButton" in out["tree"]
+        assert "e2 AXTextField" in out["tree"]
+        assert out["elements_count"] == 2
+        assert "actions=['AXPress']" in out["tree"]
+        assert "elements" not in out  # merged into the tree — no double encoding
+
+    async def test_act_lenient_when_element_and_coords_both_passed(self):
+        reg, adapter = _desktop()
+        await computer_tools.computer_observe({"app": "TextEdit"}, **_kwargs(reg))
+        out = await computer_tools.computer_act(
+            {
+                "observation_id": "obs_1",
+                "actions": [{"type": "press", "element": "e1", "x": 100, "y": 200}],
+            },
+            **_kwargs(reg),
+        )
+        assert out["ok"] is True, out
+        assert out["coordinates_ignored"] == [0]
+        # the element path executed — no coordinates reached the adapter
+        assert adapter.act_log[0]["element_path"] == (0, 0)
+        assert "x" not in adapter.act_log[0]["action"]
+
+    async def test_observe_drops_noise_containers_but_keeps_actable(self):
+        reg, adapter = _desktop()
+        app = adapter.apps[0]
+        adapter.set_elements(
+            app.pid,
+            1,
+            [
+                _element((0, 0)),  # titled+actions — visible
+                DesktopElement(  # noise container — dropped
+                    path=(0, 1),
+                    role="AXGroup",
+                    title="",
+                    x=5.0,
+                    y=5.0,
+                    width=50,
+                    height=50,
+                    actions=[],
+                ),
+                DesktopElement(  # hidden web junk — dropped
+                    path=(0, 2),
+                    role="AXLink",
+                    title="Skip",
+                    x=-9999.0,
+                    y=65.0,
+                    width=80,
+                    height=30,
+                    actions=["AXPress"],
+                ),
+                DesktopElement(  # untitled scroll area — must survive
+                    path=(0, 3),
+                    role="AXScrollArea",
+                    title="",
+                    x=0.0,
+                    y=0.0,
+                    width=300,
+                    height=400,
+                    actions=[],
+                ),
+            ],
+        )
+        out = await computer_tools.computer_observe({"app": "TextEdit"}, **_kwargs(reg))
+        assert out["elements_count"] == 2
+        assert out["noise_dropped"] == 2
+        assert "e1 AXButton" in out["tree"]
+        assert "e4 AXScrollArea" in out["tree"]
+        assert "e2" not in out["tree"]
+        assert "e3" not in out["tree"]
+
+    async def test_apps_list_drops_invisible_untitled_windows(self):
+        reg, adapter = _desktop()
+        adapter.apps[0].windows.append(
+            DesktopWindow(window_id=99, title="", x=0, y=0, width=10, height=10, on_screen=False)
+        )
+        out = await computer_tools.computer_apps({"action": "list"}, **_kwargs(reg))
+        ids = [w["id"] for w in out["apps"][0]["windows"]]
+        assert 99 not in ids
+        assert 1 in ids  # the visible titled default window survives
+
+    async def test_act_empty_element_falls_back_to_coordinates(self):
+        reg, adapter = _desktop()
+        await computer_tools.computer_observe({"app": "TextEdit"}, **_kwargs(reg))
+        out = await computer_tools.computer_act(
+            {
+                "observation_id": "obs_1",
+                "actions": [{"type": "click", "element": "", "x": 100, "y": 200}],
+            },
+            **_kwargs(reg),
+        )
+        assert out["ok"] is True, out
+        # the coordinate path executed — no element resolution attempted
+        assert adapter.act_log[0]["action"]["type"] == "click"
+        assert "element" not in adapter.act_log[0]["action"]
+
+    async def test_drag_requires_end_point(self):
+        reg, _ = _desktop()
+        out = await computer_tools.computer_act(
+            {
+                "observation_id": "obs_1",
+                "actions": [{"type": "drag", "element": "e1"}],
+            },
+            **_kwargs(reg),
+        )
+        assert out["ok"] is False
+        assert "to_element" in out["error"] or "to_x" in out["error"]
+
+    async def test_drag_to_element_resolves_to_center_coordinates(self):
+        reg, adapter = _desktop()
+        await computer_tools.computer_observe({"app": "TextEdit"}, **_kwargs(reg))
+        out = await computer_tools.computer_act(
+            {
+                "observation_id": "obs_1",
+                "actions": [{"type": "drag", "element": "e1", "to_element": "e2"}],
+            },
+            **_kwargs(reg),
+        )
+        assert out["ok"] is True, out
+        action = adapter.act_log[0]["action"]
+        assert action["type"] == "drag"
+        assert "to_element" not in action  # resolved away before dispatch
+        # fixture elements sit at x=10,y=20 w=80,h=30 → center is (50, 35)
+        assert action["to_x"] == 50.0
+        assert action["to_y"] == 35.0
+        # the start element stays live-validated helper-side
+        assert adapter.act_log[0]["element_path"] == (0, 0)
+
+    async def test_drag_coordinate_end_passes_through(self):
+        reg, adapter = _desktop()
+        await computer_tools.computer_observe({"app": "TextEdit"}, **_kwargs(reg))
+        out = await computer_tools.computer_act(
+            {
+                "observation_id": "obs_1",
+                "actions": [{"type": "drag", "x": 10, "y": 20, "to_x": 300, "to_y": 400}],
+            },
+            **_kwargs(reg),
+        )
+        assert out["ok"] is True, out
+        action = adapter.act_log[0]["action"]
+        assert action["to_x"] == 300
+        assert action["to_y"] == 400
+
+    async def test_drag_lenient_when_end_has_both_element_and_coords(self):
+        reg, adapter = _desktop()
+        await computer_tools.computer_observe({"app": "TextEdit"}, **_kwargs(reg))
+        out = await computer_tools.computer_act(
+            {
+                "observation_id": "obs_1",
+                "actions": [
+                    {"type": "drag", "element": "e1", "to_element": "e2", "to_x": 1, "to_y": 2}
+                ],
+            },
+            **_kwargs(reg),
+        )
+        assert out["ok"] is True, out
+        assert out["coordinates_ignored"] == [0]
+        # to_element wins — resolved center, not the noise coords
+        assert adapter.act_log[0]["action"]["to_x"] == 50.0
 
     async def test_act_rejects_bad_action_type(self):
         reg, _ = _desktop()
@@ -465,6 +621,15 @@ class TestToolValidation:
         assert out["apps"][0]["name"] == "TextEdit"
         assert reg.owner_run_id() is None  # listing is read-only
 
+    async def test_apps_launch_takes_ownership(self):
+        reg, _ = _desktop()
+        out = await computer_tools.computer_apps(
+            {"action": "launch", "app": "TextEdit"}, **_kwargs(reg)
+        )
+        assert out["ok"] is True
+        assert out["launched"] == "TextEdit"
+        assert reg.owner_run_id() is not None
+
     async def test_apps_activate_takes_ownership(self):
         reg, _ = _desktop()
         out = await computer_tools.computer_apps(
@@ -504,6 +669,63 @@ class TestToolValidation:
         assert out["ok"] is True
         assert "_model_content" not in out
         assert "does not support image" in out["screenshot_note"]
+
+    async def test_screenshot_persisted_to_workspace(self, tmp_path):
+        reg, _ = _desktop()
+        kw = _kwargs(reg, supports_vision=True, workspace_path=str(tmp_path))
+        out = await computer_tools.computer_observe({"app": "TextEdit", "screenshot": True}, **kw)
+        rel = out["screenshot"]["path"]
+        assert rel.startswith("artifacts/desktop/shot-")
+        assert rel.endswith(f"-{out['observation_id']}.png")
+        stored = tmp_path / rel
+        assert stored.exists() and stored.stat().st_size > 0
+        text_parts = [p for p in out["_model_content"] if p.get("type") == "text"]
+        assert any(rel in p.get("text", "") for p in text_parts)
+
+    async def test_screenshot_persisted_without_vision(self, tmp_path):
+        reg, _ = _desktop()
+        kw = _kwargs(reg, workspace_path=str(tmp_path))
+        out = await computer_tools.computer_observe({"app": "TextEdit", "screenshot": True}, **kw)
+        assert "saved to artifacts/desktop/" in out["screenshot_note"]
+        assert list((tmp_path / "artifacts" / "desktop").glob("shot-*.png"))
+
+    async def test_screenshot_without_workspace_still_observes(self):
+        reg, _ = _desktop()
+        kw = _kwargs(reg, supports_vision=True)
+        out = await computer_tools.computer_observe({"app": "TextEdit", "screenshot": True}, **kw)
+        assert out["ok"] is True
+        assert "path" not in out["screenshot"]
+
+    async def test_screenshot_annotated_with_element_marks(self, tmp_path):
+        reg, adapter = _desktop()
+        adapter.screenshot_size = (1600, 1200)  # 2x the 800x600 window
+        kw = _kwargs(reg, supports_vision=True, workspace_path=str(tmp_path))
+        out = await computer_tools.computer_observe({"app": "TextEdit", "screenshot": True}, **kw)
+        import base64 as b64
+        import io
+
+        from PIL import Image
+
+        image_part = [p for p in out["_model_content"] if p.get("type") == "image_url"][0]
+        png = b64.b64decode(image_part["image_url"]["url"].split(",", 1)[1])
+        img = Image.open(io.BytesIO(png)).convert("RGB")
+        assert img.size == (1600, 1200)
+
+        # Element e1 at (10,20) 80x30pt → pixels x 20-180, y 40-140 on a 2x
+        # capture. The red box outline must be present along that rectangle.
+        def reddish(px):
+            return px[0] > 180 and px[1] < 110 and px[2] < 110
+
+        hits = sum(
+            1 for x in range(20, 180, 4) for y in range(24, 140, 2) if reddish(img.getpixel((x, y)))
+        )
+        assert hits > 10
+        # Persistence stores exactly what the model saw.
+        rel = out["screenshot"]["path"]
+        assert (tmp_path / rel).read_bytes() == png
+        # Guidance explains the numbering scheme.
+        texts = [p.get("text", "") for p in out["_model_content"] if p.get("type") == "text"]
+        assert any("box N is element eN" in t for t in texts)
 
     async def test_act_end_to_end(self):
         reg, _ = _desktop()
@@ -601,6 +823,69 @@ class TestMediation:
         ).scalar_one()
         assert "base64" not in audit.result
         assert "_model_content" not in audit.result
+
+    async def test_desktop_approval_is_run_scoped(self, db, workspace, desktop_reg, monkeypatch):
+        reg, adapter = desktop_reg
+        stored, _ = await reg.observe("run-1", "test-agent", "sess-1", app="TextEdit")
+        handler = SyscallHandler(db=db, workspace_path=workspace)
+        config = _agent_config(["computer_act"])
+        prompts: list[str] = []
+
+        async def fake_approval(*, call, **kwargs):
+            prompts.append(call.id)
+            return "approved"
+
+        monkeypatch.setattr(handler, "_await_approval", fake_approval)
+        act = {
+            "observation_id": stored.obs_id,
+            "actions": [{"type": "press", "element": "e1"}],
+        }
+        first = await handler.mediate(
+            call=ToolCall(id="act-1", name="computer_act", args=dict(act)),
+            session=_session(),
+            agent_config=config,
+            run_id="run-1",
+        )
+        second = await handler.mediate(
+            call=ToolCall(id="act-2", name="computer_act", args=dict(act)),
+            session=_session(),
+            agent_config=config,
+            run_id="run-1",
+        )
+        assert first.allowed and second.allowed
+        assert prompts == ["act-1"]  # one prompt per run, not per act
+        reasons = [r[0] for r in (await db.execute(select(AuditRecord.gate_reason))).all()]
+        assert "operator_review" in reasons
+        assert "run_desktop_approval" in reasons
+
+    async def test_run_scope_does_not_leak_across_handlers(
+        self, db, workspace, desktop_reg, monkeypatch
+    ):
+        reg, _ = desktop_reg
+        stored, _ = await reg.observe("run-1", "test-agent", "sess-1", app="TextEdit")
+        config = _agent_config(["computer_act"])
+        prompts: list[str] = []
+
+        async def fake_approval(*, call, **kwargs):
+            prompts.append(call.id)
+            return "approved"
+
+        act = {
+            "observation_id": stored.obs_id,
+            "actions": [{"type": "press", "element": "e1"}],
+        }
+        for run_tag in ("run-a", "run-b"):
+            # each run gets its own handler instance in production
+            handler = SyscallHandler(db=db, workspace_path=workspace)
+            monkeypatch.setattr(handler, "_await_approval", fake_approval)
+            result = await handler.mediate(
+                call=ToolCall(id=f"act-{run_tag}", name="computer_act", args=dict(act)),
+                session=_session(),
+                agent_config=config,
+                run_id="run-1",
+            )
+            assert result.allowed
+        assert prompts == ["act-run-a", "act-run-b"]  # new run = new prompt
 
     async def test_legacy_all_tools_grant_excludes_desktop(self, db, workspace, desktop_reg):
         """capabilities=None must never silently enable desktop access."""
@@ -803,3 +1088,165 @@ class TestMediation:
         )
         assert approvals == []  # yolo bypassed the prompt
         assert result.allowed is True
+
+
+# ---------------------------------------------------------------- concurrency / Stop
+
+
+class _GatedFixture(FixtureAdapter):
+    """act() blocks on a gate so tests can interleave release/Stop with an
+    in-flight batch deterministically."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        import asyncio
+
+        self.gate = asyncio.Event()
+        self.gate.set()
+        self.act_started = asyncio.Event()
+
+    async def act(self, **kwargs):
+        self.act_started.set()
+        await self.gate.wait()
+        return await super().act(**kwargs)
+
+
+def _gated_desktop() -> tuple[DesktopRegistry, _GatedFixture]:
+    adapter = _GatedFixture()
+    app = adapter.add_app(
+        "TextEdit",
+        bundle_id="com.apple.TextEdit",
+        active=True,
+        windows=[_window()],
+    )
+    adapter.set_elements(app.pid, 1, [_element((0, 0)), _element((0, 1), "AXTextField", "Name")])
+    return DesktopRegistry(adapter), adapter
+
+
+class TestOwnerRaces:
+    async def test_concurrent_acquire_exactly_one_winner(self):
+        import asyncio
+
+        reg, _adapter = _desktop()
+        results = await asyncio.gather(
+            *(reg.acquire(f"run-{i}", "agent-1") for i in range(8)),
+            return_exceptions=True,
+        )
+        winners = [r for r in results if r is None]
+        conflicts = [
+            r for r in results if isinstance(r, DesktopError) and r.code == OWNERSHIP_CONFLICT
+        ]
+        assert len(winners) == 1
+        assert len(conflicts) == 7
+
+    async def test_concurrent_release_exactly_one_effect(self):
+        import asyncio
+
+        reg, _adapter = _desktop()
+        await reg.acquire("run-1", "agent-1")
+        outcomes = await asyncio.gather(*(reg.release_for_run("run-1") for _ in range(6)))
+        assert sorted(outcomes) == [False, False, False, False, False, True]
+        assert reg.owner_run_id() is None
+
+    async def test_competitor_never_steals_during_owner_activity(self):
+        import asyncio
+
+        reg, _adapter = _desktop()
+        await reg.acquire("run-1", "agent-1", "sess-1")
+
+        async def owner_work():
+            for _ in range(5):
+                await reg.observe("run-1", "agent-1", "sess-1", app="TextEdit")
+                await asyncio.sleep(0)
+
+        async def competitor():
+            for _ in range(5):
+                try:
+                    await reg.acquire("run-2", "agent-1")
+                    return "stolen"
+                except DesktopError as exc:
+                    assert exc.code == OWNERSHIP_CONFLICT
+                await asyncio.sleep(0)
+            return "locked-out"
+
+        await asyncio.gather(owner_work(), competitor())
+        assert await competitor() == "locked-out"
+        assert reg.owner_run_id() == "run-1"
+
+
+class TestStopMidAction:
+    async def test_inflight_batch_completes_before_release_lands(self):
+        """Stop during an in-flight batch: input already being delivered is
+        not half-committed — the batch finishes, then ownership ends."""
+        import asyncio
+
+        reg, adapter = _gated_desktop()
+        await reg.acquire("run-1", "agent-1", "sess-1")
+        _stored, obs = await reg.observe("run-1", "agent-1", "sess-1", app="TextEdit")
+        obs_id = next(iter(reg._observations))
+
+        adapter.gate.clear()
+        act_task = asyncio.create_task(
+            reg.act("run-1", obs_id, [{"type": "click", "element": "e1"}])
+        )
+        await asyncio.wait_for(adapter.act_started.wait(), timeout=1)
+        release_task = asyncio.create_task(reg.release_for_run("run-1"))
+        # Release cannot land while the batch is inside the op lock.
+        await asyncio.sleep(0.05)
+        assert not release_task.done()
+        assert reg.owner_run_id() == "run-1"
+        adapter.gate.set()
+        await asyncio.gather(act_task, release_task)
+        assert len(adapter.act_log) == 1  # the batch's input was fully delivered
+        assert reg.owner_run_id() is None
+
+    async def test_act_after_stop_delivers_no_input(self):
+        reg, adapter = _desktop()
+        await reg.acquire("run-1", "agent-1", "sess-1")
+        _stored, obs = await reg.observe("run-1", "agent-1", "sess-1", app="TextEdit")
+        obs_id = next(iter(reg._observations))
+        await reg.release_for_run("run-1")  # Stop path in run_manager
+        log_before = len(adapter.act_log)
+        with pytest.raises(DesktopError) as err:
+            await reg.act("run-1", obs_id, [{"type": "click", "element": "e1"}])
+        assert err.value.code == UNAVAILABLE
+        assert len(adapter.act_log) == log_before
+
+    async def test_followup_observe_after_stop_is_cancelled_honestly(self):
+        """observe_after with require_owner must not silently re-acquire the
+        desktop after Stop — the follow-up read is cancelled."""
+        reg, _adapter = _desktop()
+        await reg.acquire("run-1", "agent-1", "sess-1")
+        await reg.release_for_run("run-1")
+        with pytest.raises(DesktopError) as err:
+            await reg.observe("run-1", "agent-1", "sess-1", app="TextEdit", require_owner=True)
+        assert err.value.code == UNAVAILABLE
+        assert "ownership ended" in str(err.value)
+        assert reg.owner_run_id() is None  # no silent re-acquire
+
+    async def test_queued_act_after_release_never_runs(self):
+        """An act batch queued behind the release (Stop arrives first) must
+        fail without delivering input — not execute against a desktop the
+        run no longer owns."""
+        import asyncio
+
+        reg, adapter = _gated_desktop()
+        await reg.acquire("run-1", "agent-1", "sess-1")
+        _stored, obs = await reg.observe("run-1", "agent-1", "sess-1", app="TextEdit")
+        obs_id = next(iter(reg._observations))
+
+        # Occupy the op lock with a slow first batch; queue release + a
+        # second batch behind it.
+        adapter.gate.clear()
+        first = asyncio.create_task(reg.act("run-1", obs_id, [{"type": "click", "element": "e1"}]))
+        await asyncio.wait_for(adapter.act_started.wait(), timeout=1)
+        release = asyncio.create_task(reg.release_for_run("run-1"))
+        await asyncio.sleep(0)
+        log_before = len(adapter.act_log)
+        adapter.gate.set()
+        await asyncio.gather(first, release)
+        # Second batch arrives after ownership ended.
+        with pytest.raises(DesktopError) as err:
+            await reg.act("run-1", obs_id, [{"type": "click", "element": "e1"}])
+        assert err.value.code == UNAVAILABLE
+        assert len(adapter.act_log) == log_before + 1  # only the first batch delivered

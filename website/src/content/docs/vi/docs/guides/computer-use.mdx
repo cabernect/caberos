@@ -1,6 +1,6 @@
 ---
 title: Điều khiển máy tính (đang phát triển v0.2.10)
-description: Điều khiển macOS qua accessibility, ảnh chụp tạm thời và giới hạn hiện tại.
+description: Điều khiển macOS qua accessibility, ảnh chụp lưu trữ kiểm tra được và giới hạn hiện tại.
 sidebar:
   order: 10
 ---
@@ -68,10 +68,11 @@ khiển sau Stop/release.
 
 ## Riêng Tư Và Bảo Vệ Giao Diện
 
-Ảnh chụp desktop chỉ ở trong bộ nhớ và có thể được gửi đến nhà cung cấp
-model đã cấu hình. Không lưu ảnh thành tệp workspace; audit và bản ghi
-request model cục bộ loại bỏ dữ liệu ảnh. Việc lưu giữ phía nhà cung cấp
-phụ thuộc chính sách của họ.
+Ảnh chụp desktop được lưu thành artifact trong workspace (`artifacts/desktop/`)
+để bạn kiểm tra chính xác những gì agent nhìn thấy, và có thể được gửi đến
+nhà cung cấp model đã cấu hình. Ảnh nằm trong workspace cho tới khi bạn tự
+xóa; audit và bản ghi request model cục bộ loại bỏ dữ liệu ảnh. Việc lưu giữ
+phía nhà cung cấp phụ thuộc chính sách của họ.
 
 App CaberOS native được bảo vệ. Với dashboard trong trình duyệt được nhận
 diện, helper kiểm tra tiêu đề cửa sổ và URL tài liệu. Origin mặc định gồm

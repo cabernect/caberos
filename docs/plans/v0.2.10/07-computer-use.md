@@ -126,8 +126,10 @@ authority. App activation is an action, not a read-only listing.
   trigger/sub-agent denial, forced approval, ownership conflicts, stale/
   foreign/expired refs, element staleness, protected surfaces on all three
   input paths, permission denial, vision gating, tool validation.
-  Remaining: owner races under concurrency, Stop mid-action, native
-  adapter contract tests (need the real helper), packaged journeys.
+  Owner races/Stop mid-action covered in `test_desktop.py`; native adapter
+  contract tests in `tests/test_desktop_helper_contract.py` run against the
+  real signed helper (read-only surface — no input injection on the
+  operator's live desktop). Remaining: packaged journeys.
 - Dev-test follow-up: explicit screenshot-pixel mapping with Retina/offset
   geometry, observation-bound native input, wrong-focus/obscured-window
   refusal, batch prevalidation, protocol-2 handshake and browser-hosted
