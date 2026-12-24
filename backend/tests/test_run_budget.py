@@ -635,3 +635,34 @@ async def test_spawn_context_carries_parent_trigger(db):
         trigger="heartbeat",
     )
     assert handler._spawn_context["trigger"] == "heartbeat"
+
+
+@pytest.mark.asyncio
+async def test_compaction_run_rollup_sums_own_rows_only(db):
+    """The rollup feeds standalone compaction Run rows their trace totals:
+    the run's own ledger rows (tokens always, priced cost only) — never the
+    parent conversation run's rows, even though those share budget
+    attribution in the other direction."""
+    compaction_rid = str(uuid.uuid4())
+    parent_rid = str(uuid.uuid4())
+    priced = _call(compaction_rid, 0.07, purpose="compaction")
+    priced.tokens_in, priced.tokens_out = 5647, 7798
+    unpriced = _call(compaction_rid, 0.0, cost_source="unknown", purpose="compaction")
+    unpriced.tokens_in, unpriced.tokens_out = 7736, 1000
+    # Parent-side rows must never leak into the compaction run's rollup.
+    parent_row = _call(parent_rid, 0.42)
+    parent_row.tokens_in, parent_row.tokens_out = 100, 50
+    # Session-close housekeeping anchored to the run stays out of its
+    # totals — it sits outside the run's recorded window by design.
+    housekeeping = _call(compaction_rid, 9.99, operation="session_close_summary")
+    housekeeping.tokens_in, housekeeping.tokens_out = 7205, 512
+    db.add_all([priced, unpriced, parent_row, housekeeping])
+    await db.flush()
+
+    tokens_in, tokens_out, cost = await run_budget.compaction_run_rollup(db, compaction_rid)
+    assert tokens_in == 5647 + 7736
+    assert tokens_out == 7798 + 1000
+    assert cost == pytest.approx(0.07)  # unpriced row contributes nothing
+
+    empty = await run_budget.compaction_run_rollup(db, str(uuid.uuid4()))
+    assert empty == (0, 0, 0.0)

@@ -9,6 +9,27 @@ Each GitHub release attaches the same desktop artifacts: a macOS Apple Silicon
 and `latest.json` — the manifest the in-app updater polls to discover new
 versions.
 
+## [Unreleased] — 0.2.10 in progress
+
+### Fixed
+
+- Syscall tabs in run traces now list records in wall-clock order. Audit ids
+  are random uuids and the query ordered by them, which shuffled the list;
+  legacy rows without a timestamp sort last since they cannot be honestly
+  positioned.
+- Compaction runs now record real token and cost totals on their Run row
+  instead of zeros, and the compaction summary output is inspectable in the
+  run trace like session-close summaries. Failed compactions keep their
+  burned tokens visible. Existing compaction runs were backfilled.
+- Compaction summary budget raised to 32768 tokens: reasoning models share
+  the cap between thinking and content, and the old 1000-token budget was
+  eaten entirely by thinking on large inputs, returning empty summaries
+  with an "ok" status on every retry.
+- Session-close learning retries now persist the error message (not just
+  the exception class), `close_session` re-enters closed-but-learning-failed
+  sessions to run only the learning phase, and memory extraction tolerates
+  markdown-fenced JSON instead of dying on ```json wrappers.
+
 ## [0.2.9] — 2026-12-14 "Hotfix"
 
 ### Added

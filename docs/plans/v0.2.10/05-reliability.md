@@ -142,6 +142,52 @@ Status: planned. Depends on W0; D07-D09. Owns A18-A21.
   dispatch is covered at the reservation layer, not with live parallel
   providers.
 
+## Live-Use Follow-Up Fixes (2026-12-23)
+
+Found by operator inspection of real session traces; all fixed with
+regression tests, full backend suite green (2574 passed).
+
+### Session-close learning (extends W5.5-W5.8)
+
+- [x] Retry state persisted only the exception class name (`"RuntimeError"`)
+  — undiagnosable. Now persists a bounded, redacted message.
+- [x] Structural dead end: a session could end `closed=1` despite learning
+  failure, and `close_session` refused already-closed sessions — so the
+  W5.6/W5.8 retry machinery (sweeper scan, operator force-retry) was dead
+  code for exactly its target failure class. `close_session` now re-enters
+  closed-but-learning-failed sessions and runs only the learning phase;
+  verified live on stuck session `ee00f4e6` (receipt `completed`, retry
+  state cleared) plus a regression test.
+- [x] Extraction JSON parsing was bare `json.loads` on raw model content —
+  markdown-fenced output (```json) died as a parse failure. Now
+  fence-tolerant; strict shape validation unchanged.
+
+### Compaction reliability and trace honesty (extends W5.9/W5.12)
+
+- [x] Reasoning-model budget starvation: `deepseek-v4.1-flash` consumed the
+  entire 1000-token `max_tokens` on thinking (out 1000 / think 1000, zero
+  content) — deterministic empty summaries with "ok" status, retry-proof.
+  Both compaction paths now use 32768; evidence comment embedded.
+- [x] Compaction Run rows finalized with `tokens_in/out/cost = 0` — the
+  ledger rows underneath had real values, but no surface showed them.
+  `run_budget.compaction_run_rollup` now writes honest totals (priced cost
+  only, lifecycle ops excluded) on complete AND failed compaction runs, in
+  both the manual `/compact` and mid-run paths. Existing rows backfilled.
+- [x] Compaction summary output was never inspectable: `post_run_output`
+  storage and the trace post-run projection both excluded
+  `compaction_summary`, and the summary text never reached the ledger.
+  All three layers fixed; output renders as a "Compaction summary" post-run
+  trace message.
+
+### Trace ordering honesty
+
+- [x] Syscall tab listed audit rows ordered by `AuditRecord.id` — random
+  uuids, so the list was a shuffle (proven on dev data: a 06:59 write_file
+  between two 06:58 rows). Now wall-clock `created_at`; legacy NULL rows
+  sort last (cannot be honestly positioned). Same fix in the platform audit
+  log endpoint. Regression test orders ids deliberately reverse-sorted
+  against timestamps.
+
 ## Database Lock Contention
 
 Observed on the desktop gateway: recurring `database is locked` failures

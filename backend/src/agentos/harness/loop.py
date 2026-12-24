@@ -27,7 +27,7 @@ from .context import (
     attachment_lines,
     build_message_history,
 )
-from .conversation import Conversation
+from .conversation import Conversation, retain_recent_tool_images
 from .guardrails import apply_guardrails
 from .scripted_model import ScriptedModel, ScriptedResponse
 
@@ -926,11 +926,12 @@ class Harness:
 
                     async with async_session_factory() as _ldb:
                         for rid in _final_status:
-                            _spend = await run_budget.settled_run_spend(_ldb, rid)
-                            if _spend.calls:
-                                cr = await _cdb.get(_Run, rid)
-                                if cr is not None:
-                                    cr.cost = _spend.known
+                            ti, to, cost = await run_budget.compaction_run_rollup(_ldb, rid)
+                            cr = await _cdb.get(_Run, rid)
+                            if cr is not None:
+                                cr.cost = cost
+                                cr.tokens_in = ti
+                                cr.tokens_out = to
                 except Exception:
                     logger.debug("compaction run cost write failed", exc_info=True)
                 await _cdb.commit()
@@ -1081,10 +1082,14 @@ class Harness:
             persist_error = await self._apply_compaction(ctx, force=False)
             if persist_error:
                 return persist_error
-        full = reserved + count_tokens(ctx.history[1:], ctx.model_str)
+        # Measure what the model will actually receive — stale tool images
+        # are stripped at the call boundary, so counting them here would
+        # overestimate and trigger needless compaction.
+        history_for_model = retain_recent_tool_images(ctx.history)
+        full = reserved + count_tokens(history_for_model[1:], ctx.model_str)
         ctx.result.context_breakdown = {
             "system_prompt": count_text_tokens(ctx.system_prompt, ctx.model_str),
-            "conversation": count_tokens(ctx.history[1:], ctx.model_str),
+            "conversation": count_tokens(history_for_model[1:], ctx.model_str),
             "tools": count_tool_tokens(ctx.tool_schemas, ctx.model_str),
         }
         ctx.result.context_tokens = sum(ctx.result.context_breakdown.values())
@@ -1149,13 +1154,16 @@ class Harness:
                 source_message_ids_truncated=len(_src_ids) > 200,
                 component_budget=getattr(result, "context_breakdown", None) or None,
             ):
+                # Stale tool images do not ride along — only the newest
+                # keeps its pixels; stored rows stay complete.
+                history_for_model = retain_recent_tool_images(ctx.history)
                 if streamed_call:
                     response = await self._call_streaming(
-                        agent_config, ctx.history, ctx.tool_schemas, ctx.event_emitter
+                        agent_config, history_for_model, ctx.tool_schemas, ctx.event_emitter
                     )
                 else:
                     response: ScriptedResponse = await self._complete_with_retry(
-                        agent_config, ctx.history, ctx.tool_schemas, ctx.event_emitter
+                        agent_config, history_for_model, ctx.tool_schemas, ctx.event_emitter
                     )
                     # Emit thinking if present (non-streaming path)
                     if response.thinking and ctx.event_emitter:

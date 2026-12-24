@@ -196,7 +196,7 @@ def _activity_token(session: Session) -> str:
     return _token_from_dt(session.last_activity_at)
 
 
-def _parse_retry_state(raw: Any) -> dict[str, Any]:
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
     if not raw:
         return {}
     try:
@@ -204,6 +204,10 @@ def _parse_retry_state(raw: Any) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _parse_retry_state(raw: Any) -> dict[str, Any]:
+    return _parse_json_dict(raw)
 
 
 def _retry_state_view(
@@ -411,8 +415,19 @@ async def close_session(
         # Re-read under the lock — populate_existing so an ORM session that
         # cached closed=False before a duplicate close sees the truth.
         session = await db.get(Session, session.id, populate_existing=True)
-        if session is None or session.closed:
+        if session is None:
             return
+        if session.closed:
+            # A close can commit while its learning phase failed (extract
+            # stage): the session is closed, yet the armed retry must still
+            # be able to complete learning — otherwise the backoff schedule
+            # is dead code and the failure is permanent. Re-entry reuses the
+            # committed summary (activity-token checked below), re-runs only
+            # the failed stages, and the close commit CAS-misses harmlessly.
+            receipt = _parse_json_dict(session.learning_receipt)
+            retry = _parse_retry_state(session.close_retry_state)
+            if not (receipt.get("status") == "failed" and retry and not retry.get("exhausted")):
+                return
         if session.agent_id != agent_config.id or session.contact_id != contact_id:
             raise ValueError("Session does not match the supplied agent/contact scope")
 
@@ -609,6 +624,7 @@ async def close_session(
                 except Exception:
                     pass
                 exc_name = type(exc).__name__
+                exc_msg = str(exc)[:300]
                 try:
 
                     async def _record_failure() -> None:
@@ -625,6 +641,13 @@ async def close_session(
                                     "last_error": {
                                         "stage": learn_stage,
                                         "error": exc_name,
+                                        # Bounded message — the class name
+                                        # alone ("RuntimeError") is useless
+                                        # for diagnosis. Provider bodies are
+                                        # never embedded in our own raised
+                                        # messages, and 300 chars caps any
+                                        # accidental leakage.
+                                        "message": exc_msg,
                                     },
                                     "activity_token": eff["activity_token"],
                                     "generation": eff["generation"],

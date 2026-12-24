@@ -16,6 +16,54 @@ from typing import Any
 
 from sqlalchemy import select, update
 
+# How many image-bearing tool results keep their pixels in model input.
+# Everything older degrades to text — tool images are re-obtainable by
+# re-observing or re-reading, so no information is unrecoverable. Without
+# this, every screenshot stays in history forever and each model turn
+# resends all of them: input cost grows quadratically with steps
+# (measured 2026-12-22: 1.25M input tokens for a 20-call desktop run).
+HISTORY_IMAGE_KEEP = 1
+
+_IMAGE_OMITTED_NOTE = (
+    "[stale image omitted from replayed history — capture a fresh one if you need it]"
+)
+
+
+def retain_recent_tool_images(
+    messages: list[dict[str, Any]], keep: int = HISTORY_IMAGE_KEEP
+) -> list[dict[str, Any]]:
+    """Strip image parts from all but the newest ``keep`` image-bearing tool results.
+
+    Pure transform applied at the model-call boundary — stored rows and the
+    canonical history are never mutated. Returns the original list object
+    when nothing needs stripping so callers can cheaply share references.
+    Operator-attached images (user role) are never touched.
+    """
+
+    def _has_image(m: dict[str, Any]) -> bool:
+        if m.get("role") != "tool":
+            return False
+        content = m.get("content")
+        return isinstance(content, list) and any(
+            isinstance(p, dict) and p.get("type") == "image_url" for p in content
+        )
+
+    bearing = [i for i, m in enumerate(messages) if _has_image(m)]
+    if len(bearing) <= keep:
+        return messages
+    strip_at = set(bearing[: len(bearing) - keep]) if keep > 0 else set(bearing)
+    out: list[dict[str, Any]] = []
+    for i, m in enumerate(messages):
+        if i not in strip_at:
+            out.append(m)
+            continue
+        parts = [
+            p for p in m["content"] if not (isinstance(p, dict) and p.get("type") == "image_url")
+        ]
+        parts.append({"type": "text", "text": _IMAGE_OMITTED_NOTE})
+        out.append({**m, "content": parts})
+    return out
+
 
 @dataclass
 class Conversation:

@@ -431,7 +431,7 @@ class TestCompactContext:
         assert summary == "## Goal\nSummary"
         assert captured["model"] == "openai/gpt-6-luna"
         assert "input" in captured and "messages" not in captured
-        assert captured["max_output_tokens"] == 2000
+        assert captured["max_output_tokens"] == 32768
 
     async def test_generate_summary_failure_propagates_and_sanitizes_log(self, monkeypatch, caplog):
         """generate_summary raises on provider failure (no stub), and the

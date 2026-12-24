@@ -125,7 +125,11 @@ async def record_system_call(
             cached = response.cached_tokens
             thinking = response.thinking_tokens
             cost = response.cost or 0.0
-            if (detail or {}).get("operation") in ("session_close_summary", "memory_extract"):
+            if (detail or {}).get("operation") in (
+                "session_close_summary",
+                "memory_extract",
+                "compaction_summary",
+            ):
                 output = getattr(response, "content", None)
                 if isinstance(output, str):
                     # Rejected extraction proposals may contain credentials.
