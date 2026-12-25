@@ -288,13 +288,17 @@ class TestZaloOAChannel:
 
     def test_webhook_signature_verification(self):
         import hashlib
-        import hmac as hmac_mod
 
         ch = ZaloOAChannel(bot_token="token", agent_id="a1", webhook_secret="my-secret")
-        body = b'{"event_name":"user_send_text"}'
-        signature = hmac_mod.new(b"my-secret", body, hashlib.sha256).hexdigest()
-        assert ch.verify_webhook_signature(body, signature) is True
+        body = b'{"app_id":"app-1","timestamp":"12345","event_name":"user_send_text"}'
+        digest = hashlib.sha256(b"app-1" + body + b"12345my-secret").hexdigest()
+        assert ch.verify_webhook_signature(body, f"mac={digest}") is True
+        assert ch.verify_webhook_signature(body, digest) is True
         assert ch.verify_webhook_signature(body, "wrong-signature") is False
+        assert (
+            ch.verify_webhook_signature(body.replace(b"user_send_text", b"follow"), digest) is False
+        )
+        assert ch.verify_webhook_signature(b'{"event_name":"user_send_text"}', digest) is False
 
     def test_webhook_signature_no_secret_skips(self):
         ch = ZaloOAChannel(bot_token="token", agent_id="a1", webhook_secret="")

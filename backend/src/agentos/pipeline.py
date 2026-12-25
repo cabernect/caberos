@@ -189,7 +189,7 @@ def _maybe_schedule_session_title(
 
     import asyncio as _asyncio
 
-    from .db import async_session_factory
+    from .db import async_session_factory, retry_locked_transaction
 
     # Snapshot the PKs now — the session/run ORM objects are expired by the
     # commit that follows, and attribute access inside the task would need
@@ -223,6 +223,8 @@ def _maybe_schedule_session_title(
                     run_id=title_run_id,
                     session_id=title_session_id,
                 )
+                # Deliberately NOT lock-retried: this transaction window
+                # contains the title LLM call — a retry would re-issue it.
                 await bg_db.commit()
 
             if llm_title:
@@ -234,12 +236,16 @@ def _maybe_schedule_session_title(
                 from .models.session import Session as SessionModel
 
                 async with async_session_factory() as bg_db:
-                    await bg_db.execute(
-                        sa_update(SessionModel)
-                        .where(SessionModel.id == title_session_id)
-                        .values(title=llm_title, title_generated=True)
-                    )
-                    await bg_db.commit()
+
+                    async def _write_title() -> None:
+                        await bg_db.execute(
+                            sa_update(SessionModel)
+                            .where(SessionModel.id == title_session_id)
+                            .values(title=llm_title, title_generated=True)
+                        )
+                        await bg_db.commit()
+
+                    await retry_locked_transaction(_write_title, bg_db, "session title write")
         except Exception:
             logger.debug("Background title generation failed", exc_info=True)
 
@@ -410,6 +416,15 @@ class InboundMessage:
     # e.g. "this platform can't receive photos yet". Channels deliver it
     # themselves after the access check; the pipeline never sees it.
     notice: str | None = None
+    # v0.2.10/D03 normalized channel provenance. These are additive and do
+    # not replace the legacy external_user_id route keys used by Telegram/Zalo.
+    channel_config_id: str | None = None
+    actor_id: str | None = None
+    conversation_key: str | None = None
+    event_id: str | None = None
+    # Bounded adapter-owned JSON: {chat_id, thread_id?, reply_to_message_id?,
+    # ...platform routing fields}. Never credentials or media bytes.
+    reply_address: dict[str, Any] | None = None
 
 
 # Ensure capabilities are registered
@@ -446,26 +461,35 @@ class Pipeline:
             # Already seen — acknowledge and drop
             return existing.scalar_one()  # type: ignore
 
-        # Step 4: Resolve Contact (before creating Run, so FK is valid)
-        contact = await self._resolve_contact(message)
+        # Step 4+5: Resolve Contact and Session. The upserts commit as one
+        # lock-retried transaction before idle-session closing — its
+        # summary/learning LLM calls take seconds, and a flush left open
+        # across them holds the SQLite write lock for that whole duration
+        # (B31). A SQLITE_BUSY retry re-runs the whole resolve so
+        # rollback-discarded writes are re-applied.
+        from .db import retry_locked_transaction
 
-        # Step 5: Resolve Session (use explicit session_id if provided, else auto-resume)
-        # For external channels, always reuse the persistent session for that
-        # channel+chat (don't create new ones on idle timeout).
         is_channel = message.channel not in ("dashboard_chat", "heartbeat", "schedule")
-        session = await self._resolve_session(
-            contact.id,
-            message.bot_id,
-            message.session_id,
-            message.new_session,
-            channel=message.channel if is_channel else None,
-            external_user_id=message.external_user_id if is_channel else None,
-        )
 
-        # Commit contact/session upserts before idle-session closing — its
-        # summary/learning LLM calls take seconds, and a flush left open across them
-        # holds the SQLite write lock for that whole duration (B31).
-        await self.db.commit()
+        async def _resolve_and_commit() -> tuple[Contact, Session]:
+            contact = await self._resolve_contact(message)
+            session = await self._resolve_session(
+                contact.id,
+                message.bot_id,
+                message.session_id,
+                message.new_session,
+                channel=message.channel if is_channel else None,
+                external_user_id=message.external_user_id if is_channel else None,
+                channel_config_id=message.channel_config_id,
+                conversation_key=message.conversation_key,
+                reply_address=message.reply_address,
+            )
+            await self.db.commit()
+            return contact, session
+
+        contact, session = await retry_locked_transaction(
+            _resolve_and_commit, self.db, "resolve contact/session"
+        )
 
         # Session create/resume just moved a deadline — wake the idle
         # scheduler so it recomputes instead of sleeping to the old one.
@@ -488,63 +512,141 @@ class Pipeline:
         # first keeps the pending row out of its own evidence check, and
         # admission failures can't leave NULL-root rows that would read as
         # unknown historical runs on the next attempt.
-        agent_config = await get_active_config(self.db, message.bot_id)
-        wm = WorkspaceManager()
-        try:
-            workspace_path = await wm.resolve_session_root(
-                self.db,
-                session,
-                message.bot_id,
-                agent_config.workspace if agent_config else None,
-            )
-        except WorkspaceAmbiguousError as e:
+        #
+        # The whole resolve→persist→commit span runs inside
+        # retry_locked_transaction: a competing writer can hold the SQLite
+        # write lock past busy_timeout, and this section is idempotent —
+        # rollback drops the uncommitted run/message and the retry re-reads
+        # and rewrites them. Event emission stays OUTSIDE so a retried
+        # attempt can't phantom-emit a rolled-back run id.
+        # (retry_locked_transaction already imported above.)
+
+        # Plain ids survive rollback() — it expires every ORM attribute, and
+        # expired access in async context raises MissingGreenlet.
+        session_id = session.id
+        contact_id = contact.id
+
+        async def _persist_admission():
+            agent_config = await get_active_config(self.db, message.bot_id)
+            # Identity-map refresh: heals the outer `session` reference too.
+            sess = await self.db.get(Session, session_id, populate_existing=True)
+            wm = WorkspaceManager()
+            try:
+                workspace_path = await wm.resolve_session_root(
+                    self.db,
+                    sess,
+                    message.bot_id,
+                    agent_config.workspace if agent_config else None,
+                )
+            except WorkspaceAmbiguousError as e:
+                run = Run(
+                    id=str(uuid.uuid4()),
+                    session_id=session_id,
+                    contact_id=contact_id,
+                    agent_id=message.bot_id,
+                    status="failed",
+                    trigger=trigger,
+                    message_id=message.message_id,
+                    is_test=is_test or message.is_test,
+                    error=str(e),
+                    channel_config_id=message.channel_config_id,
+                    actor_id=message.actor_id,
+                    event_id=message.event_id,
+                    conversation_key=message.conversation_key,
+                    reply_address=(
+                        json.dumps(message.reply_address) if message.reply_address else None
+                    ),
+                )
+                self.db.add(run)
+                await self.db.commit()
+                return run, agent_config, None, None, None, None
+            if not sess.workspace_path:
+                sess.workspace_path = str(workspace_path)
+
+            # Step 3: Persist and acknowledge — create Run row with valid FKs
             run = Run(
                 id=str(uuid.uuid4()),
-                session_id=session.id,
-                contact_id=contact.id,
+                session_id=session_id,
+                contact_id=contact_id,
                 agent_id=message.bot_id,
-                status="failed",
+                status="pending",
                 trigger=trigger,
                 message_id=message.message_id,
                 is_test=is_test or message.is_test,
-                error=str(e),
+                channel_config_id=message.channel_config_id,
+                actor_id=message.actor_id,
+                event_id=message.event_id,
+                conversation_key=message.conversation_key,
+                reply_address=(
+                    json.dumps(message.reply_address) if message.reply_address else None
+                ),
             )
             self.db.add(run)
+            await self.db.flush()
+
+            # Apply input guardrails — redact secrets, detect prompt injection (D2)
+            input_guardrail = apply_input_guardrails(message.text)
+            guardrailed_text = input_guardrail.content  # DB + frontend + model
+
+            # Store the user message (with secrets redacted, if any).
+            # Attachment metadata is populated after uploads are stored —
+            # the storer resolves the real workspace paths (deduped), and
+            # persisting guesses would point preview chips at the wrong
+            # file on collisions.
+            user_msg = Message(
+                id=str(uuid.uuid4()),
+                run_id=run.id,
+                role="user",
+                content=guardrailed_text,
+                seq=0,
+                attachments=None,
+            )
+            self.db.add(user_msg)
+            await self.db.flush()
+
+            # Index in messages FTS5 (episodic — exact recall via search_history)
+            from .memory.episodic import index_message
+
+            await index_message(
+                self.db, user_msg.id, run.id, session_id, message.bot_id, guardrailed_text
+            )
+
+            # Set a temporary title from the first user message if untitled.
+            # This gets replaced with an LLM-generated title 3 minutes after
+            # the session starts (see title check below).
+            if not sess.title:
+                sess.title = guardrailed_text[:60].strip() or "New conversation"
+                await self.db.flush()
+
+            # Commit the initial writes (run, user message, session title)
+            # so the SQLite write lock is released before the long-running
+            # harness loop starts. Without this, the write lock is held for
+            # the entire run duration, blocking all other DB operations.
             await self.db.commit()
-            # Admission still emits run_started — start_run()'s startup
-            # contract resolves on it; the failed row carries the
-            # workspace-mapping error to the timeline.
-            if event_emitter:
-                result_emit = event_emitter(
-                    "run_started",
-                    {
-                        "run_id": run.id,
-                        "session_id": session.id,
-                        "agent_id": message.bot_id,
-                    },
-                )
-                if hasattr(result_emit, "__await__"):
-                    await result_emit
-            return run
-        if not session.workspace_path:
-            session.workspace_path = str(workspace_path)
+            return (
+                run,
+                agent_config,
+                workspace_path,
+                user_msg,
+                guardrailed_text,
+                input_guardrail.warnings,
+            )
 
-        # Step 3: Persist and acknowledge — create Run row with valid FKs
-        run = Run(
-            id=str(uuid.uuid4()),
-            session_id=session.id,
-            contact_id=contact.id,
-            agent_id=message.bot_id,
-            status="pending",
-            trigger=trigger,
-            message_id=message.message_id,
-            is_test=is_test or message.is_test,
-        )
-        self.db.add(run)
-        await self.db.flush()
+        (
+            run,
+            agent_config,
+            workspace_path,
+            user_msg,
+            guardrailed_text,
+            guardrail_warnings,
+        ) = await retry_locked_transaction(_persist_admission, self.db, "handle_inbound admit")
+        wm = WorkspaceManager()
 
-        # Emit run_started after the run is created so we have the run_id
-        # (needed for run manager to register the RunContext before any other events fire)
+        # Emit run_started once the run row is durable — emitting inside the
+        # retried unit could phantom-emit a rolled-back run id. Admission
+        # still emits it for the workspace-ambiguous failure: start_run()'s
+        # startup contract resolves on it; the failed row carries the
+        # workspace-mapping error to the timeline.
         if event_emitter:
             result_emit = event_emitter(
                 "run_started",
@@ -552,66 +654,23 @@ class Pipeline:
             )
             if hasattr(result_emit, "__await__"):
                 await result_emit
-
-        # Apply input guardrails — redact secrets, detect prompt injection (D2)
-        input_guardrail = apply_input_guardrails(message.text)
-        guardrailed_text = input_guardrail.content  # DB + frontend + model
+        if user_msg is None:
+            return run
 
         # Emit input guardrail warnings (if any) so the operator sees them live
-        if input_guardrail.warnings and event_emitter:
+        if guardrail_warnings and event_emitter:
             result_emit = event_emitter(
                 "guardrail_warning",
-                {"warnings": input_guardrail.warnings, "direction": "input"},
+                {"warnings": guardrail_warnings, "direction": "input"},
             )
             if hasattr(result_emit, "__await__"):
                 await result_emit
-
-        # Store the user message (with secrets redacted, if any). Attachment
-        # metadata is populated after uploads are stored — the storer resolves
-        # the real workspace paths (deduped), and persisting guesses would
-        # point preview chips at the wrong file on collisions.
-        attachment_meta = None
-
-        user_msg = Message(
-            id=str(uuid.uuid4()),
-            run_id=run.id,
-            role="user",
-            content=guardrailed_text,
-            seq=0,
-            attachments=attachment_meta,
-        )
-        self.db.add(user_msg)
-        await self.db.flush()
-
-        # Index in messages FTS5 (episodic — exact recall via search_history)
-        from .memory.episodic import index_message
-
-        await index_message(
-            self.db, user_msg.id, run.id, session.id, message.bot_id, guardrailed_text
-        )
-
-        # Set a temporary title from the first user message if untitled.
-        # This gets replaced with an LLM-generated title 3 minutes after
-        # the session starts (see title check below).
-        if not session.title:
-            session.title = guardrailed_text[:60].strip() or "New conversation"
-            await self.db.flush()
-
-        # Commit the initial writes (run, user message, session title)
-        # so the SQLite write lock is released before the long-running
-        # harness loop starts. Without this, the write lock is held for
-        # the entire run duration, blocking all other DB operations.
-        await self.db.commit()
 
         # Step 6: Serialize — acquire per-Session lock
         # Different sessions for the same agent run concurrently.
         # Same session serializes (don't interleave turns in one conversation).
         lock = session_locks.get_lock(session.id)
         async with lock:
-            run.status = "running"
-            run.started_at = datetime.now(UTC)
-            await self.db.flush()
-
             try:
                 # Step 7: Assemble context — agent config was already
                 # loaded at admission for workspace resolution.
@@ -639,46 +698,83 @@ class Pipeline:
                         "Add a provider in Settings → Providers, then assign a model."
                     )
 
+                # Each pre-loop write span is its own lock-retried
+                # transaction — a SQLITE_BUSY rollback expires ORM state, so
+                # every op re-fetches rows before re-applying its writes.
+                async def _start_run() -> None:
+                    r = await self.db.get(Run, run.id, populate_existing=True)
+                    if r is not None:
+                        r.status = "running"
+                        r.started_at = datetime.now(UTC)
+                    await self.db.commit()
+
+                await retry_locked_transaction(_start_run, self.db, "run start mark")
+
                 # Resolve the effective skill set once — the manifest pins
                 # and the prompt menu must describe the same set (W6).
-                resolved_skills: list = []
-                try:
-                    resolved_skills = await resolve_effective_skills(self.db, message.bot_id)
-                except Exception:
-                    logger.exception("Skill resolution failed for run %s", run.id)
-                    await self.db.rollback()
-
-                # Capture the Execution Manifest — the immutable provenance
-                # record of which revisions this run uses (v0.2 foundations).
                 from .manifest import capture_execution_manifest
 
-                try:
-                    await capture_execution_manifest(
-                        self.db,
-                        run_id=run.id,
-                        agent_id=message.bot_id,
-                        agent_config=agent_config,
-                        skill_revision_ids=skill_pins(resolved_skills),
-                        schedule_revision_id=(message.schedule_context or {}).get("revision_id"),
-                        plan_revision_id=(message.schedule_context or {}).get("plan_revision_id"),
-                    )
-                except Exception:
-                    logger.exception("Execution manifest capture failed for run %s", run.id)
-                    await self.db.rollback()
+                async def _prepare_run() -> list:
+                    skills: list = []
+                    try:
+                        skills = await resolve_effective_skills(self.db, message.bot_id)
+                    except Exception:
+                        logger.exception("Skill resolution failed for run %s", run.id)
+                        await self.db.rollback()
+                    try:
+                        await capture_execution_manifest(
+                            self.db,
+                            run_id=run.id,
+                            agent_id=message.bot_id,
+                            agent_config=agent_config,
+                            skill_revision_ids=skill_pins(skills),
+                            schedule_revision_id=(message.schedule_context or {}).get(
+                                "revision_id"
+                            ),
+                            plan_revision_id=(message.schedule_context or {}).get(
+                                "plan_revision_id"
+                            ),
+                        )
+                    except Exception:
+                        logger.exception("Execution manifest capture failed for run %s", run.id)
+                        await self.db.rollback()
+                    # Heal ORM rows a rollback may have expired — the core pin
+                    # and the harness read them after this commit.
+                    await self.db.get(Run, run.id, populate_existing=True)
+                    await self.db.get(Session, session_id, populate_existing=True)
+                    await self.db.commit()
+                    return skills
+
+                resolved_skills = await retry_locked_transaction(
+                    _prepare_run, self.db, "run manifest"
+                )
 
                 # Refresh once at admission; this immutable snapshot is reused
                 # throughout the run, even if learning/operator edits publish.
                 from .memory.core import CoreConflict, load_or_pin_core
 
                 try:
-                    core_snapshot = await load_or_pin_core(
-                        self.db, agent_config, session, refresh=True
+
+                    async def _pin_core():
+                        sess = await self.db.get(Session, session_id, populate_existing=True)
+                        snap = await load_or_pin_core(self.db, agent_config, sess, refresh=True)
+                        await self.db.commit()
+                        return snap
+
+                    core_snapshot = await retry_locked_transaction(
+                        _pin_core, self.db, "pin run core"
                     )
-                    await self.db.commit()
                 except CoreConflict as exc:
-                    run.status = "failed"
-                    run.error = str(exc)
-                    await self.db.commit()
+                    exc_text = str(exc)
+
+                    async def _fail_run() -> None:
+                        r = await self.db.get(Run, run.id, populate_existing=True)
+                        if r is not None:
+                            r.status = "failed"
+                            r.error = exc_text
+                        await self.db.commit()
+
+                    await retry_locked_transaction(_fail_run, self.db, "run core conflict")
                     return run
 
                 # Notebook and configured identity have independent provenance.
@@ -708,12 +804,34 @@ class Pipeline:
                 elif not workspace_path.is_dir():
                     # External roots are attach-only — a missing directory
                     # fails the run honestly instead of being recreated.
-                    run.status = "failed"
-                    run.error = (
+                    ws_error = (
                         f"Workspace directory is unavailable: {workspace_path}. "
                         "Re-select an existing folder in agent settings."
                     )
-                    await self.db.commit()
+
+                    async def _fail_workspace() -> None:
+                        r = await self.db.get(Run, run.id, populate_existing=True)
+                        if r is not None:
+                            r.status = "failed"
+                            r.error = ws_error
+                        # Re-apply the manifest core pin — a lock rollback
+                        # discards the flush staged above.
+                        try:
+                            from .models.execution_manifest import (
+                                ExecutionManifest as _EM,
+                            )
+
+                            mf = await self.db.scalar(select(_EM).where(_EM.run_id == run.id))
+                            if mf is not None:
+                                mf.core_revision_id = (
+                                    core_snapshot.revision_id if core_snapshot else None
+                                )
+                                mf.core_identity_source_version_id = mf.agent_version_id
+                        except Exception:
+                            logger.debug("manifest core pin update skipped", exc_info=True)
+                        await self.db.commit()
+
+                    await retry_locked_transaction(_fail_workspace, self.db, "workspace fail mark")
                     return run
                 if not agent_config.workspace:
                     agent_config.workspace = str(wm.get_workspace_path(message.bot_id))
@@ -727,10 +845,11 @@ class Pipeline:
 
                 # Persist attachment metadata with the resolved workspace
                 # paths so preview chips resolve the stored file.
+                attachments_payload = None
                 if attachment_context:
                     import json as _json
 
-                    user_msg.attachments = _json.dumps(
+                    attachments_payload = _json.dumps(
                         [
                             {
                                 k: r[k]
@@ -750,6 +869,7 @@ class Pipeline:
                             for r in attachment_context
                         ]
                     )
+                    user_msg.attachments = attachments_payload
                     await self.db.flush()
 
                 # Events and tool writes share the run's AsyncSession — one
@@ -790,8 +910,36 @@ class Pipeline:
                 # Commit all pre-loop writes (run status, manifest, workspace,
                 # attachments) so the SQLite write lock is released before the
                 # first model call — holding it across the model call starves
-                # every other writer when runs overlap (B31).
-                await self.db.commit()
+                # every other writer when runs overlap (B31). The op re-fetches
+                # and re-applies every staged write so a lock retry stays
+                # idempotent.
+                async def _pre_dispatch() -> None:
+                    r = await self.db.get(Run, run.id, populate_existing=True)
+                    if r is not None:
+                        r.workspace_path = str(workspace_path)
+                    if attachments_payload is not None:
+                        u = await self.db.get(Message, user_msg.id, populate_existing=True)
+                        if u is not None:
+                            u.attachments = attachments_payload
+                    try:
+                        from .models.execution_manifest import (
+                            ExecutionManifest as _EM,
+                        )
+
+                        mf = await self.db.scalar(select(_EM).where(_EM.run_id == run.id))
+                        if mf is not None:
+                            mf.core_revision_id = (
+                                core_snapshot.revision_id if core_snapshot else None
+                            )
+                            mf.core_identity_source_version_id = mf.agent_version_id
+                    except Exception:
+                        logger.debug("manifest core pin update skipped", exc_info=True)
+                    # Heal ORM rows the harness reads after this commit.
+                    await self.db.get(Session, session_id, populate_existing=True)
+                    await self.db.get(Run, run.id, populate_existing=True)
+                    await self.db.commit()
+
+                await retry_locked_transaction(_pre_dispatch, self.db, "pre-dispatch writes")
 
                 # Steps 8-11: Run the harness (with guardrailed user message + attachments)
                 try:
@@ -840,73 +988,127 @@ class Pipeline:
     ) -> None:
         """Step 13: persist the assistant reply, close the Run, schedule
         the deferred session title, and commit."""
-        # Store the assistant's response. Runs that end without one (e.g. an
-        # expired HITL decision) persist no synthesized row — any streamed
-        # partial content is preserved via flush_partial instead.
-        assistant_msg = (
-            persister.final_message(result.final_answer) if result.final_answer else None
-        )
-        if assistant_msg is not None:
-            self.db.add(assistant_msg)
-            await self.db.flush()
-        else:
-            await persister.flush_partial()
+        from .db import retry_locked_transaction
         from .models.source import RunSource
         from .models.web_source import WebSource
 
-        source_rows = (
-            (await self.db.execute(select(RunSource).where(RunSource.run_id == run.id)))
-            .scalars()
-            .all()
-        )
-        for source in source_rows:
-            source.message_id = assistant_msg.id if assistant_msg else None
-        web_source_rows = (
-            (await self.db.execute(select(WebSource).where(WebSource.run_id == run.id)))
-            .scalars()
-            .all()
-        )
-        for source in web_source_rows:
-            source.message_id = assistant_msg.id if assistant_msg else None
+        # Runs that end without a final answer (e.g. an expired HITL
+        # decision) persist no synthesized row — any streamed partial
+        # content is preserved via flush_partial instead. flush_partial
+        # commits on its own, so it runs before the retried op below.
+        if not result.final_answer:
+            await persister.flush_partial()
 
-        # Index in messages FTS5 (episodic — exact recall via search_history)
-        if assistant_msg is not None:
-            from .memory.episodic import index_message
+        # Close the Run. W5.9 — cost comes from the call ledger (the single
+        # spend authority: reasoning + image/media + sub-agent + compaction),
+        # not the harness-local counter which only saw reasoning responses.
+        # Runs with no ledger rows at all (pre-ledger or ledger-less tests)
+        # keep the recorded total as fallback.
+        try:
+            from .db import async_session_factory
+            from .services import run_budget
 
-            await index_message(
-                self.db,
-                assistant_msg.id,
-                run.id,
-                session.id,
-                agent_config.id,
-                result.final_answer,
+            async with async_session_factory() as budget_db:
+                spend = await run_budget.settled_run_spend(budget_db, run.id)
+            if spend.calls:
+                run_cost = spend.known
+                unpriced_calls = spend.unpriced_calls
+            else:
+                run_cost = result.total_cost
+                unpriced_calls = result.budget_unpriced_calls
+        except Exception:
+            run_cost = result.total_cost
+            unpriced_calls = result.budget_unpriced_calls
+
+        # Context and capability metadata for the run trace. An unpriced
+        # billable call means the cost ceiling was not fully enforceable —
+        # disclose the count alongside the token breakdown (W5.11).
+        breakdown = dict(result.context_breakdown)
+        if unpriced_calls:
+            breakdown["budget_unpriced_calls"] = unpriced_calls
+        breakdown_json = json.dumps(breakdown)
+        caps_json = json.dumps(result.loaded_capabilities)
+
+        # Snapshot scalars/PKs before the op — a SQLITE_BUSY rollback expires
+        # ORM state, so every write is re-fetched and re-applied inside.
+        run_id = run.id
+        sess_id = session.id
+        agent_id = agent_config.id
+
+        async def _record() -> None:
+            r = await self.db.get(Run, run_id, populate_existing=True)
+            s = await self.db.get(Session, sess_id, populate_existing=True)
+
+            # Store the assistant's response inside the op —
+            # final_message consumes the buffered partial, so a lock retry
+            # must be able to re-create the row.
+            msg = None
+            if result.final_answer:
+                msg = persister.final_message(result.final_answer)
+                self.db.add(msg)
+                await self.db.flush()
+
+            source_rows = (
+                (await self.db.execute(select(RunSource).where(RunSource.run_id == run_id)))
+                .scalars()
+                .all()
             )
+            for source in source_rows:
+                source.message_id = msg.id if msg else None
+            web_source_rows = (
+                (await self.db.execute(select(WebSource).where(WebSource.run_id == run_id)))
+                .scalars()
+                .all()
+            )
+            for source in web_source_rows:
+                source.message_id = msg.id if msg else None
 
-        # Close the Run
-        run.status = result.status
-        run.tokens_in = result.tokens_in
-        run.tokens_out = result.tokens_out
-        run.cost = result.total_cost
-        run.completed_at = datetime.now(UTC)
-        run.latency_ms = (
-            int((run.completed_at - run.started_at).total_seconds() * 1000) if run.started_at else 0
-        )
-        if result.error:
-            run.error = result.error
+            # Index in messages FTS5 (episodic — exact recall via
+            # search_history)
+            if msg is not None:
+                from .memory.episodic import index_message
 
-        # Context and capability metadata for the run trace
-        run.context_tokens = result.context_tokens
-        run.max_context_tokens = result.max_context_tokens
-        run.compacted = result.compacted
-        run.context_breakdown = json.dumps(result.context_breakdown)
-        run.loaded_capabilities = json.dumps(result.loaded_capabilities)
+                await index_message(
+                    self.db,
+                    msg.id,
+                    run_id,
+                    sess_id,
+                    agent_id,
+                    result.final_answer,
+                )
 
-        # Update session activity
-        session.last_activity_at = datetime.now(UTC)
+            if r is not None:
+                r.status = result.status
+                r.tokens_in = result.tokens_in
+                r.tokens_out = result.tokens_out
+                r.cost = run_cost
+                completed_at = datetime.now(UTC)
+                r.completed_at = completed_at
+                # populate_existing reloads started_at from SQLite as a
+                # naive datetime — normalize before subtracting.
+                started_at = r.started_at
+                if started_at is not None and started_at.tzinfo is None:
+                    started_at = started_at.replace(tzinfo=UTC)
+                r.latency_ms = (
+                    int((completed_at - started_at).total_seconds() * 1000) if started_at else 0
+                )
+                if result.error:
+                    r.error = result.error
+                r.context_tokens = result.context_tokens
+                r.max_context_tokens = result.max_context_tokens
+                r.compacted = result.compacted
+                r.context_breakdown = breakdown_json
+                r.loaded_capabilities = caps_json
+
+            # Update session activity
+            if s is not None:
+                s.last_activity_at = datetime.now(UTC)
+
+            await self.db.commit()
+
+        await retry_locked_transaction(_record, self.db, "record run result")
 
         _maybe_schedule_session_title(session, run, agent_config, result)
-
-        await self.db.commit()
         # Run went terminal + last_activity moved — wake the idle
         # scheduler (deadline refresh + skipped-reflection retry).
         from .memory.episodic import poke_session_sweeper
@@ -943,6 +1145,9 @@ class Pipeline:
         new_session: bool = False,
         channel: str | None = None,
         external_user_id: str | None = None,
+        channel_config_id: str | None = None,
+        conversation_key: str | None = None,
+        reply_address: dict[str, Any] | None = None,
     ) -> Session:
         """Step 5: Resume the live session or open one.
 
@@ -978,31 +1183,65 @@ class Pipeline:
                 return session
             # Fall through to auto-resume if session not found
 
-        # For external channels: find the session for this channel+chat
-        # (regardless of status — even closed sessions are reused so the
-        # conversation history stays in one place).
+        # For external channels: find the session for this conversation.
+        # New rows can match the normalized D03 conversation key. Legacy
+        # Telegram/Zalo rows predate it, so those platforms retain the
+        # channel+chat fallback byte-for-byte; thread-bearing conversations
+        # never use that fallback because it would merge distinct threads.
+        legacy_channel_route = channel in {"telegram", "zalo_bot", "zalo_oa", "discord"}
+        keyed_channel_route = bool(channel and external_user_id and conversation_key)
         if channel and external_user_id:
-            result = await self.db.execute(
-                select(Session)
-                .where(
-                    Session.agent_id == agent_id,
-                    Session.channel == channel,
-                    Session.external_user_id == external_user_id,
-                )
-                .order_by(Session.last_activity_at.desc())
-            )
-            session = result.scalars().first()
-            if session is not None:
-                # Reopen if it was closed
+            reply_json = json.dumps(reply_address) if reply_address else None
+
+            def reuse(session: Session) -> Session:
                 if session.status != "active":
                     session.status = "active"
                     session.closed = False
-                    session.last_activity_at = datetime.now(UTC)
-                    await self.db.flush()
+                session.last_activity_at = datetime.now(UTC)
+                if channel_config_id and not session.channel_config_id:
+                    session.channel_config_id = channel_config_id
+                if conversation_key and not session.conversation_key:
+                    session.conversation_key = conversation_key
+                if reply_json:
+                    session.reply_address = reply_json
                 return session
 
-        # Skip auto-resume if new_session is requested
-        if not new_session:
+            if conversation_key:
+                result = await self.db.execute(
+                    select(Session).where(
+                        Session.agent_id == agent_id,
+                        Session.channel == channel,
+                        Session.conversation_key == conversation_key,
+                    )
+                )
+                session = result.scalars().first()
+                if session is not None:
+                    reuse(session)
+                    await self.db.flush()
+                    return session
+
+            legacy_route = legacy_channel_route or not (reply_address or {}).get("thread_id")
+            if legacy_route:
+                result = await self.db.execute(
+                    select(Session)
+                    .where(
+                        Session.agent_id == agent_id,
+                        Session.channel == channel,
+                        Session.external_user_id == external_user_id,
+                    )
+                    .order_by(Session.last_activity_at.desc())
+                )
+                session = result.scalars().first()
+                if session is not None:
+                    reuse(session)
+                    await self.db.flush()
+                    return session
+
+        # Skip auto-resume if requested — and never use the contact-wide
+        # fallback for a keyed non-legacy channel conversation: on a
+        # thread-native platform that would merge distinct threads before
+        # their first keyed session exists.
+        if not new_session and not (keyed_channel_route and not legacy_channel_route):
             result = await self.db.execute(
                 select(Session)
                 .where(
@@ -1028,6 +1267,9 @@ class Pipeline:
             status="active",
             channel=channel,
             external_user_id=external_user_id,
+            channel_config_id=channel_config_id,
+            conversation_key=conversation_key,
+            reply_address=json.dumps(reply_address) if reply_address else None,
             workspace_path=str(
                 WorkspaceManager().resolve_agent_root(agent_id, cfg.workspace if cfg else "")
             ),
@@ -1076,13 +1318,19 @@ class Pipeline:
         """Close one idle session on its own DB session."""
         from .agent_service import get_active_config
         from .db import async_session_factory
-        from .memory.episodic import close_session, session_idle_age_minutes
+        from .memory.episodic import (
+            close_retry_blocked,
+            close_session,
+            session_idle_age_minutes,
+        )
         from .models.session import Session
 
         try:
             async with async_session_factory() as owned:
                 sess = await owned.get(Session, sid)
-                if sess is None:
+                # Persisted backoff/exhaustion — run-start closes share the
+                # sweeper's schedule and cannot bypass it (W5.6).
+                if sess is None or close_retry_blocked(sess):
                     return
                 agent_config = await get_active_config(owned, aid)
                 if agent_config is None:

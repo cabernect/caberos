@@ -16,7 +16,7 @@ Idempotency guard: session.closed = True.
 import asyncio
 import json
 import weakref
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import String, cast, select, text, update
@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import session_activity
 from ..config_schema import AgentConfig
+from ..db import retry_locked_transaction
 from ..fts import fts5_match_query
 from ..models.session import Session
 from .recall import _is_postgres
@@ -163,6 +164,142 @@ async def search_session_summaries(
 
 TERMINAL_RUN_STATUSES = ("completed", "failed", "stopped", "interrupted")
 
+
+class SessionClosePermanentError(RuntimeError):
+    """Deterministic close failure — retrying with unchanged inputs cannot
+    succeed (e.g. the evidence exceeds the resolved input budget). The retry
+    policy marks the session exhausted; an operator retry or new session
+    activity re-arms it."""
+
+
+# Bounded close-retry policy (v0.2.10/W5.6): one schedule persisted on the
+# session so the sweeper and run-start lazy closes share it — exponential
+# backoff capped at _CLOSE_RETRY_MAX_SECONDS, then exhaustion until new
+# activity or an operator retry re-arms the policy. Supersession (the
+# session gained activity mid-close) is NOT a failure and never consumes
+# an attempt.
+_CLOSE_RETRY_BASE_SECONDS = 60
+_CLOSE_RETRY_MAX_SECONDS = 3600
+_CLOSE_RETRY_MAX_ATTEMPTS = 6
+
+
+def _token_from_dt(last: Any) -> str:
+    """Stable activity token — same normalization as session_idle_age_minutes."""
+    if last is None:
+        return ""
+    if getattr(last, "tzinfo", None) is None:
+        last = last.replace(tzinfo=UTC)
+    return last.isoformat()
+
+
+def _activity_token(session: Session) -> str:
+    return _token_from_dt(session.last_activity_at)
+
+
+def _parse_retry_state(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _retry_state_view(
+    raw_state: Any,
+    activity_token: str,
+    *,
+    force: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Effective retry-policy view for one close attempt.
+
+    New activity (a different last_activity_at token) or an operator
+    ``force`` retry re-arms the policy — attempts reset and exhaustion
+    clears. Everything else reads the persisted schedule verbatim.
+    """
+    now = now or datetime.now(UTC)
+    state = _parse_retry_state(raw_state)
+    generation = int(state.get("generation") or 0)
+    # A persisted failure for THIS activity window means committed stages
+    # (e.g. the session summary) belong to the current evidence set and may
+    # be reused. A prior successful close + reopen has no such state — its
+    # summary is stale and must regenerate.
+    resumable = bool(state) and state.get("activity_token") == activity_token
+    if force or state.get("activity_token") != activity_token:
+        return {
+            "attempts": 0,
+            "next_retry_at": None,
+            "exhausted": False,
+            "generation": generation + (1 if state else 0),
+            "last_error": None,
+            "activity_token": activity_token,
+            "resumable": resumable,
+        }
+    nxt: datetime | None = None
+    raw_nxt = state.get("next_retry_at")
+    if isinstance(raw_nxt, str):
+        try:
+            nxt = datetime.fromisoformat(raw_nxt)
+        except ValueError:
+            nxt = None
+        if nxt is not None and nxt.tzinfo is None:
+            nxt = nxt.replace(tzinfo=UTC)
+    return {
+        "attempts": int(state.get("attempts") or 0),
+        "next_retry_at": nxt,
+        "exhausted": bool(state.get("exhausted")),
+        "generation": generation,
+        "last_error": state.get("last_error"),
+        "activity_token": activity_token,
+        "resumable": True,
+    }
+
+
+def _effective_retry_state(
+    session: Session, *, force: bool = False, now: datetime | None = None
+) -> dict[str, Any]:
+    return _retry_state_view(
+        session.close_retry_state,
+        _activity_token(session),
+        force=force,
+        now=now,
+    )
+
+
+def close_retry_blocked(session: Session, *, now: datetime | None = None) -> bool:
+    """True when the persisted policy says the next automatic close must
+    wait — backoff deadline pending or attempts exhausted. Callers use this
+    to skip doomed attempts cheaply; ``close_session`` enforces the same
+    gate internally so no entry point can bypass it."""
+    now = now or datetime.now(UTC)
+    view = _effective_retry_state(session, now=now)
+    if view["exhausted"]:
+        return True
+    nxt = view["next_retry_at"]
+    return nxt is not None and nxt > now
+
+
+def scheduled_close_retry_at(
+    last_activity_at: Any, raw_state: Any, *, now: datetime | None = None
+) -> datetime | None:
+    """Next automatic close-retry time for sweeper deadline math — None when
+    no retry is scheduled (never failed, superseded by activity, or
+    exhausted)."""
+    view = _retry_state_view(raw_state, _token_from_dt(last_activity_at), now=now)
+    if view["exhausted"]:
+        return None
+    return view["next_retry_at"]
+
+
+def _close_retry_delay(attempts: int) -> float:
+    return min(
+        _CLOSE_RETRY_BASE_SECONDS * (2 ** max(0, attempts - 1)),
+        _CLOSE_RETRY_MAX_SECONDS,
+    )
+
+
 # Wake channel for the deadline-driven idle sweeper (main.py registers the
 # event at startup). Producers poke it when deadline-relevant state changes:
 # new/resumed session, run terminal transition, agent config save.
@@ -250,13 +387,18 @@ async def close_session(
     agent_config: AgentConfig,
     session: Session,
     contact_id: str,
+    *,
+    force: bool = False,
 ) -> None:
     """Close a session: durable summary + durable learning, then mark closed.
 
-    Order: active-run guard → full terminal-run transcript → summary model
-    call → session-scoped learner → conditional close. Any provider, parse,
-    persistence, or core-conflict failure leaves the session open with all
-    originals and scratch retained, so a retry sees the same evidence.
+    Order: active-run guard → retry-policy gate → full terminal-run
+    transcript → summary model call → session-scoped learner → conditional
+    close. Any provider, parse, persistence, or core-conflict failure leaves
+    the session open with all originals and scratch retained, so a retry
+    sees the same evidence — and already-committed stages are reused rather
+    than re-charged. ``force`` is the operator retry path: it re-arms the
+    persisted backoff policy for this attempt.
     """
     from ..models.run import Message, Run
 
@@ -289,6 +431,16 @@ async def close_session(
         if active is not None:
             return
 
+        # Bounded retry policy — enforced here so the sweeper and run-start
+        # lazy closes share one schedule and neither can bypass the other's
+        # backoff. `force` (operator retry) re-arms the policy.
+        eff = _effective_retry_state(session, force=force)
+        if not force and (
+            eff["exhausted"]
+            or (eff["next_retry_at"] is not None and eff["next_retry_at"] > datetime.now(UTC))
+        ):
+            return
+
         # Exact persisted token — a cast-to-String avoids datetime bind/format
         # roundtrips so the CAS works on SQLite and Postgres alike.
         last_activity_token = await db.scalar(
@@ -317,6 +469,11 @@ async def close_session(
 
         if rows:
             _CLOSING.add(session.id)
+            # Captured before the try — the failure path rolls back, which
+            # expires ORM attributes; id/agent_id must stay readable for
+            # broadcast + cleanup without triggering a lazy refresh.
+            close_sid = session.id
+            close_aid = session.agent_id
             session_activity.broadcast_close(session.id, session.agent_id, "started")
             learn_stage = "setup"
             try:
@@ -328,34 +485,64 @@ async def close_session(
                 # write transaction holds the SQLite writer lock (B31).
                 await db.commit()
                 learn_stage = "summary"
-                summary = await _generate_session_summary(
-                    db,
-                    agent_config,
-                    session,
-                    rows,
-                    # Link to the latest frozen run so the call surfaces in
-                    # that run's trace — the close has no run of its own.
-                    run_id=frozen_run_ids[-1] if frozen_run_ids else None,
+                # Reuse a summary committed by an earlier attempt OF THIS
+                # close cycle — a retry must not re-pay a successful stage
+                # (W5.7). Reuse requires proof the summary stage completed
+                # in the current close cycle: the persisted failure must be
+                # for THIS activity window AND at a stage after summary
+                # ("extract"). A failure during setup/summary means
+                # session.summary may be stale from a prior close+reopen —
+                # it must regenerate rather than close on old evidence. The
+                # raw state is read directly so an operator `force` retry
+                # keeps the same provenance rules. The FTS upsert stays
+                # either way: idempotent.
+                _raw_retry = _parse_retry_state(session.close_retry_state)
+                _summary_reusable = (
+                    bool(session.summary)
+                    and _raw_retry.get("activity_token") == _activity_token(session)
+                    and ((_raw_retry.get("last_error") or {}).get("stage") == "extract")
                 )
-                session.summary = summary
-                if not _is_postgres():
-                    await db.execute(
-                        text("DELETE FROM session_summaries_fts WHERE session_id = :sid"),
-                        {"sid": session.id},
+                if _summary_reusable:
+                    summary = session.summary
+                else:
+                    summary = await _generate_session_summary(
+                        db,
+                        agent_config,
+                        session,
+                        rows,
+                        # Link to the latest frozen run so the call surfaces in
+                        # that run's trace — the close has no run of its own.
+                        run_id=frozen_run_ids[-1] if frozen_run_ids else None,
                     )
-                    await db.execute(
-                        text(
-                            "INSERT INTO session_summaries_fts (session_id, agent_id, contact_id, summary) "
-                            "VALUES (:sid, :aid, :cid, :summary)"
-                        ),
-                        {
-                            "sid": session.id,
-                            "aid": session.agent_id,
-                            "cid": session.contact_id,
-                            "summary": summary,
-                        },
-                    )
-                await db.commit()
+
+                async def _persist_summary() -> None:
+                    # Re-fetch inside the retried op — a lock rollback
+                    # expires ORM state; the FTS upsert stays idempotent.
+                    s = await db.get(Session, session.id, populate_existing=True)
+                    if s is None:
+                        return
+                    if not _summary_reusable:
+                        s.summary = summary
+                    if not _is_postgres():
+                        await db.execute(
+                            text("DELETE FROM session_summaries_fts WHERE session_id = :sid"),
+                            {"sid": s.id},
+                        )
+                        await db.execute(
+                            text(
+                                "INSERT INTO session_summaries_fts (session_id, agent_id, contact_id, summary) "
+                                "VALUES (:sid, :aid, :cid, :summary)"
+                            ),
+                            {
+                                "sid": s.id,
+                                "aid": s.agent_id,
+                                "cid": s.contact_id,
+                                "summary": summary,
+                            },
+                        )
+                    await db.commit()
+
+                await retry_locked_transaction(_persist_summary, db, "session close summary")
 
                 from .auto_extract import auto_extract_memory
 
@@ -386,46 +573,100 @@ async def close_session(
                         "rejected": learn.get("rejected", 0),
                     }
                 )
-            except BaseException:
-                # Record the failed stage best-effort — the session stays
-                # open for retry, and the receipt keeps "failed" visible
-                # instead of silently looking like "not recorded".
+            except BaseException as exc:
+                # Record the failed stage + bounded retry schedule
+                # best-effort — the session stays open for retry, the
+                # receipt keeps "failed" visible, and the redacted retry
+                # state (stage + exception type only, never provider bodies)
+                # lets the next sweep honor the backoff.
+                attempts = eff["attempts"] + 1
+                permanent = isinstance(exc, SessionClosePermanentError)
+                exhausted = permanent or attempts >= _CLOSE_RETRY_MAX_ATTEMPTS
+                failed_at = datetime.now(UTC)
+                next_at = (
+                    None
+                    if exhausted
+                    else failed_at + timedelta(seconds=_close_retry_delay(attempts))
+                )
+                # Roll back BEFORE writing retry metadata — a persistence
+                # failure leaves the session in a failed-transaction state,
+                # so committing retry state on it would be discarded and
+                # close_retry_state would stay NULL (unbounded retries).
+                # The owned failure schedule is persisted in a fresh
+                # transaction on a re-fetched row instead.
                 try:
-                    session.learning_receipt = json.dumps(
-                        {"status": "failed", "stage": learn_stage}
-                    )
-                    await db.commit()
+                    await db.rollback()
+                except Exception:
+                    pass
+                exc_name = type(exc).__name__
+                try:
+
+                    async def _record_failure() -> None:
+                        fresh = await db.get(Session, close_sid, populate_existing=True)
+                        if fresh is not None:
+                            fresh.learning_receipt = json.dumps(
+                                {"status": "failed", "stage": learn_stage}
+                            )
+                            fresh.close_retry_state = json.dumps(
+                                {
+                                    "attempts": attempts,
+                                    "next_retry_at": next_at.isoformat() if next_at else None,
+                                    "exhausted": exhausted,
+                                    "last_error": {
+                                        "stage": learn_stage,
+                                        "error": exc_name,
+                                    },
+                                    "activity_token": eff["activity_token"],
+                                    "generation": eff["generation"],
+                                }
+                            )
+                            await db.commit()
+
+                    await retry_locked_transaction(_record_failure, db, "session close retry state")
                 except Exception:
                     await db.rollback()
-                session_activity.broadcast_close(session.id, session.agent_id, "failed")
+                session_activity.broadcast_close(close_sid, close_aid, "failed")
                 raise
             else:
                 session_activity.broadcast_close(session.id, session.agent_id, "finished")
             finally:
-                _CLOSING.discard(session.id)
+                _CLOSING.discard(close_sid)
 
         # Final conditional close — refuse if the session gained activity or
         # an in-flight run appeared while the model calls ran.
-        updated = await db.execute(
-            update(Session)
-            .where(
-                Session.id == session.id,
-                Session.agent_id == session.agent_id,
-                Session.contact_id == contact_id,
-                Session.closed.is_(False),
-                cast(Session.last_activity_at, String) == last_activity_token,
-                ~select(Run.id)
+        async def _close_commit() -> int:
+            # Re-fetch inside the retried op — a lock rollback expires ORM
+            # state; the CAS re-evaluates against fresh rows each attempt.
+            s = await db.get(Session, session.id, populate_existing=True)
+            if s is None:
+                return 0
+            result = await db.execute(
+                update(Session)
                 .where(
-                    Run.session_id == session.id,
-                    Run.is_test.is_(False),
-                    Run.status.not_in(TERMINAL_RUN_STATUSES),
+                    Session.id == s.id,
+                    Session.agent_id == s.agent_id,
+                    Session.contact_id == s.contact_id,
+                    Session.closed.is_(False),
+                    cast(Session.last_activity_at, String) == last_activity_token,
+                    ~select(Run.id)
+                    .where(
+                        Run.session_id == s.id,
+                        Run.is_test.is_(False),
+                        Run.status.not_in(TERMINAL_RUN_STATUSES),
+                    )
+                    .exists(),
                 )
-                .exists(),
+                .values(closed=True, status="closed")
             )
-            .values(closed=True, status="closed")
-        )
-        await db.commit()
-        if updated.rowcount == 0:
+            # The close settled — clear any persisted retry schedule. On a
+            # CAS miss the refresh below restores whatever the winning
+            # writer left.
+            s.close_retry_state = None
+            await db.commit()
+            return result.rowcount or 0
+
+        rowcount = await retry_locked_transaction(_close_commit, db, "session close commit")
+        if rowcount == 0:
             await db.refresh(session)
             return
 
@@ -434,10 +675,16 @@ async def close_session(
         # "no changes" instead of "not recorded". Legacy closed sessions
         # keep NULL (their close predates receipts).
         if session.learning_receipt is None:
-            session.learning_receipt = json.dumps(
-                {"status": "completed", "saved": 0, "core_updated": False, "empty": True}
-            )
-            await db.commit()
+
+            async def _receipt() -> None:
+                s = await db.get(Session, session.id, populate_existing=True)
+                if s is not None and s.learning_receipt is None:
+                    s.learning_receipt = json.dumps(
+                        {"status": "completed", "saved": 0, "core_updated": False, "empty": True}
+                    )
+                    await db.commit()
+
+            await retry_locked_transaction(_receipt, db, "session close receipt")
 
         try:
             from ..browser.registry import browser_registry
@@ -456,8 +703,16 @@ async def close_session(
         try:
             from ..skills.reconcile import snapshot_agent_local_drift
 
-            await snapshot_agent_local_drift(db, session.agent_id)
-            await db.commit()
+            async def _snapshot_drift() -> None:
+                # Re-fetch inside the retried op — a lock rollback expires
+                # ORM state (this also heals `session` for the reflection
+                # pass below via the identity map).
+                s = await db.get(Session, session.id, populate_existing=True)
+                if s is not None:
+                    await snapshot_agent_local_drift(db, s.agent_id)
+                    await db.commit()
+
+            await retry_locked_transaction(_snapshot_drift, db, "skill drift snapshot")
         except Exception as exc:
             import logging
 
@@ -535,7 +790,7 @@ async def _generate_session_summary(
     )["tokens"]
     request_messages = [{"role": "user", "content": SESSION_SUMMARY_PROMPT + transcript}]
     if count_tokens(request_messages, info["model_str"]) > budget:
-        raise RuntimeError("Session summary input exceeds the resolved input budget")
+        raise SessionClosePermanentError("Session summary input exceeds the resolved input budget")
 
     import time as _t
 

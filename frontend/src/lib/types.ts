@@ -653,6 +653,11 @@ export interface Message {
   run_status?: string;
   trigger?: string;
   is_test?: boolean;
+  channel_config_id?: string | null;
+  actor_id?: string | null;
+  event_id?: string | null;
+  conversation_key?: string | null;
+  reply_address?: Record<string, unknown> | null;
   tokens_in?: number;
   tokens_out?: number;
   cost?: number;
@@ -709,6 +714,14 @@ export interface SessionLearning {
   learning_state: string;
   summary: string | null;
   receipt: Record<string, unknown> | null;
+  /** Persisted close-retry policy — attempts/deadline/exhaustion for a
+   * failed close (v0.2.10/W5). Null when no failure is recorded. */
+  close_retry?: {
+    attempts: number | null;
+    next_retry_at: string | null;
+    exhausted: boolean;
+    last_error: { stage?: string; error?: string } | null;
+  } | null;
   contributions: SessionLearningContribution[];
   contributions_truncated: boolean;
   receipts: SessionLearningReceipt[];
@@ -904,9 +917,17 @@ export interface Schedule {
   occurrences?: ScheduleOccurrence[];
 }
 
+export interface ChannelReplyAddress {
+  chat_id?: string;
+  thread_id?: string;
+  reply_to_message_id?: string;
+}
+
 export interface ScheduleResultDestination {
   channel_config_id: string;
   chat_id: string;
+  /** Explicit optional thread/reply routing; chat_id stays platform-native. */
+  reply_address?: ChannelReplyAddress | null;
   /** "selected" = also deliver files the run queued via channel_send_file;
       absent = text-only forever (W6). */
   file_policy?: string | null;
@@ -993,15 +1014,26 @@ export interface McpCatalogEntry {
   installable?: boolean;
 }
 
+export interface ChannelLifecycle {
+  state: "disabled" | "connecting" | "ready" | "reconnecting" | "error";
+  ready: boolean;
+  error?: string | null;
+  transition_at?: string | null;
+  last_ready_at?: string | null;
+  identity?: Record<string, unknown>;
+}
+
 export interface ChannelInfo {
   id: string;
   platform: string;
   agent_id: string;
   enabled: boolean;
-  mode: string; // "polling" or "webhook"
+  mode: string; // platform-specific: polling/webhook/gateway/socket
   has_webhook_secret: boolean;
   webhook_url: string;
   has_token: boolean;
+  has_app_token?: boolean;
+  supported_modes?: string[];
   extra_config: Record<string, unknown> | null;
   /** null = anyone may message the agent; a list (even empty) = only these chat IDs.
       The same policy also gates decision replies (approve/reject/answer). */
@@ -1011,6 +1043,16 @@ export interface ChannelInfo {
   /** W6 audited adapter capabilities — offer media UI only where supported. */
   supports_inbound_media?: boolean;
   supports_outbound_files?: boolean;
+  lifecycle?: ChannelLifecycle | null;
+}
+
+export interface ChannelLifecycleEvent {
+  type: "channel_lifecycle";
+  /** ChannelConfig row id — matches ChannelInfo.id; null for unattached adapters. */
+  id: string | null;
+  platform: string;
+  agent_id: string;
+  lifecycle: ChannelLifecycle;
 }
 
 export interface ChannelChat {
@@ -1018,6 +1060,7 @@ export interface ChannelChat {
   /** passes the channel's inbound allow-list policy */
   allowed: boolean;
   last_active: string | null;
+  reply_address?: ChannelReplyAddress | null;
 }
 
 // Observability (Ticket 09)
@@ -1148,6 +1191,9 @@ export interface RunDetail {
     system_prompt: number;
     conversation: number;
     tools: number;
+    // W5.11 — billable calls whose cost could not be assessed; the run's
+    // cost ceiling was not fully enforceable.
+    budget_unpriced_calls?: number;
   };
   loaded_capabilities: string[];
   manifest: ManifestOut | null;

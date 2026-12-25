@@ -29,6 +29,7 @@ import { api } from "@/lib/api";
 import { DOW_NAMES, describeCron, shortWhen, triggerSummary } from "@/lib/scheduleFormat";
 import type {
   Agent,
+  ChannelChat,
   ChannelInfo,
   HeartbeatStatus,
   Schedule,
@@ -1277,6 +1278,10 @@ function FullScheduleForm({
     init?.result_destination?.channel_config_id ?? "",
   );
   const [destChatId, setDestChatId] = useState(init?.result_destination?.chat_id ?? "");
+  const [destThreadId, setDestThreadId] = useState(
+    init?.result_destination?.reply_address?.thread_id ?? "",
+  );
+  const [destChats, setDestChats] = useState<ChannelChat[]>([]);
   const [destFilePolicy, setDestFilePolicy] = useState(
     init?.result_destination?.file_policy === "selected",
   );
@@ -1299,6 +1304,32 @@ function FullScheduleForm({
       )
       .catch(() => setAgentChannels([]));
   }, [agentId]);
+
+  useEffect(() => {
+    if (!destChannelId) {
+      setDestChats([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listChannelChats(destChannelId)
+      .then((r) => {
+        if (!cancelled) setDestChats(r.chats);
+      })
+      .catch(() => {
+        if (!cancelled) setDestChats([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [destChannelId]);
+
+  const chooseRecentDestination = (value: string) => {
+    const chat = destChats[Number(value)];
+    if (!chat) return;
+    setDestChatId(chat.chat_id);
+    setDestThreadId(chat.reply_address?.thread_id ?? "");
+  };
 
   const approvalCaps = (agentCaps?.capabilities ?? []).filter((c) => c.require_approval);
 
@@ -1347,6 +1378,8 @@ function FullScheduleForm({
   const handleSave = async () => {
     setSaving(true);
     setError(null);
+    const destinationChatId = destChatId.trim();
+    const destinationThreadId = destThreadId.trim();
     const payload: SchedulePayload = {
       agent_id: agentId,
       name: name.trim() || "Schedule",
@@ -1365,10 +1398,18 @@ function FullScheduleForm({
       model_override: schedule?.model_override ?? null,
       skill: schedule?.skill ?? null,
       result_destination:
-        destChannelId && destChatId.trim()
+        destChannelId && destinationChatId
           ? {
               channel_config_id: destChannelId,
-              chat_id: destChatId.trim(),
+              chat_id: destinationChatId,
+              ...(destinationThreadId
+                ? {
+                    reply_address: {
+                      chat_id: destinationChatId,
+                      thread_id: destinationThreadId,
+                    },
+                  }
+                : {}),
               ...(destFilePolicy ? { file_policy: "selected" } : {}),
             }
           : null,
@@ -1653,12 +1694,33 @@ function FullScheduleForm({
             <label className="mb-1.5 block text-[12px] font-medium text-ink-2">
               Deliver results to
             </label>
+            {destChannelId && destChats.length > 0 && (
+              <div className="mb-2">
+                <Select
+                  value=""
+                  onChange={chooseRecentDestination}
+                  options={[
+                    { value: "", label: "Choose a recent chat or thread…" },
+                    ...destChats.map((chat, index) => ({
+                      value: String(index),
+                      label: `${chat.chat_id}${
+                        chat.reply_address?.thread_id
+                          ? ` · thread ${chat.reply_address.thread_id}`
+                          : ""
+                      }${chat.allowed ? "" : " · not allow-listed"}`,
+                    })),
+                  ]}
+                  ariaLabel="Recent channel destination"
+                />
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-3">
               <Select
                 value={destChannelId}
                 onChange={(v) => {
                   setDestChannelId(v);
                   setDestChatId("");
+                  setDestThreadId("");
                 }}
                 options={[
                   { value: "", label: "Dashboard only" },
@@ -1684,8 +1746,24 @@ function FullScheduleForm({
               )}
             </div>
             {destChannelId && (
+              <div className="mt-2">
+                <label className="mb-1 block text-[11px] font-medium text-ink-2">
+                  Thread/topic ID <span className="font-normal text-ink-3">(optional)</span>
+                </label>
+                <input
+                  type="text"
+                  value={destThreadId}
+                  onChange={(e) => setDestThreadId(e.target.value)}
+                  placeholder="Only when every result should use one explicit thread"
+                  className={`${fld} font-mono`}
+                />
+              </div>
+            )}
+            {destChannelId && (
               <p className="mt-1 text-[11px] text-ink-3">
-                Each completed run's final answer is sent to this chat. On a
+                Each completed run's final answer is sent to this chat. Use the
+                platform-native chat ID — never a composite conversation key —
+                and keep thread routing in the separate thread field. On a
                 restricted channel the chat must be in its allow-list; message
                 the bot <code>chatid</code> to learn your ID. Delivery
                 failures are recorded on the occurrence and can be resent

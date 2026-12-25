@@ -8,6 +8,7 @@ from .audit import AuditRecord
 from .base import Base, IdMixin, TimestampMixin
 from .browser_profile import BrowserProfile
 from .capability import AgentCapability, Capability
+from .channel_admission import ChannelAdmission
 from .channel_config import ChannelConfig
 from .channel_outbound import ChannelOutboundFile
 from .contact import Contact
@@ -113,6 +114,7 @@ __all__ = [
     "Operator",
     "OperatorAuditLog",
     "OperatorSession",
+    "ChannelAdmission",
     "ChannelConfig",
     "ChannelOutboundFile",
     "SkillActivation",

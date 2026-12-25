@@ -17,7 +17,7 @@ from sqlalchemy.orm import selectinload
 
 from ..auth import require_operator
 from ..config import settings
-from ..db import get_db
+from ..db import get_db, retry_locked_transaction
 from ..knowledge.embeddings import EmbeddingUnavailable, probe_dimensions, provider_is_local
 from ..knowledge.indexing import (
     RebuildInProgress,
@@ -32,7 +32,7 @@ from ..knowledge.ingest import delete_document, ingest_document, list_documents
 from ..knowledge.retrieval import retrieve
 from ..models.agent import Agent
 from ..models.document import Document, DocumentChunk, DocumentRow, DocumentSheet
-from ..models.knowledge_index import EmbeddingResource, IndexGeneration
+from ..models.knowledge_index import EmbeddingResource, IndexGeneration, RetrievalProfile
 from ..models.model_call import ModelCall
 from ..models.operator import Operator, OperatorAuditLog
 from ..models.provider import Provider
@@ -217,8 +217,23 @@ async def upload(
     await _stream_upload(file, target)
     try:
         document = await ingest_document(db, target, vault_root, filename)
-        document.display_name = filename
-        await db.commit()
+        # Capture scalars BEFORE the op — a lock rollback expires ORM state
+        # and would reload the pre-flush semantic_state.
+        doc_id = document.id
+        semantic_state = document.semantic_state
+
+        async def _finalize() -> None:
+            # ingest_document already committed the corpus write; this op
+            # persists only the display-name override + semantic_state it
+            # flushed. Re-fetch inside the retry since a lock rollback
+            # expires ORM state.
+            row = await db.get(Document, doc_id, populate_existing=True)
+            if row is not None:
+                row.display_name = filename
+                row.semantic_state = semantic_state
+            await db.commit()
+
+        await retry_locked_transaction(_finalize, db, "finalize document ingest")
     except (ValueError, UnicodeError) as error:
         await db.rollback()
         target.unlink(missing_ok=True)
@@ -538,7 +553,18 @@ async def reindex_scope_document(
         raise HTTPException(status_code=404, detail="Document file is missing")
     try:
         document = await ingest_document(db, source, scope_root, document.source_path, agent_id)
-        await db.commit()
+        doc_id = document.id
+        semantic_state = document.semantic_state
+
+        async def _finalize() -> None:
+            # Persist only the flushed semantic_state — capture happened
+            # before the op so a rollback can't reload a stale value.
+            row = await db.get(Document, doc_id, populate_existing=True)
+            if row is not None:
+                row.semantic_state = semantic_state
+            await db.commit()
+
+        await retry_locked_transaction(_finalize, db, "finalize document reindex")
     except (ValueError, UnicodeError) as error:
         await db.rollback()
         raise HTTPException(status_code=400, detail="Document could not be indexed") from error
@@ -587,11 +613,21 @@ async def upload_scope(
     await _stream_upload(file, target)
     try:
         document = await ingest_document(db, target, vault_root_resolved, filename, agent_id)
-        if document.storage_path == storage_name:
-            document.display_name = filename
-        else:
+        doc_id = document.id
+        semantic_state = document.semantic_state
+        keep_name = document.storage_path == storage_name
+
+        async def _finalize() -> None:
+            row = await db.get(Document, doc_id, populate_existing=True)
+            if row is not None:
+                if keep_name:
+                    row.display_name = filename
+                row.semantic_state = semantic_state
+            await db.commit()
+
+        await retry_locked_transaction(_finalize, db, "finalize scoped document ingest")
+        if not keep_name:
             target.unlink(missing_ok=True)
-        await db.commit()
     except (ValueError, UnicodeError) as error:
         await db.rollback()
         target.unlink(missing_ok=True)
@@ -618,8 +654,14 @@ async def remove_scope(
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found")
     _remove_document_file(document)
-    await delete_document(db, document_id)
-    await db.commit()
+
+    async def _delete() -> None:
+        # delete_document re-runs its chunk/FTS/document deletes by id —
+        # idempotent inside the retry. The Vault file was already removed.
+        await delete_document(db, document_id)
+        await db.commit()
+
+    await retry_locked_transaction(_delete, db, "delete scoped document")
 
 
 @router.post("/from-workspace/{agent_id}")
@@ -647,8 +689,17 @@ async def ingest_workspace_file(
     await asyncio.to_thread(shutil.copyfile, source, target)
     try:
         document = await ingest_document(db, target, vault_root, request.path)
-        document.display_name = source.name
-        await db.commit()
+        doc_id = document.id
+        semantic_state = document.semantic_state
+
+        async def _finalize() -> None:
+            row = await db.get(Document, doc_id, populate_existing=True)
+            if row is not None:
+                row.display_name = source.name
+                row.semantic_state = semantic_state
+            await db.commit()
+
+        await retry_locked_transaction(_finalize, db, "finalize workspace ingest")
     except (ValueError, UnicodeError) as error:
         await db.rollback()
         target.unlink(missing_ok=True)
@@ -688,8 +739,12 @@ async def remove(
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found")
     _remove_document_file(document)
-    await delete_document(db, document_id)
-    await db.commit()
+
+    async def _delete() -> None:
+        await delete_document(db, document_id)
+        await db.commit()
+
+    await retry_locked_transaction(_delete, db, "delete document")
 
 
 # ---------------------------------------------------------------------------
@@ -835,24 +890,29 @@ async def put_embedding_resource(
     provider = await db.scalar(select(Provider).where(Provider.id == request.provider_id))
     if provider is None:
         raise HTTPException(status_code=404, detail="Provider not found")
-
-    resource = await db.scalar(
-        select(EmbeddingResource).order_by(EmbeddingResource.created_at).limit(1)
-    )
-    if resource is None:
-        resource = EmbeddingResource(provider_id=request.provider_id, model_name="")
-        db.add(resource)
-    resource.provider_id = request.provider_id
-    resource.model_name = request.model_name
-    resource.status = "unvalidated"
-    resource.dimensions = None
-    resource.last_error = None
-
     remote = not provider_is_local(provider)
-    if remote and request.egress_allowed and not resource.egress_allowed:
-        _audit(db, operator, "knowledge.embedding_egress_enabled", resource.provider_id)
-    resource.egress_allowed = request.egress_allowed or not remote
-    await db.commit()
+
+    async def _save() -> EmbeddingResource:
+        # Re-read inside the retry — a lock rollback expires ORM state and
+        # discards the staged resource write + audit row.
+        row = await db.scalar(
+            select(EmbeddingResource).order_by(EmbeddingResource.created_at).limit(1)
+        )
+        if row is None:
+            row = EmbeddingResource(provider_id=request.provider_id, model_name="")
+            db.add(row)
+        row.provider_id = request.provider_id
+        row.model_name = request.model_name
+        row.status = "unvalidated"
+        row.dimensions = None
+        row.last_error = None
+        if remote and request.egress_allowed and not row.egress_allowed:
+            _audit(db, operator, "knowledge.embedding_egress_enabled", row.provider_id)
+        row.egress_allowed = request.egress_allowed or not remote
+        await db.commit()
+        return row
+
+    resource = await retry_locked_transaction(_save, db, "put embedding resource")
     return _resource_response(resource, provider)
 
 
@@ -876,15 +936,27 @@ async def validate_embedding_resource(
             status_code=403,
             detail="Remote embedding requires egress_allowed — vault text would leave this machine",
         )
+    resource_id = resource.id
     try:
-        resource.dimensions = await probe_dimensions(db, resource)
-        resource.status = "ready"
-        resource.last_error = None
-        resource.last_validated_at = datetime.now(UTC)
+        dimensions = await probe_dimensions(db, resource)
+        outcome = ("ready", dimensions, None, datetime.now(UTC))
     except EmbeddingUnavailable as error:
-        resource.status = "error"
-        resource.last_error = str(error)
-    await db.commit()
+        outcome = ("error", None, str(error), None)
+
+    async def _save() -> None:
+        # The provider probe already returned — this op is DB-only. Capture
+        # happened outside so a lock rollback can't lose the probe result.
+        row = await db.get(EmbeddingResource, resource_id, populate_existing=True)
+        if row is not None:
+            status, dims, err, validated_at = outcome
+            row.dimensions = dims
+            row.status = status
+            row.last_error = err
+            if validated_at is not None:
+                row.last_validated_at = validated_at
+        await db.commit()
+
+    await retry_locked_transaction(_save, db, "validate embedding resource")
     response = _resource_response(resource, provider)
     if resource.status == "ready":
         profile = await get_active_profile(db)
@@ -907,8 +979,14 @@ async def rebuild(
         generation = await rebuild_index(db)
     except RebuildInProgress:
         raise HTTPException(status_code=409, detail="An index rebuild is already running")
-    _audit(db, operator, "knowledge.index_rebuild", generation.id)
-    await db.commit()
+
+    async def _audit_commit() -> None:
+        # rebuild_index committed its own generations internally — this op
+        # persists only the audit row.
+        _audit(db, operator, "knowledge.index_rebuild", generation.id)
+        await db.commit()
+
+    await retry_locked_transaction(_audit_commit, db, "index rebuild audit")
     spend_map = await _generation_spend_map(db)
     return _generation_response(generation, spend_map.get(generation.id))
 
@@ -921,6 +999,10 @@ async def repair(
     """Targeted sweep: embed only the chunks missing vectors in the active
     generation. Rebuild is for wrong indexes; repair is for incomplete ones."""
     report = await repair_index(db)
+    # Bare commit — repair_index leaves flushed-but-uncommitted embed tail
+    # rows + semantic-state updates that can't be replayed inside a retry
+    # (re-running would re-issue paid embedding calls). Same rationale as
+    # the embed commits in indexing.py.
     _audit(db, operator, "knowledge.index_repair", "active")
     await db.commit()
     return report
@@ -954,6 +1036,11 @@ async def activate(
         raise HTTPException(status_code=409, detail="An index rebuild is still running")
     except ValueError:
         raise HTTPException(status_code=404, detail="Generation not found")
+
+    # Bare commit — activate_generation leaves flushed-but-uncommitted embed
+    # tail rows, stats_json and the _activate flip that can't be replayed
+    # inside a retry (re-running would re-issue paid embedding calls). Same
+    # rationale as the embed commits in indexing.py.
     _audit(db, operator, "knowledge.generation_activated", generation.id)
     await db.commit()
     spend_map = await _generation_spend_map(db)
@@ -973,9 +1060,17 @@ async def remove_generation(
     db: AsyncSession = Depends(get_db),
 ) -> None:
     """Delete a superseded/failed generation and its vectors."""
-    if not await delete_generation(db, generation_id):
+
+    async def _delete() -> bool:
+        # delete_generation re-runs its embedding-row delete + generation
+        # delete by id — idempotent inside the retry.
+        deleted = await delete_generation(db, generation_id)
+        await db.commit()
+        return deleted
+
+    deleted = await retry_locked_transaction(_delete, db, "delete index generation")
+    if not deleted:
         raise HTTPException(status_code=404, detail="Generation not found or still active")
-    await db.commit()
 
 
 @router.get("/retrieval-profile")
@@ -999,14 +1094,21 @@ async def put_profile(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Update retrieval tuning — bumps revision; generations snapshot it."""
-    profile = await get_active_profile(db)
     config = request.model_dump()
     if config["child_overlap"] >= config["child_tokens"]:
         raise HTTPException(
             status_code=400, detail="child_overlap must be smaller than child_tokens"
         )
-    profile.config_json = json.dumps(config)
-    profile.revision += 1
-    _audit(db, operator, "knowledge.retrieval_profile_updated", profile.id)
-    await db.commit()
+
+    async def _save() -> RetrievalProfile:
+        # Re-fetch inside the retry — a lock rollback expires ORM state and
+        # discards the revision bump + audit row.
+        row = await get_active_profile(db)
+        row.config_json = json.dumps(config)
+        row.revision += 1
+        _audit(db, operator, "knowledge.retrieval_profile_updated", row.id)
+        await db.commit()
+        return row
+
+    profile = await retry_locked_transaction(_save, db, "update retrieval profile")
     return {"id": profile.id, "revision": profile.revision, "config": config}

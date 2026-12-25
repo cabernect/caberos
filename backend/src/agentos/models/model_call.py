@@ -43,6 +43,11 @@ class ModelCall(Base, IdMixin):
     # receipts. Conversation deletion still explicitly removes these rows.
     # The index retains efficient run lookups without FK enforcement.
     run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # The run whose budget envelope this call counts against. NULL means
+    # "use run_id" — only calls attributed to a different run for tracing
+    # (e.g. a compaction summary on its own Run row) set this to the parent
+    # run so effective run spend stays single-sourced in the ledger.
+    budget_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # Session scope for calls not owned by a single run (session-close
     # summary/extraction). Lets traces and filters group by conversation.
     session_id: Mapped[str | None] = mapped_column(String(36), nullable=True)

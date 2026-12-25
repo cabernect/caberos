@@ -317,6 +317,7 @@ async def generate_summary(
     model_name: str | None = None,
     agent_id: str | None = None,
     run_id: str | None = None,
+    budget_run_id: str | None = None,
     session_id: str | None = None,
     source_ids: list[str] | None = None,
 ) -> str:
@@ -455,6 +456,7 @@ async def generate_summary(
                 error=error,
                 latency_ms=int((time.monotonic() - started) * 1000),
                 capture_ref=cap_ref or getattr(error, "capture_ref", None),
+                budget_run_id=budget_run_id,
             )
 
 
@@ -470,6 +472,7 @@ async def _record_summary_call(
     error: Exception | None = None,
     latency_ms: int = 0,
     capture_ref: Any = None,
+    budget_run_id: str | None = None,
 ) -> None:
     """Ledger the summary aux call — one row per provider request, even
     with no rate snapshot (genuine reported amounts still count)."""
@@ -504,6 +507,7 @@ async def _record_summary_call(
             model_name=model_name,
             model_str=model_str,
             agent_id=agent_id,
+            budget_run_id=budget_run_id,
             response=response,
             error=error,
             latency_ms=latency_ms,
@@ -675,6 +679,7 @@ async def compact_context(
     protected_tail_start: int | None = None,
     run_id: str | None = None,
     run_id_resolver: Callable[[], Awaitable[str | None]] | None = None,
+    budget_run_id: str | None = None,
     session_id: str | None = None,
 ) -> CompactionResult:
     """Run the 4-phase compaction pipeline.
@@ -854,6 +859,7 @@ async def compact_context(
             model_name=(model_cfg.name if model_cfg else None),
             agent_id=agent_config.id,
             run_id=resolved_run_id,
+            budget_run_id=budget_run_id,
             session_id=session_id,
             source_ids=sorted({sid for group in (source_ids or []) for sid in (group or [])}),
         )

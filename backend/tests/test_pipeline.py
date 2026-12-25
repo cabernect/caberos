@@ -1,6 +1,7 @@
 """Test the pipeline end-to-end with a scripted model."""
 
 import asyncio
+import json
 import uuid
 
 import pytest
@@ -432,3 +433,165 @@ async def test_title_generation_fires_once_per_session(db, tmp_path, monkeypatch
         (await db.execute(select(ModelCall).where(ModelCall.kind == "title"))).scalars().all()
     )
     assert len(title_rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_channel_provenance_persists_and_legacy_session_backfills(db):
+    """D03 metadata rides run/session provenance while legacy Telegram
+    channel+chat routing still finds rows written before the columns existed."""
+    await create_agent(
+        db,
+        AgentConfig(
+            id="prov-agent",
+            name="Provenance Agent",
+            model=ModelConfig(provider_id="test", name="scripted"),
+        ),
+    )
+
+    async def run_once(text, message_id, **metadata):
+        model = ScriptedModel([ScriptedResponse(content="ok")])
+        pipeline = Pipeline(db=db, harness=Harness(model=model))
+        return await pipeline.handle_inbound(
+            InboundMessage(
+                channel="telegram",
+                bot_id="prov-agent",
+                external_user_id="chat-42",
+                text=text,
+                message_id=message_id,
+                **metadata,
+            ),
+            trigger="user_message",
+            is_test=True,
+        )
+
+    first = await run_once("legacy", str(uuid.uuid4()))
+    reply_address = {"chat_id": "chat-42", "thread_id": "topic-7", "reply_to_message_id": "m2"}
+    second = await run_once(
+        "threaded",
+        str(uuid.uuid4()),
+        channel_config_id="cfg-1",
+        actor_id="user-99",
+        event_id="evt-99",
+        conversation_key="telegram:cfg-1:chat-42",
+        reply_address=reply_address,
+    )
+
+    assert second.session_id == first.session_id
+    assert second.channel_config_id == "cfg-1"
+    assert second.actor_id == "user-99"
+    assert second.event_id == "evt-99"
+    assert second.conversation_key == "telegram:cfg-1:chat-42"
+    assert json.loads(second.reply_address) == reply_address
+
+    from agentos.models.session import Session
+
+    session = await db.get(Session, first.session_id)
+    assert session.channel_config_id == "cfg-1"
+    assert session.conversation_key == "telegram:cfg-1:chat-42"
+    assert json.loads(session.reply_address) == reply_address
+
+
+@pytest.mark.asyncio
+async def test_keyed_thread_conversations_do_not_merge_on_thread_native_channels(db):
+    """A non-legacy platform's distinct conversation keys must create distinct
+    sessions even when the legacy external user/chat identifier is shared."""
+    await create_agent(
+        db,
+        AgentConfig(
+            id="thread-agent",
+            name="Thread Agent",
+            model=ModelConfig(provider_id="test", name="scripted"),
+        ),
+    )
+
+    async def run_thread(thread: str):
+        model = ScriptedModel([ScriptedResponse(content="ok")])
+        pipeline = Pipeline(db=db, harness=Harness(model=model))
+        return await pipeline.handle_inbound(
+            InboundMessage(
+                channel="slack",
+                bot_id="thread-agent",
+                external_user_id="channel-1",
+                text=f"hello {thread}",
+                message_id=f"m-{thread}",
+                channel_config_id="cfg-slack",
+                actor_id="user-1",
+                event_id=f"evt-{thread}",
+                conversation_key=f"slack:cfg-slack:channel-1:{thread}",
+                reply_address={
+                    "chat_id": "channel-1",
+                    "thread_id": thread,
+                    "reply_to_message_id": thread,
+                },
+            ),
+            trigger="user_message",
+            is_test=True,
+        )
+
+    first = await run_thread("thread-1")
+    second = await run_thread("thread-2")
+
+    assert first.session_id != second.session_id
+    assert first.conversation_key.endswith("thread-1")
+    assert second.conversation_key.endswith("thread-2")
+
+
+@pytest.mark.asyncio
+async def test_admission_retries_once_on_database_lock(db, workspace, monkeypatch):
+    """A transient 'database is locked' during run/message persistence must
+    retry the whole idempotent admit section instead of failing the run —
+    and run_started must emit exactly once (never for a rolled-back id)."""
+    import sqlite3 as _sqlite3
+
+    from sqlalchemy.exc import OperationalError
+
+    config = AgentConfig(
+        id="lock-retry-agent",
+        name="Lock Retry",
+        model=ModelConfig(provider_id="test", name="scripted"),
+    )
+    await create_agent(db, config)
+
+    fired = {"hit": False}
+    real_flush = db.flush
+
+    async def flaky_flush(*args, **kwargs):
+        # Fire once, on the flush that first carries a pending Run row —
+        # the observed production failure point.
+        if not fired["hit"] and any(isinstance(obj, Run) for obj in db.new):
+            fired["hit"] = True
+            raise OperationalError(
+                "INSERT INTO runs", {}, _sqlite3.OperationalError("database is locked")
+            )
+        return await real_flush(*args, **kwargs)
+
+    monkeypatch.setattr(db, "flush", flaky_flush)
+
+    events: list[str] = []
+
+    async def emitter(event_type: str, payload: dict) -> None:
+        events.append(event_type)
+
+    pipeline = Pipeline(
+        db=db, harness=Harness(model=ScriptedModel([ScriptedResponse(content="ok")]))
+    )
+    run = await pipeline.handle_inbound(
+        InboundMessage(
+            channel="test",
+            bot_id="lock-retry-agent",
+            external_user_id="user-1",
+            text="hello",
+            message_id=str(uuid.uuid4()),
+        ),
+        trigger="user_message",
+        is_test=True,
+        event_emitter=emitter,
+    )
+
+    assert fired["hit"] is True
+    assert run.status == "completed"
+    # Exactly one durable run + one run_started — the retried attempt's
+    # rolled-back run id was never emitted.
+    runs = list((await db.scalars(select(Run).where(Run.message_id == run.message_id))).all())
+    assert len(runs) == 1
+    assert events.count("run_started") == 1

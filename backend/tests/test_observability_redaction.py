@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from agentos.redaction import bound_payload, project_args, project_result
+from agentos.redaction import bound_payload, project_args, project_result, sanitize_url
 
 CANARY = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ"
 
@@ -48,3 +48,17 @@ def test_malformed_terminal_result_is_not_raw_output(capability):
     projected, redacted, _ = project_result(capability, "private console contents")
     assert projected is None
     assert redacted
+
+
+def test_channel_token_shapes_are_redacted_from_urls_before_projection():
+    telegram = "123456:abcdefghijklmnopqrstuvwxyz123456789"
+    slack_bot = "xoxb-123456789012-abcdefghijkl"
+    slack_app = "xapp-1-A123456789-abcdefghijkl"
+
+    url = sanitize_url(f"https://api.telegram.org/bot{telegram}/sendMessage?x=1")
+    assert url == "https://api.telegram.org/bot[REDACTED]/sendMessage"
+
+    projected, redacted, _ = bound_payload({"error": f"{slack_bot} {slack_app}"})
+    assert redacted
+    assert slack_bot not in json.dumps(projected)
+    assert slack_app not in json.dumps(projected)

@@ -7,9 +7,11 @@ import { downloadAndInstallUpdate, refreshUpdates, resetUpdater, useUpdater } fr
 const mocks = vi.hoisted(() => ({
   check: vi.fn(),
   notify: vi.fn(async () => {}),
+  invoke: vi.fn(async () => {}),
 }));
 vi.mock("@tauri-apps/plugin-updater", () => ({ check: mocks.check }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.2.3" }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
 vi.mock("@/lib/api", () => ({ api: { emitNotification: mocks.notify } }));
 
 function Status() {
@@ -31,7 +33,8 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   mocks.check.mockReset().mockResolvedValue(null);
-  resetUpdater();
+  mocks.invoke.mockClear();
+  resetUpdater(true);
 });
 
 afterEach(() => {
@@ -111,6 +114,7 @@ describe("update polling", () => {
     let install!: Promise<void>;
     await act(async () => { install = downloadAndInstallUpdate(); });
     expect(screen.getByText("downloading")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toBeInTheDocument();
     const checks = mocks.check.mock.calls.length;
     await act(() => vi.advanceTimersByTimeAsync(60 * 60 * 1000));
     await act(async () => { await refreshUpdates(); resetUpdater(); });
@@ -124,5 +128,91 @@ describe("update polling", () => {
     expect(screen.getByText("ready")).toBeInTheDocument();
     await act(() => vi.advanceTimersByTimeAsync(60 * 60 * 1000));
     expect(mocks.check).toHaveBeenCalledTimes(checks);
+  });
+
+  it("offers retry after a failed download, then reaches ready without auto-restart", async () => {
+    const update = available();
+    update.downloadAndInstall.mockRejectedValueOnce(new Error("network lost"));
+    mocks.check.mockResolvedValue(update);
+    render(<UpdateChecker />);
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Update now" }));
+    });
+    await act(async () => {});
+    expect(screen.getByText(/network lost/)).toBeInTheDocument();
+    const retry = screen.getByRole("button", { name: "Try again" });
+
+    await act(async () => {
+      fireEvent.click(retry);
+    });
+    await act(async () => {});
+    expect(screen.getByText("Update installed")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Restart now/ })).toBeInTheDocument();
+    // Ready state is explicit-restart only — nothing relaunches on its own.
+    expect(mocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it("dismisses an error prompt for the same version but not a newer one", async () => {
+    const update = available();
+    update.downloadAndInstall.mockRejectedValue(new Error("network lost"));
+    mocks.check.mockResolvedValue(update);
+    render(<UpdateChecker />);
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Update now" }));
+    });
+    await act(async () => {});
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss update prompt" }));
+    });
+    expect(screen.queryByText("New update available")).not.toBeInTheDocument();
+
+    mocks.check.mockResolvedValue(available("0.2.5"));
+    await act(() => vi.advanceTimersByTimeAsync(60 * 60 * 1000));
+    await act(async () => {});
+    expect(screen.getByText(/v0\.2\.5 is ready/)).toBeInTheDocument();
+  });
+
+  it("keeps a download failure visible after the availability prompt was dismissed", async () => {
+    const update = available();
+    update.downloadAndInstall.mockRejectedValue(new Error("network lost"));
+    mocks.check.mockResolvedValue(update);
+    render(<UpdateChecker />);
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    fireEvent.click(screen.getByRole("button", { name: "Later" }));
+    expect(screen.queryByText("New update available")).not.toBeInTheDocument();
+
+    // The download can still be started (e.g. from Settings → About) —
+    // D07 requires the failure to surface even though availability was
+    // dismissed.
+    await act(async () => {
+      await expect(downloadAndInstallUpdate()).rejects.toThrow("network lost");
+    });
+    expect(screen.getByText(/network lost/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+  });
+
+  it("retains the ready state across remounts", async () => {
+    const update = available();
+    mocks.check.mockResolvedValue(update);
+    const first = render(<UpdateChecker />);
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Update now" }));
+    });
+    await act(async () => {});
+    expect(screen.getByText("Update installed")).toBeInTheDocument();
+
+    first.unmount();
+    render(<UpdateChecker />);
+    await act(async () => {});
+    expect(screen.getByText("Update installed")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Restart now/ })).toBeInTheDocument();
+    await act(() => vi.advanceTimersByTimeAsync(60 * 60 * 1000));
+    expect(mocks.invoke).not.toHaveBeenCalled();
   });
 });

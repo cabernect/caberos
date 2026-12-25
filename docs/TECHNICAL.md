@@ -68,7 +68,7 @@ All entry points converge on `run_agent()` → `Pipeline.handle_inbound()` → `
 | `artifacts/` | Format handlers — docx/xlsx/pptx spec→bytes, pdf build+inspect |
 | `browser/` | Managed Chrome-for-Testing runtime, CDP session control, profiles, domain leash |
 | `mcp/` | `client.py` (stdio/HTTP), `registry.py`, `credentials.py`, `oauth.py` |
-| `channels/` | `base.py` (Channel ABC), `registry.py`, `decisions.py` (text HITL), `media.py` (size limits), telegram/discord/zalo_oa/zalo_bot; `channel_outbound.py` (durable file snapshots + receipts) |
+| `channels/` | `base.py` (Channel ABC), `registry.py`, `admission.py` (durable bounded ingress/FIFO/recovery), `decisions.py` (text HITL), `media.py` (size limits), telegram/discord/slack/zalo_oa/zalo_bot; `channel_outbound.py` (durable file snapshots + receipts) |
 | `sandbox/` | `seatbelt.py` (macOS), `bwrap.py` (Linux), `docker.py`, MXC (Windows), `workspace.py` (`resolve_within`) |
 | `terminal/` | Background sessions, ownership and cleanup; `resolution.py` (local backend binding), `transport.py` (`SpawnedProcess`, `TerminalTransport`, `LocalTransport`) |
 | `models/` | SQLAlchemy tables — see §4 |
@@ -128,24 +128,195 @@ membership and storage limits. Ordinary workspace files require explicit
 publication. Missing/corrupt retained bytes return 410, not a live substitute.
 Include `room-files/` and `room-avatars/`, as well as the DB, in backups.
 
+### Durable channel admission and recovery (v0.2.10)
+
+`channels/admission.py` is the supported-work ingress seam for Telegram,
+Zalo Bot and generic webhook adapters. Adapters first resolve deterministic
+`chatid`/decision/notice-only cases; ordinary work is committed as a bounded
+`ChannelAdmission` before media download, run start or webhook ACK. The dedup
+key is `platform:channel_config_id:event_identity`; a conflict is an ACKable
+duplicate, not another run. Payloads contain bounded redacted text plus remote
+attachment metadata only — never media bytes.
+
+Admission caps are enforced in one process-local critical section so concurrent
+poll/webhook arrivals cannot both observe free capacity and exceed it together:
+100 nonterminal messages per conversation and 1000 nonterminal admissions
+globally. `run_linked` and `delivering` rows count toward both caps, so linking
+a run does not free worker capacity while that worker is still active. An
+existing dedup key is acknowledged as a duplicate before either cap is applied;
+the uniqueness constraint still closes same-instant races. Overload is raised
+before ACK/work, produces the adapter-visible refusal path and writes a
+per-channel hourly deduplicated operator notification. Terminal tombstones are
+kept for 72 hours for platform retries and pruned at startup plus at most once
+per hour while new traffic continues; unresolved nonterminal rows are never
+pruned.
+
+One drain lane per `conversation_key` claims accepted rows in acceptance order
+with a 300-second owner lease, revalidates the admission's exact owning
+`ChannelConfig`, enabled state, registry ownership and current platform-verified
+chat access, then materializes media inside the lane, starts the run, and commits
+`run_linked` with the same owner before awaiting that run. A deleted or
+replaced connection never inherits old queued work because the recorded
+`channel_config_id` must still match the live config and registry object. After
+a completed run, the lane commits a `delivering` transition and revalidates the
+same current config/access immediately before any reply/file dispatch. That
+extra state is the
+crash-line: `run_linked` proves dispatch had not begun; `delivering` means it
+may have begun. The in-process owner task renews an expired pre-link lease
+while it is demonstrably alive; a minute maintenance pass performs that check
+even while the lane is busy. If the owner is dead or absent, expired pre-link
+work returns to `accepted` and an exact pre-link run match is adopted instead
+of duplicated. A cancelled loser cannot settle the recovering owner's row. A
+non-`completed` linked run makes the admission `failed` rather than silently
+counting "nothing to deliver" as success. Selected-file snapshot failures and
+failed/uncertain file parts count toward the admission outcome even when the
+text part was accepted or no deliverable payload remains. Definitive delivery
+rejection is `failed`; transport/receipt ambiguity is `uncertain`. Neither state
+is retried automatically. Terminal failed/uncertain admissions emit redacted operator
+notifications, normally in the same commit as the terminal admission state;
+notification failure never rolls the state back into a retry.
+
+Startup recovery runs before ingress resumes: `processing` rows become
+`accepted`; dead-lease `run_linked` rows remain resumable because dispatch had
+not begun; and `delivering` rows become `uncertain` because the platform may
+already have accepted some or all of the reply. `adopt_orphaned_links()` then
+exact-matches an accepted row's `(event_id, conversation_key, agent_id)` to a
+durable run created in the tiny pre-link crash window. That row stays
+`accepted` with the run id populated; because the drain cannot reach delivery
+before the link commit, the resumed lane may finish that exact run without
+replaying it or risking a duplicate resend. `resume_accepted_lanes()` restarts
+lanes for accepted and not-yet-delivering linked rows after channels load,
+preserving acceptance order across old linked results and newer queued work.
+This is a local durability/order boundary, not exactly-once external delivery:
+events the platform never delivered are outside the replay guarantee.
+
+### Discord Gateway (v0.2.10/W3)
+
+Discord normal-message ingress is Gateway-only. The adapter discovers
+`/gateway/bot`, connects with the minimum guild-message/direct-message/
+message-content intents, tracks sequence numbers, heartbeats/ACKs, READY and
+resume state, resumes after server reconnects where possible, clears invalid
+non-resumable sessions, and treats revoked tokens/sharding/intent close codes
+as actionable fatal lifecycle errors. Discord exempts app-authored messages,
+DMs with the app, app mentions and some replies from Message Content intent;
+CaberOS still requests the intent because ordinary guild-channel text is in
+scope. Backoff is capped and jittered; Discord 429 responses receive at most
+one explicit `Retry-After`-bounded retry because the request was definitely
+rejected. Legacy webhook/interactions configs are
+not silently reported connected: they show an unsupported migration error,
+and the generic webhook endpoint rejects Discord before body parsing or
+message handling. Client-initiated Gateway reconnects close with Discord's
+resumable 4000 code; intentional shutdown and non-resumable invalid sessions
+keep normal closure. Admission authority is rechecked after any awaited
+platform thread-parent verification before queued work or delivery continues.
+Decision resolution and pending-decision prompts use the same fresh
+config/registry snapshot discipline: they reload current ownership, enabled
+state and access after platform verification and again before resolving or
+sending.
+
+Real `op=0/t=MESSAGE_CREATE` dispatches are the supported input shape. The
+adapter drops own/bot/webhook-authored messages, non-default/non-user-reply
+message types, edits/deletes and other events before access checks. Restricted
+thread access is fail-closed and uses the immutable parent returned by
+`GET /channels/{thread_id}`; a claimed parent in event data is never trusted.
+That same verifier is used at ingress, decision resolution and admission
+revalidation before deferred CDN download or dispatch. Discord conversation
+identity remains platform + connection + guild/DM scope + actual channel or
+thread id, so threads are isolated without moving legacy Telegram/Zalo keys.
+Outbound text/file payloads suppress all mention parsing, preserve the source
+message reference on the first part and post files to the actual thread/channel
+destination. HTTP 4xx send failures are definitive failed parts; network or
+ambiguous transport failures remain uncertain.
+
+### Slack Socket Mode (v0.2.10/W4)
+
+Slack normal-message ingress is Socket Mode only — no public callback URL.
+The adapter holds two credentials: the bot token (`xoxb-…`) for the Web API
+and the app-level token (`xapp-…`, `connections:write`) for socket
+management; both are Fernet-encrypted in `ChannelConfig` and redacted
+everywhere. `handshake()` verifies identity through `auth.test` and the
+listener owner key is `team_id:bot_id`, so two configs on the same
+workspace+app install collide instead of double-consuming events.
+
+Each connection calls `apps.connections.open` for a fresh single-use WSS
+URL (never logged), expects Slack's `hello` frame, and treats `disconnect`
+frames and socket close/errors as reconnect signals with capped jittered
+backoff. `apps.connections.open` auth-class failures (`invalid_auth`,
+`token_revoked`, `account_inactive`, `not_allowed_token_type`,
+`missing_scope`, HTTP 401/403) are fatal lifecycle errors; everything else
+reconnects. Inbound envelopes flow through a bounded queue (1,000) into a
+single serialized ingress worker: normalization, decision interception,
+allow-list verification and `admit_and_drain` all complete **before** the
+`{"envelope_id": …}` ACK is sent — Slack retries unacked envelopes and
+admission dedup makes the retry safe, while a processing exception leaves
+the envelope unacked rather than silently dropping it. Unsupported envelope
+types (`interactive`, `slash_commands`, unknown) are ACKed without work.
+
+Supported events: `app_mention` in channels/DMs and `message` events for
+one-to-one DMs (`message.im`) plus replies inside already-admitted channel
+threads (`message.channels`/`message.groups` with a matching
+`(channel, thread_ts)` pair remembered from an admitted mention, bounded
+FIFO 1,024). A root mention opens a thread-scoped conversation —
+`conversation_key` gains the thread id and `reply_address.thread_id` carries
+the Slack `thread_ts`; a second root mention stays isolated. DM conversations
+stay channel-scoped while `thread_id` still routes replies into DM threads.
+Group DMs (`mpim`), Slack Connect, bot/edit/delete/system subtypes and the
+bot's own messages drop before access checks; the app's own `<@UID>` mention
+is stripped from inbound text. Slack has no verified-parent lookup need —
+thread replies carry the channel id, so the base exact-match allow-list
+check covers them.
+
+Deferred media: `files[]` entries stage as `Attachment.remote` refs (hosted
+mode only; external/snippet/post modes produce a visible skip notice).
+`materialize_attachments` downloads bounded bytes from `*.slack.com` hosts
+with the bot token, re-verifying every redirect hop so Authorization never
+reaches a foreign host. Outbound text goes through `chat.postMessage` with
+`thread_ts` on every chunk; Markdown converts to mrkdwn (escape `& < >`,
+`**bold**`→`*bold*`, `[t](u)`→`<u|t>`, ATX headers→bold). Files use the
+external-upload flow — `files.getUploadURLExternal` → raw byte POST to the
+presigned Slack URL → `files.completeUploadExternal` with `channel_id` +
+`thread_ts` (+ `initial_comment` caption) — never the retired `files.upload`.
+Receipts track `slack_file_id` per part; definitive Slack rejections are
+`failed`, transport ambiguity at the completion stage is `uncertain`.
+
 ### Channel decision replies (v0.2.8)
 
 `channels/decisions.py` intercepts inbound text on every adapter path
-(Telegram/Zalo-Bot poll loops, `api/channels.py` webhook receiver) before
+(Telegram/Zalo-Bot poll loops, `api/channels.py` webhook receiver,
+Discord Gateway and Slack Socket Mode envelope processing) before
 model dispatch: `approve|reject|answer <ref>` commands resolve pending
 `ApprovalRequest`/`ElicitationRequest` rows through the same
 `resolve_approval`/`resolve_elicitation` pending-only updates, waiter
 registries and `retry_locked_transaction` as the dashboard API — first valid
 response wins across surfaces. Authority follows the channel's inbound
-access policy (`chat_may_decide` mirrors `chat_allowed`): an open channel
-decides for anyone who can message the bot, a restricted channel only for
-allow-listed chats. Channel approvals pass `remember=False` so they cannot
+access policy: an open channel decides for anyone who can message the bot,
+a restricted channel only for allow-listed chats or platform-verified covered
+threads. Channel approvals pass `remember=False` so they cannot
 mint session grants. Refs are the first 8 chars of the request id.
 `maybe_reply_chat_id` answers `chatid`/`myid` before the allow-list check —
 it only echoes the sender's own ID, so unlisted chats can self-discover the
 ID to paste into settings. `notify_pending_decision` mirrors a pending
 prompt into the run's channel chat when that session's chat may decide;
 delivery failures are logged, never raised.
+
+v0.2.10/W2.6 scopes deterministic decisions to the owning conversation.
+Production adapters pass the normalized `conversation_key` and reply address
+into the resolver; a keyed run must match that key exactly, and thread IDs
+are exact whenever either side carries one, so a root/cross-thread message
+cannot resolve a thread prompt. Direct legacy service callers that omit all
+scope metadata retain the old agent-wide reference behavior; scoped calls may
+fall back only to the legacy same-platform/same-chat route for pre-D03 rows,
+including when only reply-address metadata is present.
+The resolver reloads the current channel row at execution time and rejects
+disabled or no-longer-allowed chats rather than trusting stale admission
+state; after any awaited platform thread lookup it takes a fresh config +
+registry snapshot before resolving, and `notify_pending_decision` repeats that
+check before sending the prompt. When the adapter supplies a verified
+`actor_id`, decision audit fields
+record that platform actor; older paths retain the chat fallback. Creating a
+new Discord or Slack channel requires the `allowed_chat_ids` field to be
+explicitly present (`null` = open, list = restricted) so group decision
+authority is a deliberate setup choice.
 
 ## 4. Data model (`models/`)
 
@@ -164,13 +335,13 @@ Tables, grouped:
   (retained bytes and provenance), `RoomMessageFile` (timeline/assignment links)
 - **Tool configuration and speech:** `ToolBinding`, `SpeechAudioCache`; dedicated search/speech services reuse encrypted `Provider` storage
 - **Scheduling:** `Schedule`, `ScheduleRevision`, `ScheduleOccurrence` (`retry_of` chains, `next_fire_at` truth)
-- **Comms/ops:** `ChannelConfig`, `Notification` (dedupe key type+entity+unread), `Operator`/`OperatorSession`, `BrowserProfile`, `WebSource` (references), `Contact`
+- **Comms/ops:** `ChannelConfig`, `ChannelAdmission` (dedupe/state/lease/payload tombstone), `ChannelOutboundFile`, `Notification` (deterministic event-id dedupe), `Operator`/`OperatorSession`, `BrowserProfile`, `WebSource` (references), `Contact`
 
 ## 5. API surface
 
 Routers under `/api` (route counts in `api/*.py`):
 
-`auth` · `providers` (CRUD, model discovery, 1-token validation) · `agents` · `agent_files` (MEMORY.md, workspace, memory mgmt, previews) · `chat` (message, SSE events, run control) · `approvals` · `elicitation` · `knowledge` (documents, sources, index generations, embed spend) · `skills` (scoped views, effective, validate, publish/promote, drafts, import) · `scheduler` (heartbeat facade — legacy shape) · `schedules` (CRUD, pause/resume, run-now, occurrences) · `mcp` (servers, credentials, OAuth, catalog, bindings) · `notifications` · `channels` (CRUD, webhooks, test) · `observability` (runs, timeline, audit, spend, health) · `settings` · `data` (lifecycle/backup) · `browser` (profiles/settings) · `dependencies` (optional tools/runtimes)
+`auth` · `providers` (CRUD, model discovery, 1-token validation) · `agents` · `agent_files` (MEMORY.md, workspace, memory mgmt, previews) · `chat` (message, SSE events, run control) · `approvals` · `elicitation` · `knowledge` (documents, sources, index generations, embed spend) · `skills` (scoped views, effective, validate, publish/promote, drafts, import) · `scheduler` (heartbeat facade — legacy shape) · `schedules` (CRUD, pause/resume, run-now, occurrences) · `mcp` (servers, credentials, OAuth, catalog, bindings) · `notifications` · `channels` (CRUD, webhooks, test, `GET /api/channels/stream` lifecycle SSE) · `observability` (runs, timeline, audit, spend, health) · `settings` · `data` (lifecycle/backup) · `browser` (profiles/settings) · `dependencies` (optional tools/runtimes)
 
 Notable reads: `GET /api/home` → aggregated Today payload (agents + live-run state, needs-you items, recent activity); `GET /api/runs/{id}` → projected `timeline`; `GET /api/spend?scope=platform` → ledger totals (`priced_calls`/`unpriced_calls`/`thinking_reported_calls`); `GET /api/stats` and `GET /api/spend` (both scopes) report cost/tokens from the `model_calls` ledger — `Run.cost` only covers a run's reasoning loop and is never summed into totals; per-run cost on `/api/runs` and `/api/runs/{id}` is the ledger sum for that run's own calls (session-lifecycle operations excluded, `Run.cost` fallback for pre-ledger runs); `GET /api/runs/lifecycle-spend` → the session-close/learning spend that anchors to a session's latest run rather than any single run, so Traces rows + this bucket reconcile to ledger totals; `GET /api/model-calls/{id}/context` → re-projected capture.
 
@@ -186,7 +357,7 @@ directory browsing and native picking (`api/fs.py`), tool bindings under
 settings, and persisted chunk/row inspection under knowledge. See route
 definitions for request schemas; these APIs do not widen agent capability grants.
 
-Auth (`/api/auth`): `login`, `logout`, `me`, `change-password`, `setup-credentials`. Session cookie or bearer. Webhook endpoints verify per-channel signatures (HMAC / secret-token headers).
+Auth (`/api/auth`): `login`, `logout`, `me`, `change-password`, `setup-credentials`. Session cookie or bearer. Webhook endpoints verify per-channel signatures (Zalo OA raw-body SHA-256 MAC / secret-token headers).
 
 **First-run lifecycle:** after login, `setup-credentials` lets the operator store credentials inline or skip; onboarding's credential step drops once setup completes, and its runtime checks report real Node.js/uv/Git/Chromium/sandbox status. Afterwards, Settings → General → Sign-in manages credentials, and the Product tour/hints surfaces live under their own General settings.
 
@@ -231,9 +402,11 @@ Tick: drain due queued occurrences → fire due schedules → commit → spawn r
 
 Agents manage the same engine conversationally through the `schedule_*` tools (`capabilities/tools/schedule.py`): `schedule_propose` normalizes + validates a create/update into a proposal (config, fire-time preview, readiness, `revision_unverified` when the model omits `expected_revision`) without mutating; `schedule_create`/`schedule_update` are approval-gated and re-check proposal freshness against the current revision at apply time. The `schedule-management` built-in skill documents the propose → confirm flow.
 
-Result delivery (v0.2.8): a revision config may pin `result_destination` `{channel_config_id, chat_id}` — validated at write time to an enabled same-agent ChannelConfig whose `allowed_chat_ids` already contains the chat, and re-validated at dispatch time via the same `chat_may_decide` policy check (a chat delisted after scheduling fails delivery, never sends). After a completed occurrence persists, `_deliver_result` claims the occurrence atomically (`delivery_status` NULL → `sending`; explicit `redeliver` may claim any settled state but never an in-flight `sending`), sends the run's last assistant message in full through `get_channel(platform, agent_id).deliver()` — adapters chunk per their own output constraints — and records `delivery_status` (`sent`/`failed`/`uncertain`) + `delivery_error` on the occurrence. Selected-file snapshot failures count toward the outcome: a text-only success with unloadable files records `failed`, keeping Resend visible. A crash or cancellation mid-send leaves `sending`, which startup reconciliation settles to `uncertain` (never auto-resent); `POST /api/schedules/occurrences/{id}/redeliver` retries delivery only. Test runs never deliver.
+Result delivery (v0.2.8, extended in v0.2.10/W2.7): a revision config may pin `result_destination` `{channel_config_id, chat_id, reply_address?}`. `chat_id` remains the platform-native chat/channel ID; optional thread/reply routing stays in bounded `reply_address` metadata rather than a composite conversation key. The destination is validated at write time to an enabled same-agent ChannelConfig whose access policy explicitly permits the target and is re-validated at dispatch time (a chat delisted after scheduling fails delivery, never sends). Slack schedule delivery requires an allow-listed target even when inbound access is open. Existing destinations without `reply_address` remain channel-level. After a completed occurrence persists, `_deliver_result` claims the occurrence atomically (`delivery_status` NULL → `sending`; explicit `redeliver` may claim any settled state but never an in-flight `sending`), sends the run's last assistant message in full through `get_channel(platform, agent_id).deliver()` — adapters chunk per their own output constraints — and records `delivery_status` (`sent`/`failed`/`uncertain`) + `delivery_error` on the occurrence. Selected-file snapshot failures count toward the outcome: a text-only success with unloadable files records `failed`, keeping Resend visible. A crash or cancellation mid-send leaves `sending`, which startup reconciliation settles to `uncertain` (never auto-resent); `POST /api/schedules/occurrences/{id}/redeliver` retries delivery only. Test runs never deliver.
 
-Channel media (v0.2.8): inbound media is two-phase — `receive()` returns `InboundMessage` with attachment metadata only, `materialize_attachments()` downloads after the chat allow-list check; unsupported media yields a visible `notice` reply, and media captions never trigger `chatid`/decision commands. Outbound files flow through the opt-in `channel_send_file` capability: it snapshots bytes + sha256 into `data/channel-outbound/`, records a `ChannelOutboundFile` row bound to run/session/destination, and `deliver_run_reply` attaches files to the originating chat's `OutboundMessage`. `result_destination.file_policy: "selected"` opts a schedule revision into file delivery; absent keeps text-only. Per-part outcomes persist as JSON on `schedule_occurrences.delivery_receipt`; resends reuse snapshot bytes.
+Channel media (v0.2.8): inbound media is two-phase — `receive()` returns `InboundMessage` with attachment metadata only, `materialize_attachments()` downloads after the chat allow-list check; unsupported media yields a visible `notice` reply, and media captions never trigger `chatid`/decision commands. Outbound files flow through the opt-in `channel_send_file` capability: it snapshots bytes + sha256 into `data/channel-outbound/`, records a `ChannelOutboundFile` row bound to run/session/destination, and `deliver_run_reply` attaches files to the originating chat's `OutboundMessage`. Interactive file rows prefer the owning run's reply address over newer session provenance; schedule file rows use the pinned destination's explicit reply address. `result_destination.file_policy: "selected"` opts a schedule revision into file delivery; absent keeps text-only. Per-part outcomes persist as JSON on `schedule_occurrences.delivery_receipt`; resends reuse snapshot bytes. `GET /api/channels/{id}/chats` returns picker candidates with native `chat_id` plus separate thread/reply metadata, never composite adapter IDs.
+
+Channel lifecycle (v0.2.10): `ChannelBase._set_lifecycle` broadcasts every state transition through `channel_activity.py`'s in-process pub/sub; `GET /api/channels/stream` emits a `hello` frame then `channel_lifecycle` events so the Channels page updates live without polling (single-process only — multi-worker deployments would need a broker). The "Available to connect" panel lists every platform adapter regardless of existing connections, so multiple configs per platform are allowed.
 
 ## 10. Browser subsystem
 

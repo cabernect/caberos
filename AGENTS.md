@@ -261,6 +261,9 @@ cd frontend && npm run dev  # frontend only
 # Frontend gates
 cd frontend && npm run lint && npm run build && npm run test
 
+# Website docs gate (requires Node.js >=22.23.4)
+cd website && npm run build
+
 # Desktop (Tauri)
 cd frontend && npm run desktop:dev    # dev mode
 cd frontend && npm run desktop:build  # packaged app

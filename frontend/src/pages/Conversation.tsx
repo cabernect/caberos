@@ -16,6 +16,7 @@ import { JumpToLatestButton } from "@/components/ui/jump-to-latest";
 import { ChatInputBar, type Attachment, type ChatInputBarHandle, type ContextItem } from "@/components/ChatInputBar";
 import { SettingsOverlay } from "@/components/SettingsOverlay";
 import { useDesktopFileDrop } from "@/lib/desktopFileDrop";
+import { resolveDrop, WORKSPACE_FILE_MIME } from "@/lib/workspaceDrag";
 import {
   markReadForFocusedEntities,
   refreshNotifications,
@@ -55,6 +56,7 @@ export function Conversation() {
   const [learnedDismissedFor, setLearnedDismissedFor] = useState<string | null>(null);
   const [sessionLearning, setSessionLearning] = useState<SessionLearning | null>(null);
   const [learningExpanded, setLearningExpanded] = useState(false);
+  const [retryingClose, setRetryingClose] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isStreaming, setIsStreaming] = useState(false);
   const [streaming, setStreaming] = useState<StreamingResponse | null>(null);
@@ -1516,6 +1518,25 @@ export function Conversation() {
       .catch(() => setSessionLearning(null));
   }, [learningAgentId, learningSessionId]);
 
+  // Operator retry for a failed/exhausted close — the attempt runs in the
+  // background; refresh the projection shortly so the card flips to
+  // still_learning/failed without a manual reload.
+  const handleRetryClose = async () => {
+    if (!learningAgentId || !learningSessionId || retryingClose) return;
+    setRetryingClose(true);
+    try {
+      await api.retrySessionClose(learningAgentId, learningSessionId);
+      window.setTimeout(() => {
+        api.getSessionLearning(learningAgentId, learningSessionId)
+          .then(setSessionLearning)
+          .catch(() => {});
+        setRetryingClose(false);
+      }, 1500);
+    } catch {
+      setRetryingClose(false);
+    }
+  };
+
   const [sessionElapsed, setSessionElapsed] = useState("");
   useEffect(() => {
     if (!activeSession?.started_at) {
@@ -1550,10 +1571,31 @@ export function Conversation() {
     }
   };
   const handleViewDragOver = (e: React.DragEvent) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
+    // Workspace-file drags must also be cancellable here or the drop never
+    // fires outside the composer (W6).
+    if (
+      !e.dataTransfer.types.includes("Files") &&
+      !e.dataTransfer.types.includes(WORKSPACE_FILE_MIME)
+    )
+      return;
     e.preventDefault();
   };
   const handleViewDrop = async (e: React.DragEvent) => {
+    // W6: a workspace file dropped anywhere on the view (outside the
+    // composer, which handles its own drop) inserts the path at the caret.
+    const resolution = resolveDrop(e.dataTransfer, {
+      agentId: agentId || "",
+      workspacePath:
+        sessions.find((s) => s.id === activeSessionId)?.workspace_path,
+    });
+    if (resolution.kind === "workspace-path") {
+      e.preventDefault();
+      dragCounterRef.current = 0;
+      setIsDraggingFile(false);
+      inputBarRef.current?.insertPath(resolution.path);
+      return;
+    }
+    if (resolution.kind === "ignore") return;
     if (!e.dataTransfer.types.includes("Files")) return;
     e.preventDefault();
     dragCounterRef.current = 0;
@@ -1938,14 +1980,32 @@ export function Conversation() {
                       </p>
                     )}
                   {sessionLearning.learning_state === "failed" && (
-                    <p className="mt-0.5 text-[12px] leading-[1.5] text-ink-muted">
-                      The last learning attempt failed
-                      {typeof sessionLearning.receipt?.stage === "string"
-                        ? ` at the ${String(sessionLearning.receipt.stage)} step`
-                        : ""}
-                      {" "}— the session stays open and will retry on a later
-                      sweep.
-                    </p>
+                    <div className="mt-0.5">
+                      <p className="text-[12px] leading-[1.5] text-ink-muted">
+                        The last learning attempt failed
+                        {typeof sessionLearning.receipt?.stage === "string"
+                          ? ` at the ${String(sessionLearning.receipt.stage)} step`
+                          : ""}
+                        {" "}— the session stays open and will retry on a later
+                        sweep.
+                      </p>
+                      {sessionLearning.close_retry && (
+                        <p className="mt-0.5 text-[12px] leading-[1.5] text-ink-muted">
+                          {sessionLearning.close_retry.exhausted
+                            ? "Automatic retries are exhausted — use Retry now or wait for new activity."
+                            : sessionLearning.close_retry.next_retry_at
+                              ? `Attempt ${sessionLearning.close_retry.attempts ?? "?"} — next automatic retry ${new Date(sessionLearning.close_retry.next_retry_at).toLocaleString()}.`
+                              : `Attempt ${sessionLearning.close_retry.attempts ?? "?"}.`}
+                        </p>
+                      )}
+                      <button
+                        onClick={handleRetryClose}
+                        disabled={retryingClose}
+                        className="mt-1 cursor-pointer border-none bg-transparent p-0 text-[11px] font-medium text-accent hover:underline disabled:cursor-default disabled:opacity-50"
+                      >
+                        {retryingClose ? "Retrying…" : "Retry now"}
+                      </button>
+                    </div>
                   )}
                   {sessionLearning.learning_state === "not_recorded" && (
                     <p className="mt-0.5 text-[12px] leading-[1.5] text-ink-muted">
@@ -2387,7 +2447,7 @@ export function Conversation() {
             );
           }
           if (activeSession?.channel) {
-            const channelName = { telegram: "Telegram", zalo_bot: "Zalo", discord: "Discord", zalo_oa: "Zalo OA" }[activeSession.channel] || activeSession.channel;
+            const channelName = { telegram: "Telegram", zalo_bot: "Zalo", discord: "Discord", slack: "Slack", zalo_oa: "Zalo OA" }[activeSession.channel] || activeSession.channel;
             return (
               <div
                 className="flex items-center justify-center gap-2 px-4 py-3 text-[13px] text-[var(--ink-3)]"
@@ -2444,6 +2504,9 @@ export function Conversation() {
             <ChatInputBar
               ref={inputBarRef}
               agentId={agentId || ""}
+              workspacePath={
+                sessions.find((s) => s.id === activeSessionId)?.workspace_path
+              }
               agentName={agent?.name}
               autonomyLevel={
                 agent?.yolo_mode === true ? "yolo" : "standard"

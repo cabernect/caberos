@@ -31,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..auth import require_operator
 from ..capabilities.registry import registry as cap_registry
 from ..config import settings
-from ..db import get_db
+from ..db import get_db, retry_locked_transaction
 from ..mcp import binding as mcp_binding
 from ..mcp import catalog as mcp_catalog
 from ..mcp import credentials as mcp_creds
@@ -223,23 +223,28 @@ async def create_server(
     headers, header_cred = _extract_literal_credentials(req.headers)
     pasted_credential = env_cred or header_cred
 
-    server = McpServer(
-        name=req.name,
-        transport=req.transport,
-        command=req.command,
-        args=json.dumps(req.args) if req.args else None,
-        url=req.url,
-        headers=json.dumps(headers) if headers else None,
-        env_template=json.dumps(env_template) if env_template else None,
-        tool_filter=json.dumps(req.tool_filter) if req.tool_filter is not None else None,
-        oauth_config=oauth_config_json,
-        enabled=req.enabled,
-    )
-    db.add(server)
-    await db.flush()
-    if pasted_credential is not None:
-        await mcp_creds.store_credential(db, server.id, "api_key", pasted_credential)
-    await db.commit()
+    async def _create() -> McpServer:
+        # Re-stage inside the retry — a lock rollback discards pending rows.
+        created = McpServer(
+            name=req.name,
+            transport=req.transport,
+            command=req.command,
+            args=json.dumps(req.args) if req.args else None,
+            url=req.url,
+            headers=json.dumps(headers) if headers else None,
+            env_template=json.dumps(env_template) if env_template else None,
+            tool_filter=json.dumps(req.tool_filter) if req.tool_filter is not None else None,
+            oauth_config=oauth_config_json,
+            enabled=req.enabled,
+        )
+        db.add(created)
+        await db.flush()
+        if pasted_credential is not None:
+            await mcp_creds.store_credential(db, created.id, "api_key", pasted_credential)
+        await db.commit()
+        return created
+
+    server = await retry_locked_transaction(_create, db, "create mcp server")
     await db.refresh(server)
 
     # Attempt to connect immediately
@@ -269,16 +274,20 @@ async def delete_server(
     # Disconnect and unregister tools
     await mcp_registry.disconnect_server(server_id)
 
-    # Delete bindings before credentials because each binding references both.
-    await db.execute(delete(ContactMcpBinding).where(ContactMcpBinding.mcp_server_id == server_id))
-    await db.execute(delete(McpTool).where(McpTool.mcp_server_id == server_id))
+    async def _delete() -> None:
+        # Re-fetch + re-run the deletes inside the retry — a lock rollback
+        # expires ORM state and discards the staged deletes.
+        row = await db.get(McpServer, server_id, populate_existing=True)
+        await db.execute(
+            delete(ContactMcpBinding).where(ContactMcpBinding.mcp_server_id == server_id)
+        )
+        await db.execute(delete(McpTool).where(McpTool.mcp_server_id == server_id))
+        await mcp_creds.delete_server_credentials(db, server_id)
+        if row is not None:
+            await db.delete(row)
+        await db.commit()
 
-    # Delete all credentials
-    await mcp_creds.delete_server_credentials(db, server_id)
-
-    # Delete the server
-    await db.delete(server)
-    await db.commit()
+    await retry_locked_transaction(_delete, db, "delete mcp server")
 
     return {"id": server_id, "deleted": True}
 
@@ -308,55 +317,65 @@ async def update_server(
     if server is None:
         raise HTTPException(status_code=404, detail="MCP server not found")
 
-    reconnect_needed = False
+    async def _update() -> tuple[McpServer, bool]:
+        # Re-fetch inside the retry — a lock rollback expires ORM state and
+        # discards the mutations, so fetch + check + write all re-apply.
+        row = await db.get(McpServer, server_id, populate_existing=True)
+        if row is None:
+            raise HTTPException(status_code=404, detail="MCP server not found")
 
-    if req.require_approval is not None:
-        # Registration-time default only — stamped onto tools discovered at
-        # (re)connect in registry.py. Per-tool overrides live on McpTool and
-        # are changed via PATCH /servers/{id}/tools/{tool_id}; flipping this
-        # must not rewrite existing rows.
-        server.require_approval = req.require_approval
+        reconnect_needed = False
 
-    if req.enabled is not None and req.enabled != server.enabled:
-        server.enabled = req.enabled
-        reconnect_needed = True
+        if req.require_approval is not None:
+            # Registration-time default only — stamped onto tools discovered at
+            # (re)connect in registry.py. Per-tool overrides live on McpTool and
+            # are changed via PATCH /servers/{id}/tools/{tool_id}; flipping this
+            # must not rewrite existing rows.
+            row.require_approval = req.require_approval
 
-    if req.auth is not None:
-        if req.auth not in _AUTH_KINDS:
-            raise HTTPException(
-                status_code=422,
-                detail=f"auth must be one of: {', '.join(_AUTH_KINDS)}",
-            )
-        if req.auth == "oauth":
-            if server.transport != "http" or not server.url:
+        if req.enabled is not None and req.enabled != row.enabled:
+            row.enabled = req.enabled
+            reconnect_needed = True
+
+        if req.auth is not None:
+            if req.auth not in _AUTH_KINDS:
                 raise HTTPException(
                     status_code=422,
-                    detail="auth='oauth' requires an http transport with a url",
+                    detail=f"auth must be one of: {', '.join(_AUTH_KINDS)}",
                 )
-            if not server.oauth_config:
-                server.oauth_config = json.dumps(_default_oauth_config())
-                reconnect_needed = server.enabled
-        elif server.oauth_config:
-            server.oauth_config = None
-            reconnect_needed = server.enabled
+            if req.auth == "oauth":
+                if row.transport != "http" or not row.url:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="auth='oauth' requires an http transport with a url",
+                    )
+                if not row.oauth_config:
+                    row.oauth_config = json.dumps(_default_oauth_config())
+                    reconnect_needed = row.enabled
+            elif row.oauth_config:
+                row.oauth_config = None
+                reconnect_needed = row.enabled
 
-    if req.url is not None:
-        new_url = req.url.strip()
-        if server.transport != "http":
-            raise HTTPException(status_code=422, detail="url only applies to http transport")
-        if not new_url:
-            raise HTTPException(status_code=422, detail="url must be non-empty")
-        if new_url != server.url:
-            server.url = new_url
-            reconnect_needed = server.enabled
+        if req.url is not None:
+            new_url = req.url.strip()
+            if row.transport != "http":
+                raise HTTPException(status_code=422, detail="url only applies to http transport")
+            if not new_url:
+                raise HTTPException(status_code=422, detail="url must be non-empty")
+            if new_url != row.url:
+                row.url = new_url
+                reconnect_needed = row.enabled
 
-    # tool_filter uses model_fields_set to distinguish three states:
-    # omitted = no change, explicit null = clear filter (all tools on),
-    # list = allowlist ([] disables every tool while staying connected).
-    if "tool_filter" in req.model_fields_set:
-        server.tool_filter = json.dumps(req.tool_filter) if req.tool_filter is not None else None
+        # tool_filter uses model_fields_set to distinguish three states:
+        # omitted = no change, explicit null = clear filter (all tools on),
+        # list = allowlist ([] disables every tool while staying connected).
+        if "tool_filter" in req.model_fields_set:
+            row.tool_filter = json.dumps(req.tool_filter) if req.tool_filter is not None else None
 
-    await db.commit()
+        await db.commit()
+        return row, reconnect_needed
+
+    server, reconnect_needed = await retry_locked_transaction(_update, db, "update mcp server")
 
     # Reconnect/disconnect if enabled state changed
     if reconnect_needed:
@@ -394,16 +413,26 @@ async def update_server_tool(
     )
     if tool is None:
         raise HTTPException(status_code=404, detail="tool not found")
-    tool.require_approval = req.require_approval
-    cap = cap_registry._caps.get(tool.capability_name)
-    if cap:
-        cap.require_approval = req.require_approval
-    await db.commit()
-    return {
-        "id": tool.id,
-        "capability_name": tool.capability_name,
-        "require_approval": tool.require_approval,
-    }
+
+    async def _update() -> dict:
+        # Re-fetch inside the retry — a lock rollback expires ORM state.
+        row = await db.scalar(
+            select(McpTool).where(McpTool.id == tool_id, McpTool.mcp_server_id == server_id)
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="tool not found")
+        row.require_approval = req.require_approval
+        cap = cap_registry._caps.get(row.capability_name)
+        if cap:
+            cap.require_approval = req.require_approval
+        await db.commit()
+        return {
+            "id": row.id,
+            "capability_name": row.capability_name,
+            "require_approval": row.require_approval,
+        }
+
+    return await retry_locked_transaction(_update, db, "update mcp tool")
 
 
 @router.get("/servers/{server_id}/tools")
@@ -479,20 +508,27 @@ async def store_server_credential(
     if server is None:
         raise HTTPException(status_code=404, detail="MCP server not found")
 
-    # Older HTTP catalog installs omitted the credential header entirely.
-    # Repair only on explicit key save and only for the exact curated endpoint.
-    if req.credential_type == "api_key" and not server.headers:
-        headers = mcp_catalog.api_key_headers(server.name, server.transport, server.url)
-        if headers:
-            server.headers = json.dumps(headers)
-    cred = await mcp_creds.store_credential(
-        db, server_id, req.credential_type, req.value, req.label
-    )
-    await db.commit()
+    async def _store() -> tuple[Any, bool]:
+        # Re-fetch + re-apply inside the retry — a lock rollback expires ORM
+        # state and discards the header fix and credential row.
+        row = await db.get(McpServer, server_id, populate_existing=True)
+        if row is None:
+            raise HTTPException(status_code=404, detail="MCP server not found")
+        if req.credential_type == "api_key" and not row.headers:
+            headers = mcp_catalog.api_key_headers(row.name, row.transport, row.url)
+            if headers:
+                row.headers = json.dumps(headers)
+        cred = await mcp_creds.store_credential(
+            db, server_id, req.credential_type, req.value, req.label
+        )
+        await db.commit()
+        return cred, row.enabled
+
+    cred, server_enabled = await retry_locked_transaction(_store, db, "store mcp credential")
 
     # Attempt reconnect with the new credential
     connected = False
-    if server.enabled:
+    if server_enabled:
         # Disconnect first if currently connected (to restart with new cred)
         if mcp_registry.is_server_connected(server_id):
             await mcp_registry.disconnect_server(server_id)
@@ -534,10 +570,16 @@ async def delete_server_credential(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Delete a credential from an MCP server."""
-    deleted = await mcp_creds.delete_credential(db, credential_id)
+
+    async def _delete() -> bool:
+        # delete_credential re-runs its lookup + delete inside the op.
+        deleted = await mcp_creds.delete_credential(db, credential_id)
+        await db.commit()
+        return deleted
+
+    deleted = await retry_locked_transaction(_delete, db, "delete mcp credential")
     if not deleted:
         raise HTTPException(status_code=404, detail="Credential not found")
-    await db.commit()
     return {"deleted": True}
 
 
@@ -685,10 +727,16 @@ async def create_binding(
     if cred is None:
         raise HTTPException(status_code=404, detail="Credential not found")
 
-    binding = await mcp_binding.create_binding(
-        db, req.contact_id, req.mcp_server_id, req.credential_id
-    )
-    await db.commit()
+    async def _create() -> Any:
+        # create_binding re-runs its insert inside the op — a lock rollback
+        # discards the pending binding row.
+        binding = await mcp_binding.create_binding(
+            db, req.contact_id, req.mcp_server_id, req.credential_id
+        )
+        await db.commit()
+        return binding
+
+    binding = await retry_locked_transaction(_create, db, "create mcp binding")
     return {
         "id": binding.id,
         "contact_id": binding.contact_id,
@@ -704,10 +752,15 @@ async def delete_binding(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Unbind a Contact from an MCP server."""
-    deleted = await mcp_binding.delete_binding(db, binding_id)
+
+    async def _delete() -> bool:
+        deleted = await mcp_binding.delete_binding(db, binding_id)
+        await db.commit()
+        return deleted
+
+    deleted = await retry_locked_transaction(_delete, db, "delete mcp binding")
     if not deleted:
         raise HTTPException(status_code=404, detail="Binding not found")
-    await db.commit()
     return {"id": binding_id, "deleted": True}
 
 
@@ -779,22 +832,27 @@ async def install_from_catalog(
             }
         )
 
-    server = McpServer(
-        name=entry["name"],
-        transport=entry["transport"],
-        command=entry.get("command"),
-        args=args_json,
-        url=entry.get("url"),
-        headers=json.dumps(entry["headers"]) if entry.get("headers") else None,
-        env_template=env_json,
-        oauth_config=oauth_config_json,
-        enabled=req.enabled,
-    )
-    db.add(server)
-    if api_key is not None:
+    async def _create() -> McpServer:
+        # Re-stage inside the retry — a lock rollback discards pending rows.
+        created = McpServer(
+            name=entry["name"],
+            transport=entry["transport"],
+            command=entry.get("command"),
+            args=args_json,
+            url=entry.get("url"),
+            headers=json.dumps(entry["headers"]) if entry.get("headers") else None,
+            env_template=env_json,
+            oauth_config=oauth_config_json,
+            enabled=req.enabled,
+        )
+        db.add(created)
         await db.flush()
-        await mcp_creds.store_credential(db, server.id, "api_key", api_key)
-    await db.commit()
+        if api_key is not None:
+            await mcp_creds.store_credential(db, created.id, "api_key", api_key)
+        await db.commit()
+        return created
+
+    server = await retry_locked_transaction(_create, db, "install catalog mcp server")
     await db.refresh(server)
 
     # Attempt to connect (will fail gracefully if credentials are needed but not set)

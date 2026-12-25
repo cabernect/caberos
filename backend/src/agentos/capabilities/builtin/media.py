@@ -102,6 +102,12 @@ def register() -> None:
             egress=True,
             require_approval=True,
             subject_scoped=False,
+            # Billable provider call — gated + reserved against the run's
+            # cost envelope before dispatch (W5.12/D09). 0.25 is a
+            # conservative per-image reservation ceiling; actual cost
+            # settles through the ledger.
+            cost_bearing=True,
+            estimated_cost_usd=0.25,
             execute=image_generate,
         )
     )
@@ -134,6 +140,8 @@ def register() -> None:
             egress=True,
             require_approval=True,
             subject_scoped=False,
+            cost_bearing=True,
+            estimated_cost_usd=0.25,
             execute=image_edit,
         )
     )

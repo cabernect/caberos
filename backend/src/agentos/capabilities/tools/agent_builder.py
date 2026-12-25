@@ -26,6 +26,7 @@ from sqlalchemy.exc import IntegrityError
 
 from ...agent_service import add_new_agent_rows
 from ...config_schema import AgentConfig, CapabilityGrant, Limits
+from ...db import retry_locked_transaction
 from ...models.agent import Agent
 from ...models.agent_creation import AgentCreation
 from ...models.provider import Provider
@@ -501,24 +502,29 @@ async def agent_create(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
             # The whole write sequence lives inside race recovery: the agent
             # insert flushes in add_new_agent_rows, so a concurrent same-key
             # execution can surface IntegrityError long before commit().
-            await add_new_agent_rows(db, config)
+            # add_new_agent_rows stages fresh objects per call, so re-running
+            # the op after a lock rollback re-stages everything cleanly.
+            async def _create() -> None:
+                await add_new_agent_rows(db, config)
 
-            from ...models.skill import SkillAssignment
+                from ...models.skill import SkillAssignment
 
-            for row in assignments:
-                db.add(SkillAssignment(skill_id=row["skill_id"], agent_id=config.id))
+                for row in assignments:
+                    db.add(SkillAssignment(skill_id=row["skill_id"], agent_id=config.id))
 
-            db.add(
-                AgentCreation(
-                    creator_agent_id=creator_agent_id,
-                    idempotency_key=key,
-                    payload_hash=proposal["payload_hash"],
-                    created_agent_id=config.id,
-                    result=json.dumps(result),
-                    run_id=kwargs.get("run_id"),
+                db.add(
+                    AgentCreation(
+                        creator_agent_id=creator_agent_id,
+                        idempotency_key=key,
+                        payload_hash=proposal["payload_hash"],
+                        created_agent_id=config.id,
+                        result=json.dumps(result),
+                        run_id=kwargs.get("run_id"),
+                    )
                 )
-            )
-            await db.commit()
+                await db.commit()
+
+            await retry_locked_transaction(_create, db, "agent_create")
         except IntegrityError:
             # A concurrent same-key execution won the race — the unique
             # constraint did its job, at flush or commit. The loser must not

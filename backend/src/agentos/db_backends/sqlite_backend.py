@@ -4,13 +4,22 @@ Uses aiosqlite as the async driver. Enables WAL mode + busy timeout for
 concurrent read/write support. FTS5 for semantic recall.
 """
 
+import logging
 import re
+import time
 from typing import Any
 
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from .base import DatabaseBackend
+
+log = logging.getLogger(__name__)
+
+# Warn when a single write transaction holds the SQLite writer lock this
+# long — busy_timeout is 15s, so anything past ~5s is already starving
+# every other writer in the process.
+_LONG_WRITE_TXN_WARN_SECONDS = 5.0
 
 
 class SQLiteBackend(DatabaseBackend):
@@ -43,6 +52,39 @@ class SQLiteBackend(DatabaseBackend):
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.execute("PRAGMA busy_timeout=15000")
             cursor.close()
+
+        # Long-write-transaction watchdog: SELECTs run in autocommit on
+        # aiosqlite, so the writer lock is only held from the first DML/DDL
+        # statement until commit/rollback. Track that span per pooled
+        # connection and warn when it exceeds the threshold — the warning's
+        # timestamp correlates with whatever task held the lock.
+        _write_txn_started: dict[int, float] = {}
+
+        @event.listens_for(engine.sync_engine, "before_cursor_execute")
+        def _mark_write_txn_start(conn, _cursor, statement, _parameters, _context, _executemany):
+            head = statement.lstrip()[:6].upper()
+            if head in ("INSERT", "UPDATE", "DELETE") or head.startswith(
+                ("CREATE", "DROP", "ALTER")
+            ):
+                _write_txn_started.setdefault(id(conn), time.monotonic())
+
+        def _end_write_txn(conn):
+            started = _write_txn_started.pop(id(conn), None)
+            if started is not None:
+                held = time.monotonic() - started
+                if held >= _LONG_WRITE_TXN_WARN_SECONDS:
+                    log.warning(
+                        "SQLite write transaction held the writer lock for %.1fs",
+                        held,
+                    )
+
+        event.listen(engine.sync_engine, "commit", _end_write_txn)
+        event.listen(engine.sync_engine, "rollback", _end_write_txn)
+        event.listen(
+            engine.sync_engine,
+            "close",
+            lambda conn, _record: _write_txn_started.pop(id(conn), None),
+        )
 
         return engine
 
@@ -222,6 +264,7 @@ class SQLiteBackend(DatabaseBackend):
             ("mcp_servers", "require_approval", "BOOLEAN DEFAULT 1"),
             ("mcp_servers", "oauth_config", "TEXT"),
             ("channel_configs", "mode", "VARCHAR(20) DEFAULT 'polling'"),
+            ("channel_configs", "encrypted_app_token", "TEXT"),
             ("sessions", "channel", "VARCHAR(50)"),
             ("sessions", "external_user_id", "VARCHAR(255)"),
             ("channel_configs", "approval_policy", "VARCHAR(20) DEFAULT 'deny'"),
@@ -250,6 +293,9 @@ class SQLiteBackend(DatabaseBackend):
             ("model_calls", "purpose", "VARCHAR(20) NOT NULL DEFAULT 'reasoning'"),
             ("model_calls", "thinking_tokens", "INTEGER"),
             ("model_calls", "detail", "JSON"),
+            # W5.9 — budget envelope attribution: which run's cost ceiling
+            # this call counts against (NULL → run_id).
+            ("model_calls", "budget_run_id", "VARCHAR(36)"),
             # W10 correlation — call_id links tool events to their domain
             # rows; sub_agent_id scopes them. NULL on legacy rows.
             ("approval_requests", "call_id", "VARCHAR(255)"),
@@ -297,6 +343,18 @@ class SQLiteBackend(DatabaseBackend):
             ("memory_entries", "corrected_by", "VARCHAR(36)"),
             ("memory_entries", "corrected_at", "DATETIME"),
             ("sessions", "learning_receipt", "TEXT"),
+            # v0.2.10/W5 bounded close-retry policy state.
+            ("sessions", "close_retry_state", "TEXT"),
+            # v0.2.10/D03 channel provenance + reply-address metadata.
+            ("sessions", "channel_config_id", "VARCHAR(36)"),
+            ("sessions", "conversation_key", "VARCHAR(512)"),
+            ("sessions", "reply_address", "TEXT"),
+            ("runs", "channel_config_id", "VARCHAR(36)"),
+            ("runs", "actor_id", "VARCHAR(255)"),
+            ("runs", "event_id", "VARCHAR(255)"),
+            ("runs", "conversation_key", "VARCHAR(512)"),
+            ("runs", "reply_address", "TEXT"),
+            ("channel_outbound_files", "reply_address", "TEXT"),
         ]
         for table, column, col_type in patches:
             if not await self.column_exists(conn, table, column):
@@ -318,6 +376,7 @@ class SQLiteBackend(DatabaseBackend):
             "ON model_calls(kind, created_at)",
             "CREATE INDEX IF NOT EXISTS ix_model_calls_session_created "
             "ON model_calls(session_id, created_at)",
+            "CREATE INDEX IF NOT EXISTS ix_model_calls_budget_run ON model_calls(budget_run_id)",
             # W10 correlation indexes — after the additive columns above.
             "CREATE INDEX IF NOT EXISTS ix_audit_run_call_sub "
             "ON audit_records(run_id, call_id, sub_agent_id)",

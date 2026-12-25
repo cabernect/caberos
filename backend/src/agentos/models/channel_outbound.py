@@ -30,6 +30,9 @@ class ChannelOutboundFile(Base, IdMixin):
     channel: Mapped[str] = mapped_column(String(50), nullable=False)  # platform
     chat_id: Mapped[str] = mapped_column(String(255), nullable=False)
     channel_config_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # v0.2.10 D03 bounded reply-address JSON (chat/thread/reference). NULL
+    # on legacy or channel-level schedule rows.
+    reply_address: Mapped[str | None] = mapped_column(Text, nullable=True)
     # Set for schedule-occurrence deliveries; NULL for interactive replies.
     schedule_occurrence_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # Provenance — the workspace-relative source path the agent selected.

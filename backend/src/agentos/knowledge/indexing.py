@@ -21,6 +21,7 @@ from typing import Any
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..db import retry_locked_transaction
 from ..models.document import Document, DocumentChunk
 from ..models.knowledge_index import (
     ChunkEmbedding,
@@ -164,6 +165,9 @@ async def _embed_into_generation(
         )
         await db.flush()
         if (index + 1) % _COMMIT_EVERY_BATCHES == 0:
+            # Deliberately NOT lock-retried: this transaction shares its
+            # commit with embed_texts() provider calls — a retry would
+            # re-issue paid embedding requests (external side effects).
             await db.commit()
     return {"fixed": done, "failed": failed}
 
@@ -233,31 +237,41 @@ async def rebuild_index(db: AsyncSession) -> IndexGeneration:
     if _REBUILD_LOCK.locked():
         raise RebuildInProgress("an index rebuild is already running")
     async with _REBUILD_LOCK:
-        building = await db.scalar(
-            select(func.count(IndexGeneration.id)).where(IndexGeneration.status == "building")
-        )
-        if building:
-            raise RebuildInProgress("an index rebuild is already running")
 
-        profile = await get_active_profile(db)
-        resource = await _current_resource(db)
-        last = await db.scalar(select(func.max(IndexGeneration.revision)))
-        generation = IndexGeneration(
-            revision=(last or 0) + 1,
-            profile_revision=profile.revision,
-            profile_id=profile.id,
-            embedding_resource_id=resource.id if resource else None,
-            embedding_model=resource.model_name if resource else None,
-            dimensions=resource.dimensions if resource else None,
-            adapter=await select_adapter(db),
-            status="building",
-            stats_json="{}",
+        async def _open_building() -> tuple[IndexGeneration, EmbeddingResource | None]:
+            # The 'building' row + its inputs commit as one retried unit —
+            # a lock rollback expires ORM state, so the concurrency check,
+            # profile/resource resolution and row insert all re-run fresh.
+            building = await db.scalar(
+                select(func.count(IndexGeneration.id)).where(IndexGeneration.status == "building")
+            )
+            if building:
+                raise RebuildInProgress("an index rebuild is already running")
+
+            profile = await get_active_profile(db)
+            resource = await _current_resource(db)
+            last = await db.scalar(select(func.max(IndexGeneration.revision)))
+            generation = IndexGeneration(
+                revision=(last or 0) + 1,
+                profile_revision=profile.revision,
+                profile_id=profile.id,
+                embedding_resource_id=resource.id if resource else None,
+                embedding_model=resource.model_name if resource else None,
+                dimensions=resource.dimensions if resource else None,
+                adapter=await select_adapter(db),
+                status="building",
+                stats_json="{}",
+            )
+            db.add(generation)
+            # Commit the 'building' row immediately — it must be visible to
+            # /index progress and to the concurrent-rebuild check, not hidden
+            # inside a transaction that stays open for the whole build.
+            await db.commit()
+            return generation, resource
+
+        generation, resource = await retry_locked_transaction(
+            _open_building, db, "open index build"
         )
-        db.add(generation)
-        # Commit the 'building' row immediately — it must be visible to
-        # /index progress and to the concurrent-rebuild check, not hidden
-        # inside a transaction that stays open for the whole build.
-        await db.commit()
 
         try:
             # Sweep covers the entire current chunk set — including anything
@@ -278,6 +292,10 @@ async def rebuild_index(db: AsyncSession) -> IndexGeneration:
                 )
 
             await _activate(db, generation)
+            # Deliberately NOT lock-retried: depending on batch boundaries,
+            # this transaction can still share its commit window with
+            # embed_texts() provider calls — a retry would re-issue paid
+            # embedding requests.
             await db.commit()
             # An "active" generation can still be degraded — resource down
             # or embed batches failed mid-build leaves unembedded chunks
@@ -298,9 +316,16 @@ async def rebuild_index(db: AsyncSession) -> IndexGeneration:
             # be deleted explicitly.
             await db.rollback()
             await db.refresh(generation)
-            generation.status = "failed"
-            generation.error = str(error)[:500]
-            await db.commit()
+            error_text = str(error)[:500]
+
+            async def _mark_failed() -> None:
+                g = await db.get(IndexGeneration, generation.id, populate_existing=True)
+                if g is not None:
+                    g.status = "failed"
+                    g.error = error_text
+                    await db.commit()
+
+            await retry_locked_transaction(_mark_failed, db, "mark index build failed")
             await _notify_index_degraded(generation, str(error))
             raise
         return generation
@@ -393,21 +418,25 @@ async def _notify_index_degraded(
         from ..notifications import create_notification
 
         async with async_session_factory() as ndb:
-            await create_notification(
-                ndb,
-                notification_type="vault_index_degraded",
-                severity="warning",
-                title=title,
-                message=(
-                    f"Index generation {generation.id[:8]}: {detail[:200]}. "
-                    "Retrieval falls back to lexical search until a rebuild succeeds."
-                ),
-                action_path="/knowledge",
-                entity_id=generation.id,
-                entity_type="index_generation",
-                event_id=f"vault_index_degraded:{generation.id}",
-            )
-            await ndb.commit()
+
+            async def _op() -> None:
+                await create_notification(
+                    ndb,
+                    notification_type="vault_index_degraded",
+                    severity="warning",
+                    title=title,
+                    message=(
+                        f"Index generation {generation.id[:8]}: {detail[:200]}. "
+                        "Retrieval falls back to lexical search until a rebuild succeeds."
+                    ),
+                    action_path="/knowledge",
+                    entity_id=generation.id,
+                    entity_type="index_generation",
+                    event_id=f"vault_index_degraded:{generation.id}",
+                )
+                await ndb.commit()
+
+            await retry_locked_transaction(_op, ndb, "index degraded notification")
     except Exception:
         import logging
 

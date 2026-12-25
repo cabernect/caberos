@@ -47,6 +47,7 @@ Setup:
 import base64
 import hashlib
 import hmac
+import json
 import logging
 from typing import Any
 
@@ -86,6 +87,34 @@ _UNSUPPORTED_NOTICE = (
 )
 
 
+def verify_zalo_oa_signature(body: bytes, secret: str, signature: str) -> bool:
+    """Verify Zalo OA's documented raw-body webhook signature.
+
+    The documented construction is ``sha256(appId + data + timestamp +
+    OAsecretKey)`` where ``data`` is the exact JSON request body. It is not
+    HMAC. The caller decides whether unsigned webhooks are allowed; with an
+    empty secret or missing signed fields this returns False.
+    """
+    if not secret or not signature:
+        return False
+    try:
+        raw_text = body.decode("utf-8")
+        payload = json.loads(raw_text)
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    app_id = str(payload.get("app_id") or "")
+    timestamp = str(payload.get("timestamp") or "")
+    if not app_id or not timestamp:
+        return False
+    digest = hashlib.sha256((app_id + raw_text + timestamp + secret).encode()).hexdigest()
+    received = signature.strip()
+    if received.lower().startswith("mac="):
+        received = received[4:].strip()
+    return hmac.compare_digest(digest, received)
+
+
 class ZaloOAChannel(Channel):
     """Zalo Official Account channel — webhook inbound, HTTP POST outbound."""
 
@@ -102,6 +131,19 @@ class ZaloOAChannel(Channel):
         super().__init__(bot_token, agent_id, webhook_secret)
         # bot_token = access_token from Zalo OA OAuth
         self._access_token = bot_token
+
+    async def handshake(self) -> dict[str, Any]:
+        headers = {"access_token": self._access_token}
+        async with httpx.AsyncClient(timeout=30, verify=SSL_CERT_PATH) as client:
+            resp = await client.get("https://openapi.zalo.me/v2.0/oa/getoa", headers=headers)
+            body = resp.json()
+        if body.get("error") not in (0, None):
+            raise RuntimeError(str(body.get("message") or "Zalo OA handshake failed"))
+        data = body.get("data") or {}
+        return {
+            "id": str(data.get("oaid") or data.get("oa_id") or ""),
+            "username": data.get("name"),
+        }
 
     async def receive(self, raw_payload: dict[str, Any]) -> InboundMessage | None:
         """Parse a Zalo OA webhook payload into InboundMessage.
@@ -135,6 +177,12 @@ class ZaloOAChannel(Channel):
                 new_session=False,
                 attachments=attachments,
                 notice=notice,
+                **self._inbound_metadata(
+                    chat_id=str(user_id),
+                    actor_id=str(user_id),
+                    event_id=str(msg_id),
+                    reply_to_message_id=str(msg_id),
+                ),
             )
 
         if event_name == "user_send_text":
@@ -223,8 +271,12 @@ class ZaloOAChannel(Channel):
                 kept.append(att)
             except MediaError as exc:
                 failures.append(f"{att.filename}: {exc}")
-            except Exception:
-                log.exception("Zalo OA: attachment download failed for %s", att.filename)
+            except Exception as exc:
+                log.error(
+                    "Zalo OA: attachment download failed for %s — %s",
+                    att.filename,
+                    self._redact_exception(exc),
+                )
                 failures.append(f"{att.filename}: download failed")
         inbound.attachments = kept
         if failures:
@@ -255,7 +307,7 @@ class ZaloOAChannel(Channel):
                     last_msg_id = resp.get("data", {}).get("message_id")
                     parts.append({"kind": "text", "status": "sent", "message_id": last_msg_id})
                 else:
-                    error_msg = resp.get("message", "Unknown Zalo OA error")
+                    error_msg = self._redact_text(resp.get("message") or "Unknown Zalo OA error")
                     log.error("Zalo OA deliver failed: %s (error=%s)", error_msg, resp.get("error"))
                     parts.append({"kind": "text", "status": "failed", "error": error_msg[:300]})
                     return {
@@ -265,11 +317,11 @@ class ZaloOAChannel(Channel):
                         "parts": parts,
                     }
             except Exception as e:
-                log.error("Zalo OA deliver failed: %r", e)
+                log.error("Zalo OA deliver failed: %s", self._redact_exception(e))
                 parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
                 return {
                     "success": False,
-                    "error": str(e),
+                    "error": self._redact_exception(e),
                     "message_id": last_msg_id,
                     "parts": parts,
                     "uncertain": True,
@@ -337,7 +389,7 @@ class ZaloOAChannel(Channel):
                 },
             )
         except Exception as e:
-            log.error("Zalo OA file send failed (%s): %r", filename, e)
+            log.error("Zalo OA file send failed (%s): %s", filename, self._redact_exception(e))
             return self._file_part(f, filename, "uncertain", type(e).__name__)
 
         if resp.get("error") == 0 or resp.get("error") is None:
@@ -392,19 +444,16 @@ class ZaloOAChannel(Channel):
             return resp.json()
 
     def verify_webhook_signature(self, body: bytes, signature: str) -> bool:
-        """Verify Zalo OA webhook MAC signature.
+        """Verify Zalo OA's X-ZEvent-Signature against the exact raw body.
 
-        Zalo OA uses HMAC-SHA256 with the OA secret key to sign webhook bodies.
-        The signature is sent in the X-ZEvent-Signature header.
+        Zalo documents ``mac=sha256(appId + data + timestamp + OAsecretKey)``,
+        where ``data`` is the unchanged JSON request body. This is a plain
+        SHA-256 concatenation, not HMAC; re-serializing the payload can change
+        whitespace/order and invalidate a legitimate signature.
         """
         if not self.webhook_secret:
             return True  # No secret configured — skip verification
-        expected = hmac.new(
-            self.webhook_secret.encode(),
-            body,
-            hashlib.sha256,
-        ).hexdigest()
-        return hmac.compare_digest(expected, signature)
+        return verify_zalo_oa_signature(body, self.webhook_secret, signature)
 
 
 # Auto-register on import

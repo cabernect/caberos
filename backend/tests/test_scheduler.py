@@ -1103,15 +1103,19 @@ async def test_approval_park_persists_status_and_notification(db, agent, workspa
 
     import asyncio as _aio
 
-    await _aio.sleep(0.2)  # let the notification task land
-    notif = (
-        await db.execute(
-            select(Notification).where(
-                Notification.notification_type == "approval_required",
-                Notification.entity_id == run.id,
+    notif = None
+    for _ in range(50):
+        notif = (
+            await db.execute(
+                select(Notification).where(
+                    Notification.notification_type == "approval_required",
+                    Notification.entity_id == run.id,
+                )
             )
-        )
-    ).scalar_one_or_none()
+        ).scalar_one_or_none()
+        if notif is not None:
+            break
+        await _aio.sleep(0.1)
     assert notif is not None
 
 

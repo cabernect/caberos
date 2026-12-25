@@ -36,6 +36,14 @@ async def cleanup_expired_sessions(engine: AsyncEngine) -> int:
     now = datetime.now(UTC)
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with factory() as db:
-        result = await db.execute(delete(OperatorSession).where(OperatorSession.expires_at < now))
-        await db.commit()
-        return result.rowcount
+        from ..db import retry_locked_transaction
+
+        async def _purge() -> int:
+            # Conditional DELETE — safe to re-run after a lock rollback.
+            result = await db.execute(
+                delete(OperatorSession).where(OperatorSession.expires_at < now)
+            )
+            await db.commit()
+            return result.rowcount
+
+        return await retry_locked_transaction(_purge, db, "cleanup expired sessions")

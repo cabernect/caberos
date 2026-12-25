@@ -9,6 +9,7 @@ channel triggered the run.
 # Import channel implementations to trigger auto-registration
 from . import (
     discord,  # noqa: F401 — registers DiscordChannel
+    slack,  # noqa: F401 — registers SlackChannel
     telegram,  # noqa: F401 — registers TelegramChannel
     zalo_bot,  # noqa: F401 — registers ZaloBotChannel
     zalo_oa,  # noqa: F401 — registers ZaloOAChannel

@@ -353,30 +353,39 @@ async def publish(
             await asyncio.to_thread(_write, storage_root(), _blob_name(file), data, True)
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=409, detail="Could not retain shared bytes") from exc
-        db.add(file)
-        await db.flush()
-        seq = (
-            int(
-                await db.scalar(
-                    select(func.max(RoomMessage.seq)).where(RoomMessage.room_id == room_id)
+
+        async def _publish() -> None:
+            # The whole row span re-runs on a lock retry — rollback
+            # discards the pending file/message rows, and the seq is
+            # re-read so a competing share can't reuse it.
+            db.add(file)
+            await db.flush()
+            seq = (
+                int(
+                    await db.scalar(
+                        select(func.max(RoomMessage.seq)).where(RoomMessage.room_id == room_id)
+                    )
+                    or 0
                 )
-                or 0
+                + 1
             )
-            + 1
-        )
-        message = RoomMessage(
-            id=str(uuid.uuid4()),
-            room_id=room_id,
-            seq=seq,
-            kind="file_share",
-            content=f"Shared file: {name}",
-            recipients=[],
-            created_at=_now(),
-        )
-        db.add(message)
-        await db.flush()
-        db.add(RoomMessageFile(message_id=message.id, file_id=file.id, position=0))
-        await db.commit()
+            message = RoomMessage(
+                id=str(uuid.uuid4()),
+                room_id=room_id,
+                seq=seq,
+                kind="file_share",
+                content=f"Shared file: {name}",
+                recipients=[],
+                created_at=_now(),
+            )
+            db.add(message)
+            await db.flush()
+            db.add(RoomMessageFile(message_id=message.id, file_id=file.id, position=0))
+            await db.commit()
+
+        from .db import retry_locked_transaction
+
+        await retry_locked_transaction(_publish, db, "publish room file")
         return serialize(file)
 
 

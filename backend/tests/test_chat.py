@@ -1,6 +1,6 @@
 """Tests for dashboard chat recovery metadata."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -79,6 +79,61 @@ async def test_list_sessions_exposes_active_run_for_reconnect(db):
             "summary": None,
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_list_sessions_prefers_live_run_over_newer_pending(db):
+    """Queued pending work must not hide the currently active run (W2.3)."""
+    agent_id = "chat-pending-agent"
+    session_id = "chat-pending-session"
+    now = datetime.now(UTC)
+
+    db.add(Agent(id=agent_id, name="Pending Agent"))
+    db.add(
+        Contact(
+            id="chat-pending-contact",
+            channel="dashboard_chat",
+            bot_id=agent_id,
+            external_user_id="operator-1",
+        )
+    )
+    db.add(
+        Session(
+            id=session_id,
+            agent_id=agent_id,
+            contact_id="chat-pending-contact",
+            status="active",
+            last_activity_at=now,
+        )
+    )
+    db.add_all(
+        [
+            Run(
+                id="live-run",
+                session_id=session_id,
+                contact_id="chat-pending-contact",
+                agent_id=agent_id,
+                status="awaiting_approval",
+                trigger="user_message",
+                started_at=now,
+            ),
+            Run(
+                id="queued-run",
+                session_id=session_id,
+                contact_id="chat-pending-contact",
+                agent_id=agent_id,
+                status="pending",
+                trigger="user_message",
+                started_at=now + timedelta(microseconds=1),
+            ),
+        ]
+    )
+    await db.commit()
+
+    sessions = await list_sessions(agent_id, operator=SimpleNamespace(id="op"), db=db)
+
+    assert sessions[0]["active_run_id"] == "live-run"
+    assert sessions[0]["active_run_status"] == "awaiting_approval"
 
 
 @pytest.mark.asyncio
@@ -278,3 +333,188 @@ async def test_session_messages_limit_returns_newest(db):
     )
     assert [m["content"] for m in oldest["messages"]] == ["q0", "a0"]
     assert oldest["has_more"] is False
+
+
+@pytest.mark.asyncio
+async def test_session_messages_expose_channel_provenance(db):
+    agent_id = "chat-prov-agent"
+    db.add(Agent(id=agent_id, name="Provenance Agent"))
+    db.add(
+        Contact(
+            id="chat-prov-contact",
+            channel="telegram",
+            bot_id=agent_id,
+            external_user_id="chat-42",
+        )
+    )
+    db.add(
+        Session(
+            id="chat-prov-session",
+            agent_id=agent_id,
+            contact_id="chat-prov-contact",
+            channel="telegram",
+            external_user_id="chat-42",
+        )
+    )
+    db.add(
+        Run(
+            id="chat-prov-run",
+            session_id="chat-prov-session",
+            contact_id="chat-prov-contact",
+            agent_id=agent_id,
+            status="completed",
+            trigger="user_message",
+            started_at=datetime.now(UTC),
+            channel_config_id="cfg-1",
+            actor_id="user-99",
+            event_id="evt-99",
+            conversation_key="telegram:cfg-1:chat-42",
+            reply_address='{"chat_id":"chat-42","thread_id":"topic-7"}',
+        )
+    )
+    db.add(
+        Message(
+            id="chat-prov-message",
+            run_id="chat-prov-run",
+            role="user",
+            content="hello",
+            seq=0,
+        )
+    )
+    await db.commit()
+
+    result = await get_session_messages(
+        agent_id,
+        "chat-prov-session",
+        operator=SimpleNamespace(id="operator-1"),
+        db=db,
+    )
+
+    row = result["messages"][0]
+    assert row["channel_config_id"] == "cfg-1"
+    assert row["actor_id"] == "user-99"
+    assert row["event_id"] == "evt-99"
+    assert row["conversation_key"] == "telegram:cfg-1:chat-42"
+    assert row["reply_address"] == {"chat_id": "chat-42", "thread_id": "topic-7"}
+
+
+async def _seed_retry_close_session(db, *, closed=False, retry_state=None, idle=False):
+    agent_id = "retry-close-agent"
+    session_id = "retry-close-session"
+    now = datetime.now(UTC)
+    last_activity = now - timedelta(days=2) if idle else now
+    db.add(Agent(id=agent_id, name="Retry Close Agent"))
+    db.add(
+        Contact(
+            id="retry-close-contact",
+            channel="dashboard_chat",
+            bot_id=agent_id,
+            external_user_id="operator-1",
+        )
+    )
+    db.add(
+        Session(
+            id=session_id,
+            agent_id=agent_id,
+            contact_id="retry-close-contact",
+            status="closed" if closed else "active",
+            closed=closed,
+            last_activity_at=last_activity,
+            close_retry_state=retry_state,
+        )
+    )
+    await db.commit()
+    return agent_id, session_id
+
+
+@pytest.mark.asyncio
+async def test_retry_close_rejects_active_session(db):
+    """W5.8 guard: an open, recently-active session with no prior failed
+    close is not close-eligible — the endpoint must not close live work."""
+    from fastapi import HTTPException
+
+    from agentos.api.chat import retry_session_close
+
+    agent_id, session_id = await _seed_retry_close_session(db)
+    with pytest.raises(HTTPException) as exc:
+        await retry_session_close(
+            agent_id,
+            session_id,
+            operator=SimpleNamespace(id="operator-1"),
+        )
+    assert exc.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_retry_close_allows_failed_attempt(db):
+    """A persisted failed/exhausted close_retry_state makes the session
+    eligible for an operator-forced retry."""
+    from agentos.api.chat import retry_session_close
+
+    agent_id, session_id = await _seed_retry_close_session(
+        db, retry_state='{"attempts": 6, "exhausted": true}'
+    )
+    result = await retry_session_close(
+        agent_id,
+        session_id,
+        operator=SimpleNamespace(id="operator-1"),
+    )
+    assert result == {"status": "retry_scheduled"}
+
+
+@pytest.mark.asyncio
+async def test_retry_close_allows_idle_session(db):
+    """A session already past the idle timeout is eligible even without a
+    prior failed attempt — the sweeper would close it anyway."""
+    from agentos.agent_service import create_agent
+    from agentos.api.chat import retry_session_close
+    from agentos.config_schema import AgentConfig, ModelConfig
+
+    config = AgentConfig(
+        id="retry-close-idle-agent",
+        name="Idle Agent",
+        model=ModelConfig(provider_id="p", name="m"),
+    )
+    await create_agent(db, config)
+    session_id = "retry-close-idle-session"
+    db.add(
+        Contact(
+            id="retry-close-idle-contact",
+            channel="dashboard_chat",
+            bot_id=config.id,
+            external_user_id="operator-1",
+        )
+    )
+    db.add(
+        Session(
+            id=session_id,
+            agent_id=config.id,
+            contact_id="retry-close-idle-contact",
+            status="active",
+            last_activity_at=datetime.now(UTC) - timedelta(days=2),
+        )
+    )
+    await db.commit()
+
+    result = await retry_session_close(
+        config.id,
+        session_id,
+        operator=SimpleNamespace(id="operator-1"),
+    )
+    assert result == {"status": "retry_scheduled"}
+
+
+@pytest.mark.asyncio
+async def test_retry_close_rejects_closed_session(db):
+    from fastapi import HTTPException
+
+    from agentos.api.chat import retry_session_close
+
+    agent_id, session_id = await _seed_retry_close_session(db, closed=True)
+    with pytest.raises(HTTPException) as exc:
+        await retry_session_close(
+            agent_id,
+            session_id,
+            operator=SimpleNamespace(id="operator-1"),
+        )
+    assert exc.value.status_code == 409

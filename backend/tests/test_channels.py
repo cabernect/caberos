@@ -10,6 +10,7 @@ Covers:
 """
 
 import asyncio
+import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -187,6 +188,24 @@ class TestTelegramChannel:
         assert len(call_args) == 2  # First with parse_mode, retry without
 
     @pytest.mark.asyncio
+    async def test_deliver_exception_receipt_and_log_never_leak_bot_token(self, caplog):
+        token = "123456:abcdefghijklmnopqrstuvwxyz123456789"
+        ch = TelegramChannel(bot_token=token, agent_id="agent-1")
+        outbound = OutboundMessage(session_id="s1", text="hello", chat_id="123456")
+
+        async def fail(method, body=None):
+            raise RuntimeError(f"POST https://api.telegram.org/bot{token}/{method} failed")
+
+        with patch.object(ch, "_call_api", new_callable=AsyncMock, side_effect=fail):
+            with caplog.at_level("ERROR", logger="agentos.channels.telegram"):
+                result = await ch.deliver(outbound)
+
+        assert result["success"] is False
+        assert token not in json.dumps(result)
+        assert token not in caplog.text
+        assert "[REDACTED]" in result["error"] or "***" in result["error"]
+
+    @pytest.mark.asyncio
     async def test_send_typing(self):
         ch = TelegramChannel(bot_token="test_token", agent_id="agent-1")
         with patch.object(ch, "_call_api", new_callable=AsyncMock, return_value={"ok": True}):
@@ -279,6 +298,7 @@ class TestChannelConfigModel:
             platform="telegram",
             agent_id="agent-1",
             encrypted_bot_token=encrypt("my-secret-token"),
+            encrypted_app_token=encrypt("xapp-secondary-secret"),
             webhook_secret="wh-secret",
             enabled=True,
         )
@@ -292,6 +312,8 @@ class TestChannelConfigModel:
         assert loaded.platform == "telegram"
         assert loaded.encrypted_bot_token != "my-secret-token"  # Encrypted
         assert decrypt(loaded.encrypted_bot_token) == "my-secret-token"
+        assert loaded.encrypted_app_token != "xapp-secondary-secret"
+        assert decrypt(loaded.encrypted_app_token) == "xapp-secondary-secret"
         assert loaded.enabled is True
 
     @pytest.mark.asyncio
@@ -544,6 +566,271 @@ class TestChannelAPI:
         resp = client.patch(f"/api/channels/{channel_id}", json={"allowed_chat_ids": None})
         assert resp.status_code == 200
         assert resp.json()["allowed_chat_ids"] is None
+
+    def test_discord_slack_create_requires_explicit_access_selection(self, client, db_session):
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "discord",
+                "agent_id": "agent-discord-missing-access",
+                "bot_token": "token",
+                "enabled": False,
+            },
+        )
+        assert resp.status_code == 422
+        assert "explicit access selection" in resp.json()["detail"]
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "discord",
+                "agent_id": "agent-discord-open",
+                "bot_token": "token",
+                "enabled": False,
+                "allowed_chat_ids": None,
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["allowed_chat_ids"] is None
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "slack",
+                "agent_id": "agent-slack-missing-access",
+                "bot_token": "xoxb-token",
+                "app_token": "xapp-token",
+                "enabled": False,
+            },
+        )
+        assert resp.status_code == 422
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "slack",
+                "agent_id": "agent-slack-restricted",
+                "bot_token": "xoxb-token",
+                "app_token": "xapp-token",
+                "enabled": False,
+                "allowed_chat_ids": [],
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["allowed_chat_ids"] == []
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "telegram",
+                "agent_id": "agent-telegram-implicit-open",
+                "bot_token": "token",
+                "enabled": False,
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["allowed_chat_ids"] is None
+
+    def test_platform_specific_mode_validation(self, client, db_session):
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "zalo_oa",
+                "agent_id": "agent-1",
+                "bot_token": "token",
+                "mode": "polling",
+                "enabled": False,
+            },
+        )
+        assert resp.status_code == 422
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "discord",
+                "allowed_chat_ids": None,
+                "agent_id": "agent-1",
+                "bot_token": "token",
+                "mode": "webhook",
+                "enabled": False,
+            },
+        )
+        assert resp.status_code == 422
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "discord",
+                "allowed_chat_ids": None,
+                "agent_id": "agent-1",
+                "bot_token": "token",
+                "mode": "gateway",
+                "enabled": False,
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json()["mode"] == "gateway"
+        assert resp.json()["supported_modes"] == ["gateway"]
+
+    def test_slack_app_token_is_present_only_and_socket_requires_it_when_enabled(
+        self, client, db_session
+    ):
+        bot_secret = "xoxb-test-secret"
+        app_secret = "xapp-test-secret"
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "slack",
+                "allowed_chat_ids": None,
+                "agent_id": "agent-1",
+                "bot_token": bot_secret,
+                "mode": "socket",
+                "enabled": True,
+            },
+        )
+        assert resp.status_code == 422
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "slack",
+                "allowed_chat_ids": None,
+                "agent_id": "agent-1",
+                "bot_token": bot_secret,
+                "app_token": app_secret,
+                "mode": "socket",
+                "enabled": False,
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["mode"] == "socket"
+        assert data["has_token"] is True
+        assert data["has_app_token"] is True
+        assert data["supported_modes"] == ["socket"]
+        raw = json.dumps(data)
+        assert bot_secret not in raw
+        assert app_secret not in raw
+
+    def test_token_update_and_clear_semantics(self, client, db_session):
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "slack",
+                "allowed_chat_ids": None,
+                "agent_id": "agent-1",
+                "bot_token": "xoxb-old",
+                "app_token": "xapp-old",
+                "webhook_secret": "hook-old",
+                "enabled": False,
+            },
+        )
+        assert resp.status_code == 200
+        channel_id = resp.json()["id"]
+
+        resp = client.patch(f"/api/channels/{channel_id}", json={})
+        assert resp.status_code == 200
+        assert resp.json()["has_token"] is True
+        assert resp.json()["has_app_token"] is True
+        assert resp.json()["has_webhook_secret"] is True
+
+        resp = client.patch(
+            f"/api/channels/{channel_id}",
+            json={"bot_token": "xoxb-new", "app_token": "xapp-new", "webhook_secret": "hook-new"},
+        )
+        assert resp.status_code == 200
+        raw = json.dumps(resp.json())
+        assert "xoxb-new" not in raw
+        assert "xapp-new" not in raw
+        assert "hook-new" not in raw
+
+        resp = client.patch(f"/api/channels/{channel_id}", json={"remove_app_token": True})
+        assert resp.status_code == 200
+        assert resp.json()["has_app_token"] is False
+
+        resp = client.patch(f"/api/channels/{channel_id}", json={"enabled": True})
+        assert resp.status_code == 422
+
+        resp = client.patch(f"/api/channels/{channel_id}", json={"remove_webhook_secret": True})
+        assert resp.status_code == 200
+        assert resp.json()["has_webhook_secret"] is False
+
+        resp = client.patch(f"/api/channels/{channel_id}", json={"remove_bot_token": True})
+        assert resp.status_code == 200
+        assert resp.json()["has_token"] is False
+
+        resp = client.patch(
+            f"/api/channels/{channel_id}",
+            json={"remove_bot_token": True, "bot_token": "xoxb-conflict"},
+        )
+        assert resp.status_code == 422
+
+    def test_extra_config_secret_keys_are_rejected_and_existing_projection_is_scrubbed(
+        self, client, db_session
+    ):
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "telegram",
+                "agent_id": "agent-1",
+                "bot_token": "token",
+                "enabled": False,
+                "extra_config": {"nested": {"api_key": "canary-secret"}},
+            },
+        )
+        assert resp.status_code == 422
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "telegram",
+                "agent_id": "agent-1",
+                "bot_token": "token",
+                "enabled": False,
+                "extra_config": {"note": "xoxb-123456789012-abcdefghijkl"},
+            },
+        )
+        assert resp.status_code == 422
+
+        resp = client.post(
+            "/api/channels",
+            json={
+                "platform": "slack",
+                "allowed_chat_ids": None,
+                "agent_id": "agent-1",
+                "bot_token": "xoxb-unusual-create-secret",
+                "app_token": "xapp-unusual-create-secret",
+                "enabled": False,
+                "extra_config": {"note": "xapp-unusual-create-secret"},
+            },
+        )
+        assert resp.status_code == 422
+
+        from agentos.api.channels import _config_to_out
+
+        config = ChannelConfig(
+            id="cfg-secret-projection",
+            platform="telegram",
+            agent_id="agent-1",
+            encrypted_bot_token=encrypt("bot-secret"),
+            enabled=False,
+            mode="polling",
+            extra_config=json.dumps(
+                {
+                    "password": "canary-secret",
+                    "nested": {"token": "canary-token"},
+                    "note": "bot-secret",
+                    "safe": "yes",
+                }
+            ),
+        )
+        projected = _config_to_out(config)
+        raw = json.dumps(projected.model_dump())
+        assert "canary-secret" not in raw
+        assert "canary-token" not in raw
+        assert "bot-secret" not in raw
+        assert projected.extra_config["note"] == "***"
+        assert projected.extra_config["safe"] == "yes"
 
     def test_update_agent_id_moves_channel(self, client, db_session):
         resp = client.post(

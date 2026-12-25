@@ -102,6 +102,13 @@ class ZaloBotChannel(Channel):
         if not self.webhook_secret:
             self.webhook_secret = hashlib.sha256(bot_token.encode()).hexdigest()[:32]
 
+    async def handshake(self) -> dict[str, Any]:
+        resp = await self._call_api("getMe", {})
+        if not resp.get("ok"):
+            raise RuntimeError(str(resp.get("description") or "Zalo Bot handshake failed"))
+        result = resp.get("result") or {}
+        return {"id": str(result.get("id", "")), "username": result.get("account_name")}
+
     async def receive(self, raw_payload: dict[str, Any]) -> InboundMessage | None:
         """Parse a Zalo Bot webhook payload into InboundMessage.
 
@@ -113,27 +120,28 @@ class ZaloBotChannel(Channel):
         """
         event_name = raw_payload.get("event_name", "")
         message = raw_payload.get("message", {})
+        event_id = str(raw_payload.get("update_id") or "") or None
 
         if event_name == "message.text.received":
             text = message.get("text", "")
             if not text:
                 return None
-            return self._inbound(message, text=text)
+            return self._inbound(message, text=text, event_id=event_id)
 
         if event_name in _SUPPORTED_MEDIA_EVENTS:
-            return self._inbound_media(message, event_name)
+            return self._inbound_media(message, event_name, event_id=event_id)
 
         if event_name == "message.link.received":
             # Links arrive as their own event — treat as text so the agent
             # sees the URL the user shared.
             text = str(message.get("caption") or message.get("link_url") or "").strip()
             if text:
-                return self._inbound(message, text=text)
+                return self._inbound(message, text=text, event_id=event_id)
             return None
 
         if event_name.startswith("message.") and event_name.endswith(".received"):
             # sticker/voice/unsupported — visible notice, no run.
-            return self._inbound(message, notice=_UNSUPPORTED_NOTICE)
+            return self._inbound(message, notice=_UNSUPPORTED_NOTICE, event_id=event_id)
 
         return None
 
@@ -143,31 +151,41 @@ class ZaloBotChannel(Channel):
         text: str = "",
         attachments: list[Attachment] | None = None,
         notice: str | None = None,
+        event_id: str | None = None,
     ) -> InboundMessage | None:
         chat = message.get("chat", {})
         chat_id = chat.get("id", "")
         from_user = message.get("from", {})
         if from_user.get("is_bot") or not chat_id:
             return None
+        message_id = str(message.get("message_id", ""))
         return InboundMessage(
             channel=self.platform,
             bot_id=self.agent_id,
             external_user_id=chat_id,
             text=text,
-            message_id=str(message.get("message_id", "")),
+            message_id=message_id,
             session_id=None,
             new_session=False,
             attachments=attachments,
             notice=notice,
+            **self._inbound_metadata(
+                chat_id=str(chat_id),
+                actor_id=str(from_user.get("id") or "") or None,
+                event_id=event_id or message_id,
+                reply_to_message_id=message_id,
+            ),
         )
 
-    def _inbound_media(self, message: dict[str, Any], event_name: str) -> InboundMessage | None:
+    def _inbound_media(
+        self, message: dict[str, Any], event_name: str, event_id: str | None = None
+    ) -> InboundMessage | None:
         """Stage an image/file event as a deferred attachment."""
         caption = str(message.get("caption") or "").strip()[:CAPTION_MAX_CHARS]
         if event_name == "message.image.received":
             url = str(message.get("photo_url") or "")
             if not url:
-                return self._inbound(message, notice=_UNSUPPORTED_NOTICE)
+                return self._inbound(message, notice=_UNSUPPORTED_NOTICE, event_id=event_id)
             att = Attachment(
                 type="image",
                 mime_type="image/jpeg",
@@ -178,7 +196,7 @@ class ZaloBotChannel(Channel):
         else:
             url = str(message.get("file_url") or "")
             if not url:
-                return self._inbound(message, notice=_UNSUPPORTED_NOTICE)
+                return self._inbound(message, notice=_UNSUPPORTED_NOTICE, event_id=event_id)
             filename = sanitize_filename(message.get("file_name"), fallback="file")
             att = Attachment(
                 type="file",
@@ -194,6 +212,7 @@ class ZaloBotChannel(Channel):
             message,
             text=caption or "[sent an attachment]",
             attachments=[att],
+            event_id=event_id,
         )
 
     async def materialize_attachments(self, inbound: InboundMessage) -> None:
@@ -236,8 +255,12 @@ class ZaloBotChannel(Channel):
                 kept.append(att)
             except MediaError as exc:
                 failures.append(f"{att.filename}: {exc}")
-            except Exception:
-                log.exception("Zalo Bot: media download failed for %s", att.filename)
+            except Exception as exc:
+                log.error(
+                    "Zalo Bot: media download failed for %s — %s",
+                    att.filename,
+                    self._redact_exception(exc),
+                )
                 failures.append(f"{att.filename}: download failed")
         inbound.attachments = kept
         if failures:
@@ -266,7 +289,7 @@ class ZaloBotChannel(Channel):
                 )
                 if isinstance(resp, dict):
                     if not resp.get("ok", True):
-                        err = resp.get("description", "unknown error")
+                        err = self._redact_text(resp.get("description") or "unknown error")
                         log.error("Zalo Bot sendMessage failed: %s", err)
                         parts.append({"kind": "text", "status": "failed", "error": err[:300]})
                         return {
@@ -280,11 +303,11 @@ class ZaloBotChannel(Channel):
                     )
                 parts.append({"kind": "text", "status": "sent", "message_id": last_message_id})
             except Exception as e:
-                log.error("Zalo Bot deliver failed: %r", e)
+                log.error("Zalo Bot deliver failed: %s", self._redact_exception(e))
                 parts.append({"kind": "text", "status": "uncertain", "error": type(e).__name__})
                 return {
                     "success": False,
-                    "error": str(e),
+                    "error": self._redact_exception(e),
                     "message_id": last_message_id,
                     "parts": parts,
                     "uncertain": True,
@@ -318,7 +341,7 @@ class ZaloBotChannel(Channel):
                 method, fields, file_field, filename, mime or None, f.data
             )
         except Exception as e:
-            log.error("Zalo Bot file send failed (%s): %r", filename, e)
+            log.error("Zalo Bot file send failed (%s): %s", filename, self._redact_exception(e))
             return {
                 "kind": "file",
                 "file_id": f.id,
@@ -327,7 +350,7 @@ class ZaloBotChannel(Channel):
                 "error": type(e).__name__,
             }
         if isinstance(resp, dict) and resp.get("ok") is False:
-            err = str(resp.get("description") or "send rejected")[:300]
+            err = self._redact_text(resp.get("description") or "send rejected")[:300]
             return {
                 "kind": "file",
                 "file_id": f.id,
@@ -440,12 +463,17 @@ class ZaloBotChannel(Channel):
                     if not resp.get("ok", False):
                         if resp.get("error_code") == 408:
                             error_backoff = 5  # reset on success-ish
+                            if self.lifecycle_state == "reconnecting":
+                                self._set_lifecycle("ready")
                             continue  # No updates during long-poll — normal, poll again
-                        desc = resp.get("description", "unknown error")
+                        desc = self._redact_text(resp.get("description") or "unknown error")
+                        self._set_lifecycle("reconnecting", desc)
                         log.error("Zalo Bot getUpdates failed: %s", desc)
                         await asyncio.sleep(error_backoff)
                         error_backoff = min(error_backoff * 2, 300)  # cap at 5 min
                         continue
+                    if self.lifecycle_state == "reconnecting":
+                        self._set_lifecycle("ready")
                     result = resp.get("result")
                     error_backoff = 5  # reset on success
                     # Real API: result is a single event object
@@ -465,7 +493,8 @@ class ZaloBotChannel(Channel):
                 log.info("Zalo Bot poll loop cancelled for agent %s", self.agent_id)
                 raise
             except Exception as e:
-                log.error("Zalo Bot poll loop error: %r", e)
+                self._set_lifecycle("reconnecting", e)
+                log.error("Zalo Bot poll loop error: %s", self._redact_exception(e))
                 await asyncio.sleep(error_backoff)
                 error_backoff = min(error_backoff * 2, 300)  # cap at 5 min
 
@@ -516,72 +545,37 @@ class ZaloBotChannel(Channel):
                 )
                 return
 
-            # Download deferred media bytes now that access is confirmed.
-            await self.materialize_attachments(inbound)
-            notice_only = (
-                inbound.notice
-                and not inbound.attachments
-                and inbound.text.strip() in ("", "[sent an attachment]")
-            )
-            if notice_only:
+            # Durable admission (v0.2.10 W2/D05) — same seam as Telegram:
+            # commit before heavy work, FIFO lane owns media/run/delivery.
+            from .admission import AdmissionOverload, admit_and_drain, serialize_inbound_payload
+
+            chat_id = inbound.external_user_id
+            connection = self.channel_config_id or self.agent_id
+            event_identity = str(update.get("update_id") or inbound.message_id)
+            try:
+                await admit_and_drain(
+                    platform="zalo_bot",
+                    channel_config_id=self.channel_config_id,
+                    agent_id=self.agent_id,
+                    conversation_key=inbound.conversation_key or f"zalo_bot:{connection}:{chat_id}",
+                    actor_id=inbound.actor_id
+                    or str(((update.get("message") or {}).get("from") or {}).get("id", "")),
+                    event_id=inbound.event_id or event_identity,
+                    dedup_key=f"zalo_bot:{connection}:{event_identity}",
+                    payload=serialize_inbound_payload(inbound, self._secret_values()),
+                )
+            except AdmissionOverload as exc:
+                log.error("Zalo Bot: admission refused — %s", self._redact_exception(exc))
                 await self.deliver(
                     OutboundMessage(
                         session_id="",
-                        text=inbound.notice or "",
-                        chat_id=inbound.external_user_id,
-                    )
-                )
-                return
-
-            log.info(
-                "Zalo Bot: processing update from %s: %s",
-                inbound.external_user_id,
-                inbound.text[:50],
-            )
-            await self.send_typing(inbound.external_user_id)
-
-            from ..channel_outbound import deliver_run_reply
-            from ..run_manager import get_run, start_run
-
-            result = await start_run(
-                agent_id=self.agent_id,
-                text=inbound.text,
-                user_id=inbound.external_user_id,
-                channel="zalo_bot",
-                trigger="user_message",
-                attachments=inbound.attachments or None,
-            )
-
-            # Wait for the run to complete so we can deliver the reply
-            run_id = result.get("run_id")
-            if run_id:
-                ctx = get_run(run_id)
-                if ctx:
-                    await ctx.task
-                    log.info("Zalo Bot: agent run status=%s", ctx.status)
-                else:
-                    log.warning("Zalo Bot: run context not found for %s", run_id)
-                await deliver_run_reply(
-                    self,
-                    run_id=run_id,
-                    session_id=result["session_id"],
-                    chat_id=inbound.external_user_id,
-                    reply_to_message_id=inbound.message_id,
-                )
-
-            # A download-failure notice on a captioned message still gets a
-            # visible reply after the agent's answer.
-            if inbound.notice:
-                await self.deliver(
-                    OutboundMessage(
-                        session_id="",
-                        text=inbound.notice,
-                        chat_id=inbound.external_user_id,
+                        text="I'm overloaded right now — please try again in a little while.",
+                        chat_id=chat_id,
                     )
                 )
 
-        except Exception:
-            log.error("Zalo Bot: failed to process update", exc_info=True)
+        except Exception as exc:
+            log.error("Zalo Bot: failed to process update\n%s", self._redact_exception_trace(exc))
 
     def format_text(self, text: str) -> str:
         """Zalo Bot supports markdown — pass through."""
