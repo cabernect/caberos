@@ -602,3 +602,40 @@ Two further P2 findings, both verified against source and fixed.
   helper (`5a15cbeb45a8`): 90 passed (12 contract including the round-2
   interruption suite, 78 desktop).
 - No Python source changed; native-only round.
+
+## Round 4 — review follow-up (same day)
+
+Two further P2 findings, both verified against source and fixed.
+
+1. **Accepted launch misreported as cancelled (P2).** Verified: the
+   round-3 poll-loop check propagated `cancelled` even when `open(1)` had
+   already succeeded — but an accepted launch is undispatchable, so
+   `cancelled` lied about desktop state. What Stop actually cut short is
+   verification. Fixed: interruption during the poll now returns
+   `{"ok": true, "accepted": true, "verified": false}` with an honest
+   detail string. The pre-open recheck remains truthful cancellation —
+   nothing has happened yet at that point.
+2. **No happens-before between down-post and cleanup up-post (P2).**
+   Verified: the round-3 flag ordering fixed the false-flag window, but
+   the worker's down post and cleanup's recovery up are on different
+   threads with no serialization — preempted between flag-store and post,
+   the down can reach the window server AFTER the recovery up. Fixed with
+   `INPUT_POST_MUTEX` serializing every down/up pair across threads, plus
+   an interruption re-check INSIDE the lock: entering the critical section
+   after cleanup already ran means the down never posts at all. Either
+   ordering is now correct — cleanup-first suppresses the down,
+   worker-first guarantees the up follows it. The same serialization now
+   wraps the click down/up pair and key-chord pair (same stuck-input
+   failure shape, microseconds wide). Residual boundary, inherent: a
+   SIGKILL landing mid-post is outside any userspace design; the graceful
+   EOF/shutdown paths are covered. Verification boundary: structural —
+   the reviewer's controlled-preemption doubles demonstrated the hole;
+   the fix's correctness argument is the mutex discipline above, and no
+   live input was posted here.
+
+### Validation this round
+
+- Helper `cargo test`: 15 passed, 2 ignored.
+- Backend contract + desktop tests against the freshly signed/installed
+  helper (`88211e7bdc03`): 90 passed.
+- No Python source changed; native-only round.

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use accessibility::ui_element::AXUIElement;
@@ -925,8 +926,14 @@ fn perform_key_chord(keys: &[String]) -> Result<()> {
         .map_err(|_| err(ERR_HELPER, "cannot allocate key press"))?;
     down.set_flags(flags);
     up.set_flags(flags);
-    down.post(CGEventTapLocation::HID);
-    up.post(CGEventTapLocation::HID);
+    // Same serialization as mouse input: a stuck modifier key is the same
+    // failure shape as a stuck mouse button.
+    {
+        let _guard = post_lock();
+        check_input_interrupted()?;
+        down.post(CGEventTapLocation::HID);
+        up.post(CGEventTapLocation::HID);
+    }
     Ok(())
 }
 
@@ -1013,9 +1020,15 @@ fn mouse_move_and_click(x: f64, y: f64) -> Result<()> {
     let up = CGEvent::new_mouse_event(source, CGEventType::LeftMouseUp, point, CGMouseButton::Left)
         .map_err(|_| err(ERR_HELPER, "cannot allocate mouse release"))?;
     smooth_mouse_move(x, y)?;
-    check_input_interrupted()?;
-    down.post(CGEventTapLocation::HID);
-    up.post(CGEventTapLocation::HID);
+    // The pair posts as one serialized unit: cleanup either precedes it
+    // (and the in-lock re-check suppresses the down entirely) or follows
+    // it — it can never slip between down and up.
+    {
+        let _guard = post_lock();
+        check_input_interrupted()?;
+        down.post(CGEventTapLocation::HID);
+        up.post(CGEventTapLocation::HID);
+    }
     Ok(())
 }
 
@@ -1034,13 +1047,16 @@ fn mouse_drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<()> {
         CGMouseButton::Left,
     )
     .map_err(|_| err(ERR_HELPER, "cannot allocate mouse press"))?;
-    // Tracked BEFORE the button goes down — never the other way round:
-    // disconnect cleanup reading the flag in the post→store window would
-    // see nothing held and exit without the recovery mouse-up, leaving the
-    // button stuck in the window server past process death. The reverse
-    // ordering costs at most a harmless extra mouse-up.
-    LEFT_MOUSE_HELD.store(true, Ordering::SeqCst);
-    down.post(CGEventTapLocation::HID);
+    // The down post is a critical section shared with cleanup: the flag is
+    // set BEFORE the post, the interruption re-check happens INSIDE the
+    // lock, and cleanup cannot slip an up underneath this down. Entering
+    // after cleanup already ran means never posting the down at all.
+    {
+        let _guard = post_lock();
+        check_input_interrupted()?;
+        LEFT_MOUSE_HELD.store(true, Ordering::SeqCst);
+        down.post(CGEventTapLocation::HID);
+    }
     std::thread::sleep(std::time::Duration::from_millis(120));
     let mut interrupted = false;
     for (px, py) in glide_path(x1, y1, x2, y2) {
@@ -1474,7 +1490,19 @@ fn launch(params: &Value) -> Result<Value> {
     }
     for _ in 0..20 {
         std::thread::sleep(std::time::Duration::from_millis(250));
-        check_input_interrupted()?;
+        if crate::input_interrupted() {
+            // open(1) already succeeded — the launch is undispatchably
+            // accepted and cancellation cannot retroactively undispatch
+            // it. What Stop actually cut short is VERIFICATION, so report
+            // honest uncertainty rather than a cancelled lie.
+            return Ok(json!({
+                "ok": true,
+                "launched": name,
+                "accepted": true,
+                "verified": false,
+                "detail": "launch accepted but unverified — ownership released before the process appeared",
+            }));
+        }
         if let Ok((pid, running_name)) = resolve_app(spec) {
             return Ok(json!({"ok": true, "launched": running_name, "pid": pid}));
         }
@@ -1931,11 +1959,31 @@ fn perform_element_action(el: &AXUIElement, atype: &str, action: &Value) -> Resu
 /// down+up as one atomic pair.
 static LEFT_MOUSE_HELD: AtomicBool = AtomicBool::new(false);
 
+/// Serializes every down/up post pair across worker and cleanup threads.
+/// Without it there is no happens-before between the worker's mouse-down
+/// and cleanup's recovery mouse-up: preempted between flag-store and post,
+/// the worker's down can reach the window server AFTER the recovery up —
+/// a stuck button with correct-looking flags. The mutex alone is not
+/// sufficient either: the worker must re-check interruption INSIDE it, or
+/// a post-cleanup entry would still post a down nobody ever matches.
+static INPUT_POST_MUTEX: Mutex<()> = Mutex::new(());
+
+fn post_lock() -> MutexGuard<'static, ()> {
+    // A poisoned lock means a worker panicked mid-post; the flag — not the
+    // lock — is the held-input truth, so recovering is safe here.
+    INPUT_POST_MUTEX.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Release anything held, best-effort. Called from the reader thread the
 /// instant release_input/shutdown arrives — while input is still executing
 /// on the worker — so a cancelled drag can never leave the button stuck.
 /// An extra mouse-up is harmless; a missing one is a stuck cursor.
 pub fn release_held_input_now() {
+    // Serialized with the worker's down post: either the down already
+    // reached the window server (and this up correctly follows it) or the
+    // worker is still outside its critical section — where its in-lock
+    // interruption re-check now guarantees the down never posts at all.
+    let _guard = post_lock();
     if LEFT_MOUSE_HELD.swap(false, Ordering::SeqCst) {
         let Ok(pos) = cursor_position() else { return };
         let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
