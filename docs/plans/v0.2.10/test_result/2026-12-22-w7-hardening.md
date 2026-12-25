@@ -569,3 +569,36 @@ against source, reproduced red, and fixed.
   verification of the signed binary made pipe ordering nondeterministic.
   Pipe order, not wall-clock, defines submission order: a request whose
   write lands after `release_input` is legitimately post-release input.
+
+## Round 3 — review follow-up (same day)
+
+Two further P2 findings, both verified against source and fixed.
+
+1. **In-flight activate/launch mutated after Stop (P2).** Verified:
+   worker-level stale rejection covers queued requests, but once dispatch
+   begins, `activate` resolved the app (blocking) and activated with no
+   recheck; `launch` had the same unchecked resolve → activate shape in
+   its already-running branch, invoked `open(1)` without a check, and
+   polled up to 5s for the process with no interruption awareness. Fixed:
+   both functions recheck immediately before `activateWithOptions` and
+   before invoking `open`, and the poll loop aborts for dead ownership.
+   Verification boundary: structural placement of the same machinery the
+   protocol tests exercise — the reviewer's OS-double reproduction
+   confirmed the hole; no live activation/launch was performed here.
+2. **EOF cleanup mouse-down ordering race (P2).** Verified: `mouse_drag`
+   posted `LeftMouseDown` BEFORE setting `LEFT_MOUSE_HELD`; disconnect
+   cleanup in that window saw nothing held and exited without the
+   recovery mouse-up — stuck button past process death. Fixed: the held
+   flag is now set BEFORE the down post, so the flag is never false while
+   the button is physically down; the reverse ordering costs at most a
+   harmless extra mouse-up. Note: `CGEvent.post` is fire-and-forget in
+   core-graphics (no failure return), so allocation failure is the only
+   pre-post error path and already errors out before the flag is set.
+
+### Validation this round
+
+- Helper `cargo test`: 15 passed, 2 ignored.
+- Backend contract + desktop tests against the freshly signed/installed
+  helper (`5a15cbeb45a8`): 90 passed (12 contract including the round-2
+  interruption suite, 78 desktop).
+- No Python source changed; native-only round.

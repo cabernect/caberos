@@ -1034,10 +1034,13 @@ fn mouse_drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<()> {
         CGMouseButton::Left,
     )
     .map_err(|_| err(ERR_HELPER, "cannot allocate mouse press"))?;
-    down.post(CGEventTapLocation::HID);
-    // Tracked from the moment the button goes down: release_input must be
-    // able to unstick it even if this gesture is interrupted mid-glide.
+    // Tracked BEFORE the button goes down — never the other way round:
+    // disconnect cleanup reading the flag in the post→store window would
+    // see nothing held and exit without the recovery mouse-up, leaving the
+    // button stuck in the window server past process death. The reverse
+    // ordering costs at most a harmless extra mouse-up.
     LEFT_MOUSE_HELD.store(true, Ordering::SeqCst);
+    down.post(CGEventTapLocation::HID);
     std::thread::sleep(std::time::Duration::from_millis(120));
     let mut interrupted = false;
     for (px, py) in glide_path(x1, y1, x2, y2) {
@@ -1430,6 +1433,9 @@ fn activate(params: &Value) -> Result<Value> {
     let (pid, name) = resolve_app(spec)?;
     let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
         .ok_or_else(|| err(ERR_INVALID, format!("app {name} is not running")))?;
+    // Resolution is blocking — ownership can die underneath it. Activation
+    // is a desktop mutation; recheck at the point of no return.
+    check_input_interrupted()?;
     let ok = app.activateWithOptions(NSApplicationActivationOptions::empty());
     if !ok {
         return Err(err(ERR_HELPER, format!("could not activate {name}")));
@@ -1450,9 +1456,11 @@ fn launch(params: &Value) -> Result<Value> {
     if let Ok((pid, running_name)) = resolve_app(spec) {
         let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
             .ok_or_else(|| err(ERR_HELPER, format!("app {running_name} vanished")))?;
+        check_input_interrupted()?;
         app.activateWithOptions(NSApplicationActivationOptions::empty());
         return Ok(json!({"ok": true, "launched": running_name, "pid": pid, "already_running": true}));
     }
+    check_input_interrupted()?;
     let status = std::process::Command::new("/usr/bin/open")
         .arg("-a")
         .arg(name)
@@ -1466,6 +1474,7 @@ fn launch(params: &Value) -> Result<Value> {
     }
     for _ in 0..20 {
         std::thread::sleep(std::time::Duration::from_millis(250));
+        check_input_interrupted()?;
         if let Ok((pid, running_name)) = resolve_app(spec) {
             return Ok(json!({"ok": true, "launched": running_name, "pid": pid}));
         }
