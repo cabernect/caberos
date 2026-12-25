@@ -1097,6 +1097,9 @@ fn scroll_at(x: f64, y: f64, direction: &str, amount: i32) -> Result<()> {
 fn ax_press_or_click(el: &AXUIElement) -> Result<()> {
     let actions = ax_actions(el);
     if actions.iter().any(|a| a == "AXPress") {
+        // Recheck after every blocking lookup: validation latency is exactly
+        // the window in which Stop lands — mutation is the point of no return.
+        check_input_interrupted()?;
         el.perform_action(&CFString::new("AXPress"))
             .map_err(|e| err(ERR_HELPER, format!("AXPress failed: {e}")))?;
         return Ok(());
@@ -1131,6 +1134,7 @@ fn set_ax_text(el: &AXUIElement, text: &str) -> Result<()> {
     if check != axsys::kAXErrorSuccess || settable == 0 {
         return Err(err(ERR_INVALID, "element does not accept text input"));
     }
+    check_input_interrupted()?;
     let set = unsafe {
         axsys::AXUIElementSetAttributeValue(
             el.as_concrete_TypeRef(),

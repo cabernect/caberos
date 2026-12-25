@@ -150,6 +150,11 @@ class TestInputInterruption:
         import time
 
         monkeypatch.setenv("CABEROS_HELPER_TEST_HOOKS", "1")
+        # Spawn + initialize BEFORE the race: first execution of a signed
+        # binary can take seconds (Gatekeeper verification), and the pipe —
+        # not the clock — defines submission order. A request whose write
+        # lands after release_input is legitimately post-release input.
+        await adapter.permissions()
         slow = asyncio.create_task(adapter.call("_test_slow_input", {"ms": 4000}, timeout=10.0))
         await asyncio.sleep(0.4)  # let the request reach the worker
         start = time.monotonic()
@@ -159,3 +164,59 @@ class TestInputInterruption:
         with pytest.raises(DesktopError) as err:
             await slow
         assert err.value.code == "cancelled"
+
+    async def test_stale_queued_work_never_executes(self, adapter, monkeypatch):
+        """Requests read BEFORE a release must not execute after it — even
+        when they were still queued behind in-flight input. activate/launch/
+        observe are mutations or wasted work for a dead owner; the worker
+        must reject stale-stamped items with 'cancelled' before dispatch.
+        """
+        monkeypatch.setenv("CABEROS_HELPER_TEST_HOOKS", "1")
+        await adapter.permissions()
+        slow = asyncio.create_task(adapter.call("_test_slow_input", {"ms": 2000}, timeout=10.0))
+        await asyncio.sleep(0.4)
+        # Queue behind the in-flight input: a harmless read and more input.
+        queued_read = asyncio.create_task(adapter.call("permissions", timeout=10.0))
+        queued_input = asyncio.create_task(
+            adapter.call("_test_slow_input", {"ms": 1000}, timeout=10.0)
+        )
+        await asyncio.sleep(0.2)  # both writes land on the pipe before release
+        await adapter.release_held_input()
+        for task in (queued_read, queued_input):
+            with pytest.raises(DesktopError) as err:
+                await task
+            assert err.value.code == "cancelled", f"stale queued work executed: {err.value.code}"
+        with pytest.raises(DesktopError):
+            await slow
+
+    async def test_post_release_work_executes_normally(self, adapter, monkeypatch):
+        """The generation reset must not poison later work: requests written
+        AFTER release_input are new-generation and execute normally."""
+        monkeypatch.setenv("CABEROS_HELPER_TEST_HOOKS", "1")
+        await adapter.permissions()
+        slow = asyncio.create_task(adapter.call("_test_slow_input", {"ms": 2000}, timeout=10.0))
+        await asyncio.sleep(0.4)
+        await adapter.release_held_input()
+        with pytest.raises(DesktopError):
+            await slow
+        result = await adapter.call("_test_slow_input", {"ms": 100}, timeout=10.0)
+        assert result.get("ok") is True
+
+    async def test_eof_exits_promptly_with_inflight_input(self, adapter, monkeypatch):
+        """Parent disconnect: closing stdin while input is in flight must
+        terminate the helper promptly — invalidating input and releasing
+        held state rather than abandoning a stuck button."""
+        import time
+
+        monkeypatch.setenv("CABEROS_HELPER_TEST_HOOKS", "1")
+        await adapter.permissions()
+        slow = asyncio.create_task(adapter.call("_test_slow_input", {"ms": 8000}, timeout=30.0))
+        await asyncio.sleep(0.4)
+        proc = adapter._proc
+        assert proc is not None and proc.stdin is not None
+        proc.stdin.close()
+        start = time.monotonic()
+        await asyncio.wait_for(proc.wait(), timeout=5.0)
+        elapsed = time.monotonic() - start
+        assert elapsed < 4.0, f"helper outlived its parent by {elapsed:.2f}s"
+        slow.cancel()

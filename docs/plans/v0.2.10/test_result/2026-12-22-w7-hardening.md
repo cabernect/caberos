@@ -515,3 +515,57 @@ was attempted at any point.
 - The helper crate is not rustfmt-gated in CI and was not rustfmt-clean at
   baseline; new code follows the surrounding style without reformatting
   unrelated lines.
+
+## Round 2 — review follow-up (same day)
+
+Two further findings arrived after the round-1 push; both were verified
+against source, reproduced red, and fixed.
+
+1. **Stop missed native AX mutations and queued non-input work (P1).**
+   Verified: `ax_press_or_click` performed `AXPress` and `set_ax_text`
+   performed `AXUIElementSetAttributeValue` with no interruption check
+   anywhere, after blocking validation (AX resolution, fingerprint) —
+   exactly the window in which Stop lands. The worker loop also dispatched
+   every queued request regardless of generation, so stale `activate`/
+   `launch` mutations reached their handlers. Red test
+   `test_stale_queued_work_never_executes`: queued `permissions` executed
+   normally after release. Fixed in three places:
+   - the worker rejects any item whose arrival generation is stale with
+     `cancelled` BEFORE dispatch — uniform across methods, so queued
+     activate/launch/observe never execute for dead ownership;
+   - `ax_press_or_click` rechecks immediately before `AXPress`;
+   - `set_ax_text` rechecks immediately before `AXUIElementSetAttributeValue`.
+   CGEvent paths already rechecked inside their loops/posting functions;
+   the irreducible microsecond window between a final check and its single
+   native call is inherent to any pre-mutation check design. Verification
+   boundary: the AX rechecks are structural (same machinery the protocol
+   tests exercise) — exercising them end-to-end needs inert OS doubles,
+   which the reviewer used; no live input was posted here either.
+2. **Parent disconnect bypassed held-input cleanup (P2).** Verified: the
+   reader loop's EOF/read-error exits returned from `main` without
+   invalidating input or releasing held state — a drag in progress would
+   leave the mouse button down in the window server past process death.
+   Fixed: every exit from the reader loop now runs `interrupt_input()`
+   before return — generation invalidation plus a synchronous held-button
+   release on the reader thread (idempotent; an extra mouse-up is harmless,
+   a missing one is a stuck cursor). `test_eof_exits_promptly_with_inflight_input`
+   pins prompt termination on disconnect; the release itself shares
+   `release_held_input_now`, already exercised by the release-path tests.
+
+### Validation this round
+
+- Red-first: stale-queue test failed exactly as the reviewer demonstrated
+  (queued work executed post-release); green after the fix.
+- Backend contract tests against the freshly signed/installed helper
+  (`b99f3a57983c`): 12 passed — including the new
+  `test_stale_queued_work_never_executes`, `test_post_release_work_executes_normally`
+  (generation reset must not poison later work) and EOF regression pins.
+- Helper `cargo test`: 15 passed, 2 ignored.
+- Backend `pytest tests/test_desktop.py`: 78 passed. Ruff lint/format clean.
+- No Python source changed this round (native + tests only); the full
+  backend suite is unaffected beyond the contract tests above.
+- Also included: a test-robustness fix from round 1 — interruption tests
+  now spawn/initialize before the race, because first-exec signature
+  verification of the signed binary made pipe ordering nondeterministic.
+  Pipe order, not wall-clock, defines submission order: a request whose
+  write lands after `release_input` is legitimately post-release input.

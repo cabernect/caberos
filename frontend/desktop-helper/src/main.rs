@@ -114,6 +114,20 @@ fn main() {
     std::thread::spawn(move || {
         while let Ok(item) = rx.recv() {
             set_dispatch_generation(item.generation);
+            // Stale work never dispatches: anything read before the last
+            // release belongs to dead ownership — including queued
+            // activate/launch mutations and wasted observations.
+            if item.generation != current_generation() {
+                let response = json!({
+                    "jsonrpc": "2.0", "id": item.id,
+                    "error": {"code": "cancelled", "message": "input cancelled — desktop ownership was released"}
+                })
+                .to_string();
+                if write_response(&response, &worker_lock).is_err() {
+                    return;
+                }
+                continue;
+            }
             // A panic must not kill the worker silently — before threading,
             // a panic crashed the process and surfaced as helper death;
             // a dead worker would hang every later request until timeout.
@@ -180,4 +194,10 @@ fn main() {
             break;
         }
     }
+    // Parent disconnect — EOF, read error or a broken pipe — is a release
+    // event whether or not one was ever sent: invalidate in-flight input
+    // and post any held mouse-up NOW, because process exit alone does not
+    // retract events already delivered to the window server. A drag in
+    // progress must never survive its owner.
+    interrupt_input();
 }
