@@ -105,8 +105,13 @@ function AppContent() {
         retrying={gatewayReady === false}
         error={gatewayError}
         onRetry={() => {
-          setGatewayReady(null);
-          setGatewayAttempt((attempt) => attempt + 1);
+          // The gateway may never have started (port conflict, spawn
+          // failure) — re-attempt startup, not just the health check.
+          void api.retryGateway().finally(() => {
+            setGatewayError(null);
+            setGatewayReady(null);
+            setGatewayAttempt((attempt) => attempt + 1);
+          });
         }}
       />
     );

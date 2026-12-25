@@ -469,6 +469,10 @@ export const api = {
     isDesktopShell
       ? invoke<string | null>("gateway_error").catch(() => null)
       : Promise.resolve(null),
+  retryGateway: () =>
+    isDesktopShell
+      ? invoke<void>("retry_gateway").catch(() => undefined)
+      : Promise.resolve(),
 
   // Auth
   login: (username: string, password: string) =>
