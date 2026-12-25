@@ -69,15 +69,17 @@ def _candidate_paths() -> list[Path]:
     on_path = shutil.which("caberos-desktop-helper")
     if on_path:
         candidates.append(Path(on_path))
-    # Dev convenience: the helper builds inside the Tauri workspace.
+    # Dev convenience: the helper builds from its own standalone crate
+    # (separate from the Tauri app crate — multiple bin targets there made
+    # tauri build swap the app binary for the helper).
     here = Path(__file__).resolve()
     for parent in here.parents:
-        if (parent / "frontend" / "src-tauri").is_dir():
+        if (parent / "frontend" / "desktop-helper").is_dir():
             for profile in ("release", "debug"):
                 candidates.append(
                     parent
                     / "frontend"
-                    / "src-tauri"
+                    / "desktop-helper"
                     / "target"
                     / profile
                     / "caberos-desktop-helper"

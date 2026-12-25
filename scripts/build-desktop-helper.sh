@@ -27,15 +27,21 @@ PROFILE="${1:-debug}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC_TAURI="$ROOT/frontend/src-tauri"
 INSTALL_DIR="$HOME/Library/Application Support/CaberOS/bin"
-TARGET_BIN="$SRC_TAURI/target/$PROFILE/caberos-desktop-helper"
+HELPER_CRATE="$ROOT/frontend/desktop-helper"
+TARGET_BIN="$HELPER_CRATE/target/$PROFILE/caberos-desktop-helper"
 
 if [ "$PROFILE" = "release" ]; then
-    (cd "$SRC_TAURI" && cargo build --release --bin caberos-desktop-helper)
+    (cd "$HELPER_CRATE" && cargo build --release)
 else
-    (cd "$SRC_TAURI" && cargo build --bin caberos-desktop-helper)
+    (cd "$HELPER_CRATE" && cargo build)
 fi
 
-IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(.*\)"/\1/p' | head -1)"
+# Prefer the project's self-signed identity so dev and packaged builds share
+# one TCC identity (one grant covers both). Fall back to any identity.
+IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(.*\)"/\1/p' | grep -x 'CaberOS Code Signing' | head -1)"
+if [ -z "$IDENTITY" ]; then
+    IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(.*\)"/\1/p' | head -1)"
+fi
 if [ -n "$IDENTITY" ]; then
     codesign --force --sign "$IDENTITY" --identifier com.caberos.desktop-helper "$TARGET_BIN"
     echo "signed with: $IDENTITY"
