@@ -689,6 +689,21 @@ class TestToolValidation:
         assert "saved to artifacts/desktop/" in out["screenshot_note"]
         assert list((tmp_path / "artifacts" / "desktop").glob("shot-*.png"))
 
+    async def test_screenshot_write_contained_when_artifacts_is_symlink(self, tmp_path):
+        """A symlinked artifacts dir must not receive screenshot bytes outside
+        the workspace — the write is refused, the observation still succeeds."""
+        reg, _ = _desktop()
+        workspace = tmp_path / "ws"
+        workspace.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (workspace / "artifacts").symlink_to(outside, target_is_directory=True)
+        kw = _kwargs(reg, supports_vision=True, workspace_path=str(workspace))
+        out = await computer_tools.computer_observe({"app": "TextEdit", "screenshot": True}, **kw)
+        assert out["ok"] is True
+        assert not list(outside.iterdir()), "screenshot bytes escaped the workspace"
+        assert "path" not in out.get("screenshot", {})
+
     async def test_screenshot_without_workspace_still_observes(self):
         reg, _ = _desktop()
         kw = _kwargs(reg, supports_vision=True)
@@ -823,6 +838,48 @@ class TestMediation:
         ).scalar_one()
         assert "base64" not in audit.result
         assert "_model_content" not in audit.result
+
+    async def test_desktop_observation_audit_excludes_screen_contents(
+        self, db, workspace, desktop_reg
+    ):
+        """Raw accessibility text/values are screen contents — D10 audits are
+        metadata-only. The model output keeps the tree; the audit row must not."""
+        reg, adapter = desktop_reg
+        app = adapter.apps[0]
+        adapter.set_elements(
+            app.pid,
+            1,
+            [
+                DesktopElement(
+                    path=(0, 0),
+                    role="AXTextField",
+                    title="Name",
+                    value="synthetic-private-value-9f3a",
+                    x=10,
+                    y=20,
+                    width=80,
+                    height=30,
+                )
+            ],
+        )
+        handler = SyscallHandler(db=db, workspace_path=workspace)
+        config = _agent_config(["computer_observe"])
+        config.yolo_mode = True
+        result = await handler.mediate(
+            call=ToolCall(id="obs-1", name="computer_observe", args={"app": "TextEdit"}),
+            session=_session(),
+            agent_config=config,
+            run_id="run-1",
+        )
+        assert result.allowed is True
+        # the model still receives the observation contents…
+        assert "synthetic-private-value-9f3a" in result.output["tree"]
+        audit = (
+            await db.execute(select(AuditRecord).where(AuditRecord.call_id == "obs-1"))
+        ).scalar_one()
+        # …but the audit record carries metadata only
+        assert "synthetic-private-value-9f3a" not in (audit.result or "")
+        assert '"tree"' not in (audit.result or "")
 
     async def test_desktop_approval_is_run_scoped(self, db, workspace, desktop_reg, monkeypatch):
         reg, adapter = desktop_reg
@@ -1175,9 +1232,11 @@ class TestOwnerRaces:
 
 
 class TestStopMidAction:
-    async def test_inflight_batch_completes_before_release_lands(self):
-        """Stop during an in-flight batch: input already being delivered is
-        not half-committed — the batch finishes, then ownership ends."""
+    async def test_release_does_not_queue_behind_inflight_input(self):
+        """Stop must reach the adapter immediately — release_held_input is
+        what interrupts native input, so it must never queue behind the very
+        input it is meant to stop. Batch items not yet started are never
+        delivered after ownership ends."""
         import asyncio
 
         reg, adapter = _gated_desktop()
@@ -1187,18 +1246,26 @@ class TestStopMidAction:
 
         adapter.gate.clear()
         act_task = asyncio.create_task(
-            reg.act("run-1", obs_id, [{"type": "click", "element": "e1"}])
+            reg.act(
+                "run-1",
+                obs_id,
+                [
+                    {"type": "click", "element": "e1"},
+                    {"type": "click", "element": "e1"},
+                ],
+            )
         )
         await asyncio.wait_for(adapter.act_started.wait(), timeout=1)
-        release_task = asyncio.create_task(reg.release_for_run("run-1"))
-        # Release cannot land while the batch is inside the op lock.
-        await asyncio.sleep(0.05)
-        assert not release_task.done()
-        assert reg.owner_run_id() == "run-1"
-        adapter.gate.set()
-        await asyncio.gather(act_task, release_task)
-        assert len(adapter.act_log) == 1  # the batch's input was fully delivered
+        # The first input is still blocked in flight — release must complete
+        # without waiting for it, or Stop can never interrupt native work.
+        await asyncio.wait_for(reg.release_for_run("run-1"), timeout=0.5)
         assert reg.owner_run_id() is None
+        adapter.gate.set()
+        with pytest.raises(DesktopError) as err:
+            await act_task
+        assert err.value.code == UNAVAILABLE
+        # The interrupted first item settled; the second was never delivered.
+        assert len(adapter.act_log) == 1
 
     async def test_act_after_stop_delivers_no_input(self):
         reg, adapter = _desktop()

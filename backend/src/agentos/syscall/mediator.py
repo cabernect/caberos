@@ -74,6 +74,25 @@ _DESKTOP_CAPS = frozenset({"computer_apps", "computer_observe", "computer_act", 
 _DESKTOP_APPROVAL_CAPS = frozenset({"computer_act"})
 
 
+# Desktop audit projection (D10): raw accessibility trees are screen
+# contents — private field values, message text, whatever is on screen.
+# Audit rows carry metadata only; the model output is unaffected.
+_DESKTOP_CONTENT_KEYS = frozenset({"tree"})
+
+
+def _desktop_audit_projection(result: Any) -> Any:
+    if not isinstance(result, dict):
+        return result
+    projected = {k: v for k, v in result.items() if k not in _DESKTOP_CONTENT_KEYS}
+    for key in _DESKTOP_CONTENT_KEYS:
+        if key in result:
+            projected[f"{key}_chars"] = len(str(result[key]))
+    observation = projected.get("observation")
+    if isinstance(observation, dict):
+        projected["observation"] = _desktop_audit_projection(observation)
+    return projected
+
+
 def _is_desktop_gated(call: Any) -> bool:
     return call.name in _DESKTOP_APPROVAL_CAPS or (
         call.name == "computer_apps"
@@ -772,7 +791,11 @@ class SyscallHandler:
             if isinstance(result, dict):
                 model_content = result.pop("_model_content", None)
 
-            # 8. Write audit record
+            # 8. Write audit record — desktop results are projected to
+            # metadata: screen contents never persist in audit rows.
+            audit_result = (
+                _desktop_audit_projection(result) if call.name in _DESKTOP_CAPS else result
+            )
             audit = AuditRecord(
                 id=str(uuid.uuid4()),
                 run_id=run_id,
@@ -788,7 +811,7 @@ class SyscallHandler:
                 cost=0.0,
                 latency_ms=elapsed,
                 args=json.dumps(call.args),
-                result=json.dumps(result) if result else None,
+                result=json.dumps(audit_result) if audit_result else None,
             )
             await self._write_audit(audit)
 

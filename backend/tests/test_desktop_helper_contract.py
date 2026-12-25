@@ -136,3 +136,26 @@ class TestRealDesktopReads:
         assert full.width > 0 and full.height > 0
         assert shot.width > 0 and shot.height > 0
         assert set(shot.bounds) >= {"x", "y", "width", "height"}
+
+
+class TestInputInterruption:
+    async def test_release_input_interrupts_inflight_work(self, adapter, monkeypatch):
+        """Stop semantics at the protocol level: release_input is answered
+        while long-running input is still executing — never queued behind it —
+        and the in-flight request aborts instead of running to completion.
+
+        Uses the helper's test-only slow-input hook (no real input is ever
+        posted); production input loops share the same interruption machinery.
+        """
+        import time
+
+        monkeypatch.setenv("CABEROS_HELPER_TEST_HOOKS", "1")
+        slow = asyncio.create_task(adapter.call("_test_slow_input", {"ms": 4000}, timeout=10.0))
+        await asyncio.sleep(0.4)  # let the request reach the worker
+        start = time.monotonic()
+        await adapter.release_held_input()
+        elapsed = time.monotonic() - start
+        assert elapsed < 1.5, f"release queued behind in-flight input ({elapsed:.2f}s)"
+        with pytest.raises(DesktopError) as err:
+            await slow
+        assert err.value.code == "cancelled"

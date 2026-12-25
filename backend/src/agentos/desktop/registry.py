@@ -145,12 +145,19 @@ class DesktopRegistry:
             owner.session_id = session_id
 
     async def release_for_run(self, run_id: str) -> bool:
-        """End ownership + invalidate references. Safe to call repeatedly."""
-        async with self._op_lock:
-            if self._owner is None or self._owner.run_id != run_id:
-                return False
-            self._owner = None
-            self._drop_observations(run_id)
+        """End ownership + invalidate references. Safe to call repeatedly.
+
+        Stop semantics: ownership is cleared and the adapter is told to
+        release/interrupt input WITHOUT waiting for the op lock — queuing
+        behind the in-flight input it is meant to stop would make Stop
+        useless. The check-and-clear is synchronous, so concurrent
+        releasers still see exactly one effect; in-flight batches re-check
+        ownership between items and never deliver further input.
+        """
+        if self._owner is None or self._owner.run_id != run_id:
+            return False
+        self._owner = None
+        self._drop_observations(run_id)
         try:
             await self._get_adapter().release_held_input()
         except Exception:
@@ -158,13 +165,13 @@ class DesktopRegistry:
         return True
 
     async def release_for_session(self, session_id: str) -> int:
-        """Session close sweeps any ownership held under it."""
-        async with self._op_lock:
-            if self._owner is None or self._owner.session_id != session_id:
-                return 0
-            run_id = self._owner.run_id
-            self._owner = None
-            self._drop_observations(run_id)
+        """Session close sweeps any ownership held under it. Same
+        interruption ordering as release_for_run — never behind input."""
+        if self._owner is None or self._owner.session_id != session_id:
+            return 0
+        run_id = self._owner.run_id
+        self._owner = None
+        self._drop_observations(run_id)
         try:
             await self._get_adapter().release_held_input()
         except Exception:
@@ -434,6 +441,16 @@ class DesktopRegistry:
                 if old.run_id == run_id and old.window_id == obs.window_id:
                     del self._observations[key]
             for item, element, x, y in prepared:
+                # Stop may land mid-batch (release no longer waits for this
+                # loop): ownership is re-validated before every item so
+                # input not yet started is never delivered after release.
+                # The item already on the wire is invalidated native-side
+                # by release_input's generation bump.
+                if self._owner is None or self._owner.run_id != run_id:
+                    raise DesktopError(
+                        UNAVAILABLE,
+                        "desktop ownership ended mid-batch — remaining input not delivered",
+                    )
                 result = await adapter.act(
                     element_path=element.path if element else None,
                     fingerprint=element.fingerprint if element else None,

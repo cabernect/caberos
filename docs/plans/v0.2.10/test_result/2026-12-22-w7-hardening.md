@@ -436,3 +436,82 @@ Release follow-ups remain explicit: isolate dev/test and release bundle
 identities (not implemented here), exercise clean-runner certificate trust,
 verify final installer/updater artifact signing parity after post-build
 signing, and prove permission persistence across two packaged builds.
+
+## 2026-12-25 review-fix round: protection, interruption, audit, containment
+
+Four review findings were reproduced red before fixing; no live desktop input
+was attempted at any point.
+
+### Finding evidence and fixes
+
+1. **Protected-dashboard checks failed open in unrecognised browsers (P1).**
+   Brave/Opera/Vivaldi matched no classifier fragment, and both the CaberOS
+   title rejection and the document-origin scan sat inside that conditional.
+   Fixed: title protection is now decided by the pure, unit-tested
+   `window_protection` classifier independently of browser classification —
+   any window titled `CaberOS`/`CaberOS — …`/`CaberOS - …` refuses input in
+   any application — and the browser classifier covers Brave, Opera and
+   Vivaldi, whose content then passes through the existing fail-closed
+   document-origin scan. Residual honesty: a browser whose title is hidden
+   or customised away from the document title still relies on the classifier
+   recognising it; scan-based verification cannot run on every app without
+   refusing Electron apps whose web areas expose no verifiable URL.
+2. **Stop cancelled the Python wait, not pending native work (P1).**
+   Reproduced first: `test_release_does_not_queue_behind_inflight_input`
+   timed out — release queued behind the in-flight input it was meant to
+   stop. Fixed in two layers. Python: `release_for_run`/`release_for_session`
+   clear ownership synchronously and call `release_held_input` without the
+   op lock; batches re-validate ownership before every item, so input not
+   yet started is never delivered after release. Native: the helper now
+   reads stdin on the main thread and executes on one worker thread;
+   `release_input`/`shutdown` are handled immediately on the reader thread,
+   bumping an input generation every request is stamped with at arrival.
+   Input loops (glides, drags, scrolls, key chords) check their stamp
+   between steps and abort with `cancelled`; queued pre-Stop requests are
+   generation-invalidated even if never started. The left mouse button is
+   tracked while held during drags and released by the control path — a
+   stuck button is worse than a double mouse-up. Worker panics convert to
+   `helper_error` instead of silently hanging later requests (catch_unwind).
+   Protocol proof against the real binary: with a 4s test-only slow-input
+   hook in flight, `release_input` answered in well under 1.5s and the
+   in-flight request ended `cancelled` instead of completing. No real input
+   events were posted — the seam shares the production interruption
+   machinery. Timeout note: input gestures are bounded at ~1-2s, far below
+   the 30s request timeout, so a timeout means stuck validation/AX work,
+   not input still delivering; generation invalidation deliberately covers
+   Stop/release only.
+3. **Raw accessibility contents persisted in audit rows (P2).**
+   Reproduced with a synthetic private element value verbatim in
+   `AuditRecord.result`. Fixed: desktop results pass through
+   `_desktop_audit_projection` before serialization — the rendered tree is
+   replaced by character counts, recursively for `observe_after` follow-up
+   observations. The model output is unchanged (tree intact); window titles
+   and action details remain audit metadata. D10's metadata-only audit
+   contract now holds for desktop contents.
+4. **Screenshot writes bypassed workspace containment (standards P2).**
+   Reproduced: a symlinked `artifacts/` escaping the workspace received PNG
+   bytes outside. Fixed: writes resolve through `sandbox.resolve_within`
+   before creation; escaping destinations refuse the write (observation
+   still succeeds — persistence is evidence, never a failure reason).
+
+### Validation this round
+
+- Red-first: all four findings reproduced failing before implementation.
+- Backend `pytest tests/test_desktop.py`: 78 passed.
+- Backend contract tests with the restructured helper binary: 8 passed,
+  1 environmental failure (`test_observe_real_window_contract` — the
+  documented live window-matching flake class; the unchanged old binary
+  fails identically on the same desktop state, so it is not a threading
+  regression).
+- Helper `cargo test`: 15 passed, 2 ignored live tests.
+- Full backend suite: **2,602 passed, 5 skipped, 1 failed**. The one failure
+  is `TestInputInterruption` resolving the *stale previously-installed*
+  helper binary (no CABEROS_DESKTOP_HELPER_PATH override): the old binary
+  answers `_test_slow_input` with unknown-method, correctly reporting that
+  the installed dev helper predates this fix. With the fixed binary the same
+  test passes; the dev install must be refreshed for the fix to reach live
+  use. Notably the live window-matching contract test passed in this run.
+- Backend Ruff lint: clean. Ruff format: clean.
+- The helper crate is not rustfmt-gated in CI and was not rustfmt-clean at
+  baseline; new code follows the surrounding style without reformatting
+  unrelated lines.

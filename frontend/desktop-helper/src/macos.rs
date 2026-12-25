@@ -44,6 +44,20 @@ const ERR_PROTECTED: &str = "protected_target";
 const ERR_STALE: &str = "stale_reference";
 const ERR_INVALID: &str = "invalid_target";
 const ERR_HELPER: &str = "helper_error";
+const ERR_CANCELLED: &str = "cancelled";
+
+/// Input loops call this between steps: once Stop lands, not one further
+/// event is posted — queued and in-flight input alike is generation-invalidated.
+fn check_input_interrupted() -> Result<()> {
+    if crate::input_interrupted() {
+        Err(err(
+            ERR_CANCELLED,
+            "input cancelled — desktop ownership was released",
+        ))
+    } else {
+        Ok(())
+    }
+}
 
 fn err(code: &'static str, msg: impl Into<String>) -> HelperError {
     HelperError::new(code, msg)
@@ -539,6 +553,65 @@ fn frontmost_bundle() -> Result<Option<String>> {
     })
 }
 
+/// What a window needs before input may target it. Pure — unit-tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowProtection {
+    /// Evidence of the operator UI — refuse unconditionally.
+    Refuse,
+    /// Browser content: the document origin must be verified first.
+    BrowserScan,
+    /// No evidence of operator UI.
+    Allow,
+}
+
+/// The dashboard's document title is "CaberOS"; browser windows carrying it
+/// inherit it regardless of which browser renders the page. This check is
+/// deliberately independent of browser classification — an unrecognised
+/// browser is exactly where classification-dependent checks fail open.
+fn caberos_window_title(title: &str) -> bool {
+    let t = title.trim().to_lowercase();
+    t == "caberos" || t.starts_with("caberos — ") || t.starts_with("caberos - ")
+}
+
+fn browser_owner(bundle: &str, owner_name: &str) -> bool {
+    let bundle = bundle.to_lowercase();
+    let name = owner_name.trim().to_lowercase();
+    [
+        "safari",
+        "chrome",
+        "chromium",
+        "firefox",
+        "edgemac",
+        "thebrowser",
+        "browsercompany",
+        "brave",
+        "opera",
+        "vivaldi",
+    ]
+    .iter()
+    .any(|s| bundle.contains(s))
+        || [
+            "dia",
+            "arc",
+            "orca",
+            "microsoft edge",
+            "brave browser",
+            "opera",
+            "vivaldi",
+        ]
+        .contains(&name.as_str())
+}
+
+fn window_protection(bundle: &str, owner_name: &str, title: &str) -> WindowProtection {
+    if caberos_window_title(title) {
+        return WindowProtection::Refuse;
+    }
+    if browser_owner(bundle, owner_name) {
+        return WindowProtection::BrowserScan;
+    }
+    WindowProtection::Allow
+}
+
 fn check_protected_window(window_id: u32) -> Result<()> {
     if let Some(bundle) = window_owner_bundle(window_id)? {
         if is_protected(&bundle) {
@@ -550,31 +623,18 @@ fn check_protected_window(window_id: u32) -> Result<()> {
         }
     }
     let wi = find_window(window_id).ok_or_else(|| err(ERR_STALE, "window closed — re-observe"))?;
-    let bundle = bundle_id_for_pid(wi.owner_pid)
-        .unwrap_or_default()
-        .to_lowercase();
-    let name = wi.owner_name.to_lowercase();
-    let browser = [
-        "safari",
-        "chrome",
-        "chromium",
-        "firefox",
-        "edgemac",
-        "thebrowser",
-        "browsercompany",
-    ]
-    .iter()
-    .any(|s| bundle.contains(s))
-        || ["dia", "arc", "orca", "microsoft edge"].contains(&name.as_str());
-    if browser {
-        let title = wi.name.trim().to_lowercase();
-        if title == "caberos" || title.starts_with("caberos — ") || title.starts_with("caberos - ")
-        {
+    let bundle = bundle_id_for_pid(wi.owner_pid).unwrap_or_default();
+    match window_protection(&bundle, &wi.owner_name, &wi.name) {
+        WindowProtection::Refuse => {
             return Err(err(
                 ERR_PROTECTED,
                 "CaberOS operator UI is protected, including browser windows",
             ));
         }
+        WindowProtection::Allow => return Ok(()),
+        WindowProtection::BrowserScan => {}
+    }
+    {
         let (_, _, _, root, _) = resolve_ax_window(window_id)?;
         let _ = root.set_messaging_timeout(0.2);
         let started = Instant::now();
@@ -855,6 +915,7 @@ fn perform_key_chord(keys: &[String]) -> Result<()> {
     }
     let (code, _) = presses[0];
     check_protected_keyboard()?;
+    check_input_interrupted()?;
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| err(ERR_HELPER, "cannot allocate keyboard event source"))?;
     // Allocate the release event before delivering the press.
@@ -922,6 +983,7 @@ fn smooth_mouse_move(x: f64, y: f64) -> Result<()> {
     };
     let last = path.len().saturating_sub(1);
     for (i, (px, py)) in path.into_iter().enumerate() {
+        check_input_interrupted()?;
         let mv = CGEvent::new_mouse_event(
             source.clone(),
             CGEventType::MouseMoved,
@@ -951,6 +1013,7 @@ fn mouse_move_and_click(x: f64, y: f64) -> Result<()> {
     let up = CGEvent::new_mouse_event(source, CGEventType::LeftMouseUp, point, CGMouseButton::Left)
         .map_err(|_| err(ERR_HELPER, "cannot allocate mouse release"))?;
     smooth_mouse_move(x, y)?;
+    check_input_interrupted()?;
     down.post(CGEventTapLocation::HID);
     up.post(CGEventTapLocation::HID);
     Ok(())
@@ -963,6 +1026,7 @@ fn mouse_drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<()> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| err(ERR_HELPER, "cannot allocate mouse event source"))?;
     smooth_mouse_move(x1, y1)?;
+    check_input_interrupted()?;
     let down = CGEvent::new_mouse_event(
         source.clone(),
         CGEventType::LeftMouseDown,
@@ -971,8 +1035,16 @@ fn mouse_drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<()> {
     )
     .map_err(|_| err(ERR_HELPER, "cannot allocate mouse press"))?;
     down.post(CGEventTapLocation::HID);
+    // Tracked from the moment the button goes down: release_input must be
+    // able to unstick it even if this gesture is interrupted mid-glide.
+    LEFT_MOUSE_HELD.store(true, Ordering::SeqCst);
     std::thread::sleep(std::time::Duration::from_millis(120));
+    let mut interrupted = false;
     for (px, py) in glide_path(x1, y1, x2, y2) {
+        if crate::input_interrupted() {
+            interrupted = true;
+            break;
+        }
         let mv = CGEvent::new_mouse_event(
             source.clone(),
             CGEventType::LeftMouseDragged,
@@ -983,15 +1055,22 @@ fn mouse_drag(x1: f64, y1: f64, x2: f64, y2: f64) -> Result<()> {
         mv.post(CGEventTapLocation::HID);
         std::thread::sleep(std::time::Duration::from_millis(12));
     }
-    std::thread::sleep(std::time::Duration::from_millis(80));
-    let up = CGEvent::new_mouse_event(
-        source,
-        CGEventType::LeftMouseUp,
-        CGPoint::new(x2, y2),
-        CGMouseButton::Left,
-    )
-    .map_err(|_| err(ERR_HELPER, "cannot allocate mouse release"))?;
+    // The button-up is safety input, not agent input: it is posted even
+    // when the gesture was cancelled — a stuck button is worse.
+    if !interrupted {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    let pos = cursor_position().unwrap_or(CGPoint::new(x2, y2));
+    let up = CGEvent::new_mouse_event(source, CGEventType::LeftMouseUp, pos, CGMouseButton::Left)
+        .map_err(|_| err(ERR_HELPER, "cannot allocate mouse release"))?;
     up.post(CGEventTapLocation::HID);
+    LEFT_MOUSE_HELD.store(false, Ordering::SeqCst);
+    if interrupted {
+        return Err(err(
+            ERR_CANCELLED,
+            "drag cancelled — desktop ownership was released",
+        ));
+    }
     Ok(())
 }
 
@@ -1010,6 +1089,7 @@ fn scroll_at(x: f64, y: f64, direction: &str, amount: i32) -> Result<()> {
     let ev = CGEvent::new_scroll_event(source, ScrollEventUnit::LINE, 2, w1, w2, 0)
         .map_err(|_| err(ERR_HELPER, "cannot allocate scroll event"))?;
     smooth_mouse_move(x, y)?;
+    check_input_interrupted()?;
     ev.post(CGEventTapLocation::HID);
     Ok(())
 }
@@ -1216,6 +1296,23 @@ pub fn dispatch(method: &str, params: &Value) -> Result<Value> {
         "shutdown" => {
             release_held();
             Ok(json!({"ok": true}))
+        }
+        // Test-only seam (CABEROS_HELPER_TEST_HOOKS=1): a slow stepwise
+        // loop sharing the exact interruption machinery production input
+        // uses — lets contract tests prove Stop semantics without posting
+        // a single real input event.
+        "_test_slow_input" if std::env::var_os("CABEROS_HELPER_TEST_HOOKS").is_some() => {
+            let ms = params
+                .get("ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(1000)
+                .min(10_000);
+            for _ in 0..ms.div_ceil(20) {
+                check_input_interrupted()?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            check_input_interrupted()?;
+            Ok(json!({"ok": true, "slept_ms": ms}))
         }
         other => Err(err(ERR_INVALID, format!("unknown method {other:?}"))),
     }
@@ -1643,6 +1740,7 @@ fn act(params: &Value) -> Result<Value> {
         .map(|v| v as u32);
     let wid = window_id.ok_or_else(|| err(ERR_INVALID, "actions require an observed window"))?;
     let wi = find_window(wid).ok_or_else(|| err(ERR_STALE, "window closed — re-observe"))?;
+    check_input_interrupted()?;
     check_expected_window(params, &wi)?;
     check_protected_window(wid)?;
 
@@ -1815,11 +1913,86 @@ fn perform_element_action(el: &AXUIElement, atype: &str, action: &Value) -> Resu
     }
 }
 
-fn release_held() {}
+/// Held-input truth: the left mouse button is the only input this process
+/// ever holds across time (during drags). Keys are never held — chords post
+/// down+up as one atomic pair.
+static LEFT_MOUSE_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Release anything held, best-effort. Called from the reader thread the
+/// instant release_input/shutdown arrives — while input is still executing
+/// on the worker — so a cancelled drag can never leave the button stuck.
+/// An extra mouse-up is harmless; a missing one is a stuck cursor.
+pub fn release_held_input_now() {
+    if LEFT_MOUSE_HELD.swap(false, Ordering::SeqCst) {
+        let Ok(pos) = cursor_position() else { return };
+        let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+            return;
+        };
+        if let Ok(up) =
+            CGEvent::new_mouse_event(source, CGEventType::LeftMouseUp, pos, CGMouseButton::Left)
+        {
+            up.post(CGEventTapLocation::HID);
+        }
+    }
+}
+
+fn release_held() {
+    release_held_input_now();
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caberos_titles_refuse_input_in_any_application() {
+        // The title check is browser-independent: whatever renders the
+        // operator UI carries its document title — including browsers the
+        // classifier does not know, and non-browser apps alike.
+        for (bundle, name) in [
+            ("com.brave.Browser", "Brave Browser"),
+            ("com.vivaldi.Vivaldi", "Vivaldi"),
+            ("com.opera.Opera", "Opera"),
+            ("com.apple.TextEdit", "TextEdit"),
+            ("com.unknown.FutureBrowser", "NewBrowser"),
+        ] {
+            for title in ["CaberOS", "caberos", "CaberOS — Settings", "CaberOS - Google Chrome"] {
+                assert_eq!(
+                    window_protection(bundle, name, title),
+                    WindowProtection::Refuse,
+                    "{name} window titled {title:?} must refuse input",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unrecognised_browser_content_requires_origin_verification() {
+        // Brave, Opera and Vivaldi previously matched no classifier fragment,
+        // so neither the title check nor the document-origin scan ever ran —
+        // protection failed open exactly where identity was unverifiable.
+        for (bundle, name) in [
+            ("com.brave.Browser", "Brave Browser"),
+            ("com.vivaldi.Vivaldi", "Vivaldi"),
+            ("com.opera.Opera", "Opera"),
+            ("com.google.Chrome", "Google Chrome"),
+            ("com.apple.Safari", "Safari"),
+        ] {
+            assert_eq!(
+                window_protection(bundle, name, "Example Page"),
+                WindowProtection::BrowserScan,
+                "{name} content must verify its document origin before input",
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_windows_need_no_identity_scan() {
+        assert_eq!(
+            window_protection("com.apple.TextEdit", "TextEdit", "notes.txt"),
+            WindowProtection::Allow,
+        );
+    }
 
     #[test]
     fn denied_permission_requests_once_without_claiming_a_grant() {

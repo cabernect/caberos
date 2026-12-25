@@ -14,3 +14,6 @@ fn unavailable() -> HelperError {
 pub fn dispatch(_method: &str, _params: &Value) -> Result<Value> {
     Err(unavailable())
 }
+
+/// No input is ever held on unsupported platforms.
+pub fn release_held_input_now() {}

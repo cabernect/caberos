@@ -42,12 +42,17 @@ def _persist_screenshot(kwargs: dict[str, Any], png: bytes, obs_id: str) -> str 
     if not workspace:
         return None
     try:
-        shot_dir = Path(workspace) / "artifacts" / "desktop"
-        shot_dir.mkdir(parents=True, exist_ok=True)
-        path = shot_dir / f"shot-{int(time.time() * 1000)}-{obs_id}.png"
+        # Containment is unconditional — a symlinked artifacts/ dir must
+        # never carry screenshot bytes outside the workspace (same rule the
+        # artifact service enforces for deliverables).
+        from ...sandbox.workspace import resolve_within
+
+        name = f"shot-{int(time.time() * 1000)}-{obs_id}.png"
+        path = resolve_within(workspace, "artifacts", "desktop", name)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(png)
-        return str(path.relative_to(workspace))
-    except OSError:
+        return str(Path("artifacts") / "desktop" / name)
+    except (OSError, ValueError):
         return None
 
 
