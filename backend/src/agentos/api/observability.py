@@ -676,7 +676,12 @@ async def get_run_detail(
 
     # Audit records
     audit_result = await db.execute(
-        select(AuditRecord).where(AuditRecord.run_id == run_id).order_by(AuditRecord.id)
+        select(AuditRecord)
+        .where(AuditRecord.run_id == run_id)
+        # Wall-clock order — ids are random uuids, so ordering by them
+        # shuffled the syscall tab. Rows without a timestamp (legacy)
+        # sort last: they cannot be honestly positioned.
+        .order_by(AuditRecord.created_at.is_(None), AuditRecord.created_at, AuditRecord.id)
     )
     audit_records = [_audit_out(a) for a in audit_result.scalars().all()]
 
@@ -742,9 +747,13 @@ async def get_run_detail(
     for call in call_rows:
         detail = call.detail if isinstance(call.detail, dict) else {}
         operation = detail.get("operation")
-        if operation not in ("session_close_summary", "memory_extract"):
+        if operation not in ("session_close_summary", "memory_extract", "compaction_summary"):
             continue
-        label = "Session summary" if operation == "session_close_summary" else "Memory extraction"
+        label = {
+            "session_close_summary": "Session summary",
+            "memory_extract": "Memory extraction",
+            "compaction_summary": "Compaction summary",
+        }[operation]
         output = detail.get("post_run_output")
         if call.status != "ok":
             body = f"Model call failed: {_redact_str(call.error) or call.status}."
@@ -838,7 +847,12 @@ async def list_audit(
     until = _utc(until)
     if since is not None and until is not None and since >= until:
         raise HTTPException(422, "since must be earlier than until")
-    stmt = select(AuditRecord).order_by(AuditRecord.id.desc()).limit(limit).offset(offset)
+    stmt = (
+        select(AuditRecord)
+        .order_by(AuditRecord.created_at.is_(None), AuditRecord.created_at.desc(), AuditRecord.id)
+        .limit(limit)
+        .offset(offset)
+    )
     if agent_id:
         stmt = stmt.where(AuditRecord.agent_id == agent_id)
     if capability_name:

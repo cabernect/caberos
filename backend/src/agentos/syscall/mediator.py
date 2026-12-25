@@ -62,6 +62,44 @@ _SCHEDULE_DENIED_TRIGGERS = frozenset({"schedule", "heartbeat", "reflection"})
 # Channel/scheduled/delegated runs are denied outright below.
 _AGENT_CREATION_CAPS = frozenset({"agent_create"})
 
+# v0.2.10 W7/D10: desktop control is user-originated runs only — scheduled,
+# heartbeat, reflection and delegated sub-agent runs can never hold desktop
+# ownership (unattended desktop scheduling is a non-goal). Channel runs
+# are user messages and stay eligible.
+_DESKTOP_CAPS = frozenset({"computer_apps", "computer_observe", "computer_act", "computer_release"})
+
+# Desktop actions that always require an approval prompt in Standard mode —
+# a bare grant flag cannot silently enable unattended GUI control. YOLO
+# still bypasses per existing policy; the grant itself remains required.
+_DESKTOP_APPROVAL_CAPS = frozenset({"computer_act"})
+
+
+# Desktop audit projection (D10): raw accessibility trees are screen
+# contents — private field values, message text, whatever is on screen.
+# Audit rows carry metadata only; the model output is unaffected.
+_DESKTOP_CONTENT_KEYS = frozenset({"tree"})
+
+
+def _desktop_audit_projection(result: Any) -> Any:
+    if not isinstance(result, dict):
+        return result
+    projected = {k: v for k, v in result.items() if k not in _DESKTOP_CONTENT_KEYS}
+    for key in _DESKTOP_CONTENT_KEYS:
+        if key in result:
+            projected[f"{key}_chars"] = len(str(result[key]))
+    observation = projected.get("observation")
+    if isinstance(observation, dict):
+        projected["observation"] = _desktop_audit_projection(observation)
+    return projected
+
+
+def _is_desktop_gated(call: Any) -> bool:
+    return call.name in _DESKTOP_APPROVAL_CAPS or (
+        call.name == "computer_apps"
+        and isinstance(call.args, dict)
+        and call.args.get("action") in ("activate", "launch")
+    )
+
 
 class _SessionWriteLock:
     """asyncio.Lock wrapper that also bounds the session's write transaction.
@@ -224,6 +262,27 @@ class SyscallHandler:
             await _arrive(False)
             return await self._deny(run_id, call, agent_config, "not granted", start, sub_agent_id)
 
+        if (
+            call.name == "computer_act"
+            and call.args.get("observe_after") is not None
+            and (
+                not is_capability_granted(agent_config, "computer_observe")
+                or (
+                    self.restrictions is not None
+                    and "computer_observe" not in self.restrictions.capability_names
+                )
+            )
+        ):
+            await _arrive(False)
+            return await self._deny(
+                run_id,
+                call,
+                agent_config,
+                "observe_after requires computer_observe permission",
+                start,
+                sub_agent_id,
+            )
+
         # W5: schedule mutations require an operator-initiated conversation.
         # Scheduled/heartbeat/reflection runs and sub-agents may inspect
         # schedules but can never mutate them — no recursive authority and
@@ -264,6 +323,21 @@ class SyscallHandler:
                 start,
                 sub_agent_id,
                 gate_reason="creation_scope_guard",
+            )
+
+        # W7/D10: desktop tools require a user-originated run — no
+        # scheduled, heartbeat, reflection or delegated desktop control.
+        if call.name in _DESKTOP_CAPS and (is_sub_agent or trigger in _SCHEDULE_DENIED_TRIGGERS):
+            await _arrive(False)
+            return await self._deny(
+                run_id,
+                call,
+                agent_config,
+                "desktop control requires an operator conversation, "
+                "not a scheduled, heartbeat, reflection or delegated run",
+                start,
+                sub_agent_id,
+                gate_reason="desktop_scope_guard",
             )
 
         # 2b. Tool binding (W5) — resolved once at admission, before any
@@ -327,6 +401,11 @@ class SyscallHandler:
         # grant flag cannot weaken it, and the bypasses below never apply.
         force_operator_review = call.name in _AGENT_CREATION_CAPS
         if force_operator_review:
+            needs_approval = True
+        # W7/D10: GUI actions prompt in Standard mode even when the grant
+        # flag is unset — computer_act always, computer_apps only for
+        # activation (listing apps stays read-only).
+        if _is_desktop_gated(call):
             needs_approval = True
         # W3.8: policy provenance recorded on the audit row — which gate
         # path authorized or denied this call. None = no gate applied.
@@ -441,6 +520,13 @@ class SyscallHandler:
                         sub_agent_id,
                         gate_reason="channel_deny",
                     )
+            # Run-scoped desktop approval — the operator approved desktop
+            # input once for THIS run; per-act re-prompting is fatigue, not
+            # containment (operators cannot evaluate clicks without screen
+            # context — the unit they can judge is the task). The handler is
+            # per-run, so the flag dies with the run.
+            elif _is_desktop_gated(call) and getattr(self, "_desktop_run_approved", False):
+                gate_reason = "run_desktop_approval"
             # Check session-scoped allowlist first — if the operator previously
             # approved this exact capability+args with "remember for this session",
             # skip the approval gate.
@@ -485,6 +571,9 @@ class SyscallHandler:
         elif needs_approval:
             # yolo_mode skipped every prompt above.
             gate_reason = "yolo_bypass"
+
+        if gate_reason == "operator_review" and _is_desktop_gated(call):
+            self._desktop_run_approved = True
 
         await _arrive(True)
 
@@ -640,10 +729,29 @@ class SyscallHandler:
             extra_kwargs["trigger"] = trigger
             extra_kwargs["schedule_context"] = getattr(self, "_schedule_context", None)
 
+        # Desktop tools (W7): run-bound ownership scope + observation
+        # context. The registry enforces single-owner control; refs are
+        # scoped to the run that observed them.
+        if call.name.startswith("computer_"):
+            from ..desktop.registry import desktop_registry
+
+            extra_kwargs["desktop_registry"] = desktop_registry
+            extra_kwargs["agent_id"] = agent_config.id
+            extra_kwargs["run_id"] = run_id
+            extra_kwargs["session_id"] = getattr(session, "id", None)
+            extra_kwargs["trigger"] = trigger
+
         if call.name in ("capabilities_search", "capabilities_load"):
             extra_kwargs["capability_catalog"] = capability_catalog
 
-        if call.name in ("read_file", "doc_search", "doc_inspect", "browser_observe"):
+        if call.name in (
+            "read_file",
+            "doc_search",
+            "doc_inspect",
+            "browser_observe",
+            "computer_observe",
+            "computer_act",
+        ):
             extra_kwargs["supports_vision"] = self.supports_vision
 
         # Bound tools: the operator-approved destination is the admission-time
@@ -683,7 +791,11 @@ class SyscallHandler:
             if isinstance(result, dict):
                 model_content = result.pop("_model_content", None)
 
-            # 8. Write audit record
+            # 8. Write audit record — desktop results are projected to
+            # metadata: screen contents never persist in audit rows.
+            audit_result = (
+                _desktop_audit_projection(result) if call.name in _DESKTOP_CAPS else result
+            )
             audit = AuditRecord(
                 id=str(uuid.uuid4()),
                 run_id=run_id,
@@ -699,7 +811,7 @@ class SyscallHandler:
                 cost=0.0,
                 latency_ms=elapsed,
                 args=json.dumps(call.args),
-                result=json.dumps(result) if result else None,
+                result=json.dumps(audit_result) if audit_result else None,
             )
             await self._write_audit(audit)
 

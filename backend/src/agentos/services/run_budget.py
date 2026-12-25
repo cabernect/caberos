@@ -82,6 +82,30 @@ async def settled_run_spend(
     return RunSpend(known=known, unpriced_calls=unpriced, calls=len(rows))
 
 
+async def compaction_run_rollup(db: AsyncSession, run_id: str) -> tuple[int, int, float]:
+    """Sum a standalone compaction run's own ledger rows — ``run_id`` only,
+    never ``budget_run_id``: the parent attribution already counts these
+    calls against the conversation run's budget, and this rollup exists to
+    give the compaction run's own trace honest token/cost totals."""
+    cost_source = ModelCall.detail["cost_source"].as_string()
+    operation = ModelCall.detail["operation"].as_string()
+    rows = (
+        await db.execute(
+            select(ModelCall.tokens_in, ModelCall.tokens_out, ModelCall.cost, cost_source).where(
+                ModelCall.run_id == run_id,
+                # Session-close housekeeping anchored to the run sits outside
+                # its recorded window — visible in the trace, never in totals.
+                or_(operation.is_(None), operation.not_in(SESSION_LIFECYCLE_OPS)),
+            )
+        )
+    ).all()
+    tokens_in = sum(int(r[0] or 0) for r in rows)
+    tokens_out = sum(int(r[1] or 0) for r in rows)
+    # Priced rows only — unpriced spend is unknown, never zero.
+    cost = sum(float(r[2] or 0.0) for r in rows if r[3] != "unknown")
+    return tokens_in, tokens_out, cost
+
+
 # --- In-process reservations -------------------------------------------
 #
 # asyncio is single-threaded and none of these helpers await, so

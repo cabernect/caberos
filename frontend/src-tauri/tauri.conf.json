@@ -1,13 +1,14 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "CaberOS",
+  "mainBinaryName": "caberos",
   "version": "0.2.9",
   "identifier": "com.caberos.desktop",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:5173",
     "beforeDevCommand": "bash ../scripts/desktop-dev.sh",
-    "beforeBuildCommand": "npm run build && node ../scripts/build-gateway.mjs"
+    "beforeBuildCommand": "npm run build && node ../scripts/build-gateway.mjs && bash ../scripts/prepare-desktop-helper.sh"
   },
   "app": {
     "windows": [

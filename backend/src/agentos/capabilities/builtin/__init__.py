@@ -13,6 +13,7 @@ from . import (
     artifacts,
     browser,
     channel,
+    computer,
     files,
     knowledge,
     media,
@@ -40,3 +41,4 @@ def register_builtin_capabilities() -> None:
     schedule.register()
     channel.register()
     agentbuilder.register()
+    computer.register()

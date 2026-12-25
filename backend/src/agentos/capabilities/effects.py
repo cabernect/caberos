@@ -13,6 +13,7 @@ Classes form a coarse ladder:
     external_write   mutates state outside this machine (email, POST, publish)
     destructive      irreversible loss: deletes or overwrites data
     authority_grant  delegates future autonomous action (schedules, recurring work)
+    desktop_control  acts on the host GUI (clicks, keystrokes, app focus)
 
 A capability may declare several classes — the honest set of what a call
 can cause. `read` alone means read-only; anything else is mutating.
@@ -27,6 +28,7 @@ CapabilityEffect = Literal[
     "external_write",
     "destructive",
     "authority_grant",
+    "desktop_control",
 ]
 
 ALL_EFFECTS: frozenset[str] = frozenset(
@@ -37,6 +39,7 @@ ALL_EFFECTS: frozenset[str] = frozenset(
         "external_write",
         "destructive",
         "authority_grant",
+        "desktop_control",
     }
 )
 

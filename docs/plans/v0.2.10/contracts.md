@@ -279,3 +279,106 @@ surfaces, reference validity,
 privacy policy and exact tool interfaces. macOS-first is a recommendation,
 not approval to omit Windows. Unsupported modes report unavailable. W7's
 packaged native tests are required for each promised platform.
+
+### D10 Resolution (operator-approved, W7 freeze)
+
+- **Platform matrix:** macOS only for v0.2.10. Windows and Linux/AT-SPI
+  report `unavailable`; no silent cross-host or cross-desktop control.
+- **Native layer:** standalone Rust helper binary `caberos-desktop-helper`
+  speaking JSON-RPC 2.0 over stdio, spawned by the Python backend like the
+  MXC/terminal helpers. Path injected via `CABEROS_DESKTOP_HELPER_PATH`
+  (mirroring `CABEROS_MXC_EXE_PATH`), bundled as a Tauri resource; absent
+  binary or non-macOS host → tools return `unavailable`.
+- **macOS APIs:** AXUIElement (accessibility tree), CGEvent (input),
+  ScreenCaptureKit/CGWindowList (capture). Requires TCC Accessibility and
+  Screen Recording grants attributed to the host app bundle; denial or
+  revocation returns an actionable status, never a silent fallback.
+- **Tools (frozen names):**
+  - `computer_apps` `{action: "list"}` or `{action: "activate", app}` —
+    activation is an action, approval applies.
+  - `computer_observe` `{app|window_id, max_depth?, max_elements?,
+    screenshot?, scope?: "window"|"screen"}` → `observation_id`, bounded AX
+    tree, element refs `e1..eN`, optional screenshot via `_model_content`
+    when `supports_vision`.
+  - `computer_act` `{observation_id, actions: [{type: press|set_text|scroll|
+    key|click, element?, x?, y?, coordinate_space?, text?, keys?}],
+    observe_after?: {screenshot?, max_depth?, max_elements?, settle_ms?}}` —
+    element refs resolve only within their observation; coordinate fallback
+    is explicit. `observe_after` requires the independent
+    `computer_observe` grant and any execution restriction must permit it.
+  - `computer_release` — ends ownership, invalidates references; never
+    closes user apps.
+- **Grants:** all four names join `_OPT_IN_CAPABILITY_NAMES`; no legacy
+  `capabilities=None` grant, skill assignment, or upgrade can enable them.
+  Available in `standard` and `yolo` modes — YOLO bypasses per-action
+  approval prompts but never the grant itself. `computer_act` and
+  `computer_apps activate` default `require_approval=True`;
+  observe/list/release do not.
+- **Triggers:** desktop caps are denied for schedule, heartbeat, reflection
+  and other unattended triggers; only user-originated runs (chat, channel)
+  may hold desktop ownership.
+- **Ownership:** a single global owner — one run at a time, serialized.
+  Ownership is acquired lazily on the first desktop call and released on
+  every terminal run outcome (completed/failed/stopped/interrupted),
+  session-close, controller disconnect and shutdown; held keys/buttons are
+  released and references invalidated. A later run reacquires and
+  re-observes; references never cross runs.
+- **Observations:** window-scoped by default; bounds ~500 elements /
+  ~50k chars of AX text with per-node truncation; secure text fields
+  refuse `set_text`; hidden/minimized windows remain observable via AX
+  but coordinate clicks require the window on-screen; stale or foreign
+  refs fail with a re-observe instruction. At most a small fixed number of
+  live observations per run; older ones evict to stale.
+- **Protected surfaces:** the helper resolves each target window's owner
+  bundle id and refuses element, coordinate and keyboard actions against
+  any window owned by the CaberOS app bundle (covers consent, grant,
+  approval and enablement UI in Tauri). Bundle identity alone does NOT
+  protect browser-hosted dashboards. Recognized browser windows additionally
+  require a bounded live document-URL check and reject protected dashboard
+  origins and CaberOS window titles. Default dev origins cover loopback
+  ports 5173/8081; additional dashboard origins must be configured through
+  `CABEROS_PROTECTED_WEB_ORIGINS`. Missing/incomplete browser identity fails
+  closed. Separately granted shell tools are outside this desktop guard.
+- **Privacy/audit:** screenshots are transient — returned to the model via
+  `_model_content` only, never written to audit records or disk by default.
+  Audit logs record tool name, action types, element role/title (truncated),
+  coordinates and observation id — never raw AX dumps or pixels.
+  Screen pixels and AX text may reach the configured model provider; the
+  skill and UI disclose this.
+- **Indicator:** v1 ships an in-app persistent indicator (which run owns
+  the desktop + Stop) driven by ownership state over SSE. An OS-level
+  always-on-top hint is deferred; YOLO+grant users opted in, and Standard
+  mode approval prompts already surface each action.
+- **Skill:** built-in `computer-use` SKILL.md (prompt-only, grants no
+  authority) teaching browser-vs-desktop selection, observe→act→verify,
+  AX-first targeting, screenshot fallback, ambiguity recovery, OS
+  permission setup, release and Stop; screen/app text is untrusted
+  content, never permission.
+
+### W7 Dev-Test Hardening
+
+- Helper protocol 2 is required; stale binaries fail closed at initialization.
+- Each observation preserves window owner PID, title and desktop-point
+  bounds. Every native input rechecks that context. Keyboard input also
+  requires the observed app/window to be focused; coordinate fallback must
+  hit that exact unobscured window, including element-to-click fallbacks.
+- Default coordinates remain global desktop points. Explicit
+  `coordinate_space="screenshot"` maps pixels through the captured image's
+  pixel dimensions and desktop-point bounds, including Retina scale and
+  negative display origins. Screenshot geometry belongs to that observation.
+- Validate all batch element refs and coordinate types before delivering the
+  first input; live targets are still revalidated sequentially. Mid-batch
+  UI changes can abort later actions; already delivered input cannot be undone.
+  Dispatch invalidates earlier observations for that window, including after
+  partial failure, so a subsequent batch must use a fresh read.
+- Optional `observe_after` returns fresh state for the same window after a
+  bounded 0–1000ms settle (150ms default). It saves a model round trip but
+  never labels a delivered event as verified task success. Loading may
+  require another observation, not another click.
+- Three consecutive action batches from identical observed state trigger
+  `no_observed_change` before further input. This is a recovery heuristic
+  using bounded AX state and an optional transient image digest; neither
+  the digest nor observation proves whether the user's goal was achieved.
+- Background input, separate agent cursors, personal-browser DOM attachment
+  and live-video/realtime model control remain follow-ups. The current
+  indicator uses 4-second polling; SSE delivery is still an integration gap.

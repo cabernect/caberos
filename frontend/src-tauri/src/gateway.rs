@@ -231,11 +231,30 @@ impl GatewayProcess {
         self.port.lock().ok().and_then(|port| *port)
     }
 
+    pub fn is_running(&self) -> bool {
+        self.child
+            .lock()
+            .map(|child| child.is_some())
+            .unwrap_or(false)
+    }
+
     pub fn last_error(&self) -> Option<String> {
         self.last_error.lock().ok().and_then(|error| error.clone())
     }
 
     pub fn start(&self, app: &AppHandle) -> Result<(), String> {
+        let result = self.start_inner(app);
+        if let Err(error) = &result {
+            // The monitor thread only covers post-spawn exits; spawn-time
+            // failures would otherwise be invisible to error_detail().
+            if let Ok(mut slot) = self.last_error.lock() {
+                *slot = Some(error.clone());
+            }
+        }
+        result
+    }
+
+    fn start_inner(&self, app: &AppHandle) -> Result<(), String> {
         let Some(executable) = gateway_executable(app)? else {
             return Ok(());
         };
@@ -302,6 +321,17 @@ impl GatewayProcess {
         let mxc_exe = resource_dir.join("resources").join("mxc").join("wxc-exec.exe");
         if mxc_exe.is_file() {
             command.env("CABEROS_MXC_EXE_PATH", &mxc_exe);
+        }
+
+        // macOS bundles the signed desktop helper for computer use; the
+        // backend resolves it before any other candidate (TCC grants anchor
+        // on its stable-identity signature).
+        let helper = resource_dir
+            .join("resources")
+            .join("helper")
+            .join("caberos-desktop-helper");
+        if helper.is_file() {
+            command.env("CABEROS_DESKTOP_HELPER_PATH", &helper);
         }
 
         #[cfg(unix)]

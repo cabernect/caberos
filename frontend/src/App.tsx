@@ -26,6 +26,7 @@ import { Button } from "./components/ui/button";
 import { UpdateChecker } from "./components/UpdateChecker";
 import { GuidanceHost } from "./components/guidance/GuidanceHost";
 import { NotificationToasts } from "./components/NotificationToasts";
+import { DesktopControlIndicator } from "./components/DesktopControlIndicator";
 import { ThemeProvider } from "./lib/theme";
 
 export default function App() {
@@ -104,8 +105,13 @@ function AppContent() {
         retrying={gatewayReady === false}
         error={gatewayError}
         onRetry={() => {
-          setGatewayReady(null);
-          setGatewayAttempt((attempt) => attempt + 1);
+          // The gateway may never have started (port conflict, spawn
+          // failure) — re-attempt startup, not just the health check.
+          void api.retryGateway().finally(() => {
+            setGatewayError(null);
+            setGatewayReady(null);
+            setGatewayAttempt((attempt) => attempt + 1);
+          });
         }}
       />
     );
@@ -191,6 +197,7 @@ function AppContent() {
         />
       )}
       {authed && <NotificationToasts />}
+      {authed && <DesktopControlIndicator />}
       {authed && <CommandPalette />}
     </BrowserRouter>
     </div>
