@@ -300,6 +300,30 @@ Latest local v0.2.1 backend gate: 1,771 passed, 4 skipped. The four skipped case
 
 ## Gotchas
 
+- **Never trust launch/port health without verifying WHICH binary serves it.**
+  Packaged-app verification must `ps` the gateway process path. An old
+  `/Applications` install or an orphaned dev gateway can hold the port and
+  masquerade as the build under test (burned hours 2026-12-24).
+- **Exactly one bin target may exist in the Tauri app crate.** `tauri build`
+  "renames cargo's output binary" to mainBinaryName — with multiple bins it
+  picks wrong and ships the wrong binary as the app (the helper crate lives
+  at `frontend/desktop-helper/` for this reason). Neither mainBinaryName nor
+  explicit `[[bin]]` pinning prevents it. Detection trick: compare binary
+  size, pipe a JSON-RPC probe in — a stdio service exits cleanly in ~50ms.
+- **Killing the dev app/process does not kill its gateway child** — orphaned
+  gateways hold port 51718 and poison subsequent launches. Clean them with
+  `ps aux | grep caberos-gateway` before retesting.
+- **AX resolution degrades under heavy system load** (parallel cargo builds):
+  the 0.2s AX messaging timeout expires and window observes fail with
+  "window match missing or ambiguous" on healthy binaries. Re-run on a quiet
+  machine before believing contract-test failures.
+- **macOS signing for TCC persistence:** the self-signed `CaberOS Code
+  Signing` identity (login keychain) signs helper+app; TCC anchors grants on
+  the cert so updates keep permissions. `.p12` backup is load-bearing.
+  `scripts/prepare-desktop-helper.sh` + `scripts/sign-app.sh` handle the
+  pipeline; CI reads `CABEROS_SIGNING_P12_BASE64`/`_PASSWORD` secrets.
+
+
 - **Release:** `./scripts/release.sh X.Y.Z` from a clean tree — two-phase (release branch PR → merge → re-run to tag). Version is a literal in all manifests; never hand-edit or tag a stale commit.
 - **Path containment vs CodeQL:** canonicalize the root and candidate, then check containment before reading/listing. Use `resolve_within()` for workspace paths; the home-confined picker uses `realpath()` + `relative_to()`. A correct runtime guard is not necessarily modeled by CodeQL. Review the full flow before dismissing; do not promise inline suppression works or rewrite guards merely to chase alerts.
 - **Browser test fixtures:** use `ThreadingHTTPServer` for pages shared by browser sessions; an idle speculative connection blocks a single-threaded `HTTPServer`. The socket regression in `test_browser.py` covers this without launching Chromium.

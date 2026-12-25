@@ -263,3 +263,116 @@ agents mid-run on a loaded machine will see re-observe errors that are not
 their fault. Contract tests iterate candidate windows for this reason.
 Also found: Activity Monitor consistently fails geometry matching even
 idle — per-app quirk, undocumented, not chased.
+
+## 2026-12-24 — W7.9 packaged signing pipeline (in progress)
+
+**Decision:** self-signed stable code-signing identity, no Apple Developer
+Program. Mechanism: macOS TCC anchors grants on the signing certificate (via
+the binary's designated requirement), not on byte hashes — so any stable cert
+(self-signed included) preserves Accessibility/Screen Recording grants across
+updates. The $99 Developer ID tier buys only Gatekeeper first-open UX and
+notarization; upgrading later costs exactly one permission re-prompt per user
+at the transition, machinery unchanged.
+
+**Identity:** `CaberOS Code Signing` — RSA 2048 self-signed root, created
+2026-12-24, valid 10 years (to 2036). Lives in the operator login keychain;
+exported `.p12` (password-protected) is the backup + CI copy. If the cert is
+lost, all users re-grant once — backup is load-bearing.
+
+**Pipeline pieces:**
+- `scripts/prepare-desktop-helper.sh` — builds `caberos-desktop-helper`
+  (release), stages it at `src-tauri/resources/helper/`, signs it with the
+  stable identity when available (ad-hoc fallback). Handles the bootstrap
+  problem: the Tauri build script validates bundle resources at compile
+  time, so the resource must exist before the first cargo build (uses a
+  prior binary or placeholder seed, overwritten by the real copy).
+- `frontend/src-tauri/tauri.macos.conf.json` — platform config override
+  adding the helper to bundle resources (mirrors `tauri.windows.conf.json`
+  for mxc; base config stays platform-neutral so Windows builds don't
+  require a missing file).
+- `scripts/sign-app.sh` — rewritten: signs nested binaries inside-out
+  (helper, gateway) then the `.app` bundle, all with the same identity
+  (auto-detect: `$CABEROS_SIGN_IDENTITY` → `CaberOS Code Signing` → ad-hoc).
+  Retains the explicit `--identifier com.caberos.desktop` fix from B41
+  (notification entitlement check) regardless of identity.
+- `gateway.rs` — injects `CABEROS_DESKTOP_HELPER_PATH` pointing at the
+  bundled helper when present (same pattern as `CABEROS_MXC_EXE_PATH`).
+- `release.yml` — macOS-only step imports the `.p12` from secrets into an
+  ephemeral keychain (random per-run password, partition-list for headless
+  codesign, deleted with the runner). Missing secret = ad-hoc degradation,
+  not failure.
+
+**Cert chain verified locally:** `codesign` produces `Authority=CaberOS Code
+Signing`, `valid on disk`, `satisfies its Designated Requirement`, signed
+binary executes. One-time GUI approvals: trust-root prompt + keychain key-
+access prompt (Always Allow).
+
+**First evidence build caught a release-blocking bug — exactly what W7.9 is
+for.** Adding `src/bin/caberos-desktop-helper` created a second cargo bin
+target; Tauri's main-binary resolution picked it over `caberos`, producing a
+bundle whose `CFBundleExecutable` was the helper and whose `Contents/MacOS/`
+contained no app binary at all. The app silently could not launch — and the
+failure was masked locally because an old `/Applications` install (v0.2.9,
+pre-computer-use) was already running and holding the gateway port, so
+everything *looked* alive while serving the old binary. Every prior release
+predated the helper target, so this regression would have shipped in v0.2.10
+undetected. Fix: explicit `"mainBinaryName": "caberos"` in `tauri.conf.json`.
+Lesson recorded: packaged-launch verification must check *which* binary is
+actually serving (compare gateway process path), not just port health.
+
+**Second catch — launch robustness gap, FIXED:** when the gateway cannot
+start (port held by a stray process, spawn failure), setup used to propagate
+the error and the whole app exited silently — no window, no message.
+Diagnosis required stderr instrumentation. Fix: setup no longer propagates
+gateway start failure; the error is recorded in `last_error` (now including
+spawn-time failures, not just post-spawn exits), the app opens, and the
+frontend's existing `GatewayStatus` screen — designed for exactly this —
+names the cause and retries. `retry_gateway` command added so retry actually
+re-attempts startup (previously it only re-polled health, useless when the
+gateway never spawned). Regression test: port squatted + launch → app stays
+alive instead of instant silent exit.
+
+**THIRD catch — the deep one: `tauri build` shipped the wrong binary as the
+app.** With two autodiscovered bin targets in the app crate (`caberos` +
+`caberos-desktop-helper`), tauri build "renames cargo's output binary" to
+mainBinaryName (per official docs) — and with multiple bins it picks wrong,
+copying the *helper* over the app binary path. Symptoms were maximally
+misleading: the "app" exited cleanly in 50ms with code 0 because a stdio
+JSON-RPC service hits stdin EOF and shuts down correctly — no crash, no
+output, no crash report. Neither `mainBinaryName` nor explicit `[[bin]]`
+pinning fixes the selection (both tested). Correct fix: the helper is now
+its own standalone crate at `frontend/desktop-helper/` — no shared target
+resolution, no ambiguity, ever. Detection lesson that finally cracked it:
+binary size (1.1MB vs 15.9MB) + piping a JSON-RPC probe into the "app" and
+getting a protocol answer. Hours of flailing traceable to one bad habit:
+trusting launch evidence without verifying WHICH binary is running.
+
+**Evidence results (2026-12-24):**
+- All three binaries (app `com.caberos.desktop`, helper
+  `com.caberos.desktop-helper`, gateway `com.caberos.gateway`) signed with
+  `CaberOS Code Signing`; `codesign --verify --deep --strict` passes.
+- Clean-slate launch: app runs, gateway process path confirmed inside the
+  bundle, `/health` ok, OpenAPI shows desktop routes (224 total = dev
+  parity — the packaged backend is current source, not stale).
+- `CABEROS_DESKTOP_HELPER_PATH` verified in the packaged gateway's
+  environment, pointing inside the bundle at the signed helper.
+- First-run confusion lesson recorded: verify *which binary* serves a port
+  (`ps` path), never trust port health alone — an old `/Applications`
+  install masqueraded as the new build for the first test round.
+
+**FINAL EVIDENCE (2026-12-24, after the crate-separation fix):**
+- Packaged app binary verified real: 16.9MB, no JSON-RPC response, correct
+  CFBundleExecutable. `codesign --verify --deep --strict` passes; all three
+  binaries carry `Authority=CaberOS Code Signing`.
+- Normal launch: app alive, gateway process path confirmed inside
+  `CaberOS.app/Contents/Resources/`, `/health` ok, OpenAPI desktop routes
+  present (224 total = dev parity).
+- `CABEROS_DESKTOP_HELPER_PATH` verified in packaged gateway env, pointing
+  at the bundled signed helper.
+- REGRESSION PASS: port 51718 squatted + launch → app stays alive (was:
+  instant silent death). The GatewayStatus screen can now surface the
+  recorded error with working retry.
+
+Remaining for full closure: one interactive pass — user grants Accessibility
++ Screen Recording to the packaged instance (new TCC identity vs the dev
+helper, expected) and runs one live computer-use task.
