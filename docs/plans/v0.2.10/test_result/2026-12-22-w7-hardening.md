@@ -376,3 +376,63 @@ trusting launch evidence without verifying WHICH binary is running.
 Remaining for full closure: one interactive pass — user grants Accessibility
 + Screen Recording to the packaged instance (new TCC identity vs the dev
 helper, expected) and runs one live computer-use task.
+
+## 2026-12-25 - Permission requests and PR preflight
+
+Candidate: `3dbd2b3` plus the pending native permission-request patch,
+computer-use skill recovery guidance, and AGENTS/EN/VI documentation changes.
+These results are local macOS evidence, not a release or clean CI signing run.
+
+- Missing Accessibility access now calls `AXIsProcessTrustedWithOptions`
+  with the prompt option when a tool first requires it. Screenshot capture
+  similarly requests missing Screen Recording access before capture.
+- Requests are limited to once per permission per helper lifetime. Status
+  reads never prompt, already-granted access does not prompt, and a request
+  is not treated as a grant. Pending access returns `permission_denied`;
+  input is not queued to run later after human approval.
+- The attempted manual Settings UI/API was removed; it is not part of this
+  candidate. No OS grants were reset and the installed release was not replaced.
+
+Commands and outcomes:
+
+- Backend `uv run ruff check src/ tests/`: exit 0.
+- Backend `uv run ruff format --check src/ tests/`: exit 0, 430 files formatted.
+- Backend `uv run pytest -q`: exit 1, **2,599 passed, 1 failed, 5 skipped,
+  42 warnings**. The failure is
+  `TestRealDesktopReads::test_observe_real_window_contract`: all six sampled
+  windows returned missing/changed/ambiguous window matches. This remains
+  an unresolved live-desktop acceptance gap, not a passing test or a skipped
+  assertion. It was also observed during earlier packaged verification.
+- Frontend `npm run lint`, `npm run build`, `npm run test`: exit 0;
+  **50 test files / 422 tests passed**. Lint and chunk/config warnings remain.
+- Helper `cargo test`: exit 0, **12 passed, 2 ignored** live-desktop tests.
+  `cargo build --release`: exit 0.
+- Tauri app `cargo test`: exit 0, **4 passed**.
+- Website `npm run build`: initially exit 1 under default Node 22.22.3
+  (unsupported by Astro); rerun with the already-installed Node 22.23.5:
+  exit 0, complete 31-page Vietnamese coverage, Astro check with 0 errors
+  and 0 warnings, and 67 pages built. Static generation still warns about
+  the empty i18n collection and missing docs 404 entry.
+- `./scripts/check-version.sh`: exit 0; versions remain 0.2.9. No release
+  version or tag was created.
+
+Local TCC diagnosis:
+
+- New observations in the self-signed packaged test app still returned
+  `permission_denied` after the operator changed the visible CaberOS toggle.
+- macOS `tccd` logs at 11:11:14-15 local time reference the older
+  `/Applications/CaberOS.app` during permission changes. The running helper
+  is attributed to the newer self-signed test app elsewhere.
+- The logs explicitly report `Failed to match existing code requirement`
+  for `com.caberos.desktop` for Accessibility and Screen Capture, comparing
+  a prior cdhash requirement with the new certificate-based requirement.
+- The installed v0.2.9 app is ad-hoc signed; the test app uses
+  `CaberOS Code Signing`. A terminal-launched helper reporting granted
+  permissions does not establish access in the app-launched context.
+- The updated local test app's deep signature verification and gateway
+  health passed, but this does not close interactive TCC acceptance.
+
+Release follow-ups remain explicit: isolate dev/test and release bundle
+identities (not implemented here), exercise clean-runner certificate trust,
+verify final installer/updater artifact signing parity after post-build
+signing, and prove permission persistence across two packaged builds.

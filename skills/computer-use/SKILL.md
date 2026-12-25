@@ -97,9 +97,14 @@ failure. Use the new refs from `observe_after` or a separate fresh read.
   `computer_observe` again and use the fresh refs.
 - **Ambiguous target:** re-observe with a narrower `app`/`window_id` or
   larger `max_depth`; do not act on a guess.
-- **`permission_denied`:** Accessibility or Screen Recording is missing —
-  tell the operator to enable CaberOS in System Settings → Privacy &
-  Security, then retry.
+- **`permission_denied`:** the native helper requests missing macOS access
+  automatically on first use. Ask the operator to approve the app/process
+  macOS actually identifies, then retry after approval. Do not assume an
+  entry named "CaberOS" exists. If macOS suppresses the popup, Privacy &
+  Security is a fallback only when the corresponding entry is available.
+  If no matching entry or settings pane exists, report setup as incomplete
+  instead of telling the operator to toggle a nonexistent item. Do not
+  repeatedly retry or bypass OS consent with another input tool.
 - **`ownership_conflict`:** another run holds the desktop — wait or ask
   the operator; do not retry in a loop.
 

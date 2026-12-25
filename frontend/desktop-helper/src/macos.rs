@@ -6,6 +6,7 @@
 //! path (element, coordinate, keyboard) — ambiguity fails closed.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use accessibility::ui_element::AXUIElement;
@@ -1176,6 +1177,7 @@ fn capture_png(window_id: Option<u32>) -> Result<(Vec<u8>, u32, u32, CGRect)> {
             kCGWindowImageDefault,
         )
     };
+    require_screen_recording()?;
     let image = CGDisplay::screenshot(bounds, list_opt, wid, img_opt).ok_or_else(|| {
         if ScreenCaptureAccess::default().preflight() {
             err(
@@ -1228,14 +1230,62 @@ fn permissions() -> Result<Value> {
     }))
 }
 
+static ACCESSIBILITY_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SCREEN_RECORDING_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+// Prompt on first use, not status reads. Never queue input behind human consent:
+// a denied/pending grant returns to the caller, which must explicitly retry.
+fn permission_granted(
+    mut check: impl FnMut() -> bool,
+    requested: &AtomicBool,
+    request: impl FnOnce(),
+) -> bool {
+    if check() {
+        return true;
+    }
+    if !requested.swap(true, Ordering::Relaxed) {
+        request();
+    }
+    check()
+}
+
 fn require_accessibility() -> Result<()> {
-    if unsafe { axsys::AXIsProcessTrusted() } {
+    if permission_granted(
+        || unsafe { axsys::AXIsProcessTrusted() },
+        &ACCESSIBILITY_REQUESTED,
+        || {
+            let key = unsafe { CFString::wrap_under_get_rule(axsys::kAXTrustedCheckOptionPrompt) };
+            let options = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::true_value())]);
+            unsafe { axsys::AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) };
+        },
+    ) {
         Ok(())
     } else {
         Err(err(
             ERR_PERMISSION,
-            "Accessibility permission not granted — enable CaberOS in \
-             System Settings → Privacy & Security → Accessibility",
+            "Accessibility access was requested from macOS but is not granted yet. \
+             Ask the user to approve the responsible app/process, then retry. \
+             If no popup appears, use System Settings → Privacy & Security → Accessibility.",
+        ))
+    }
+}
+
+fn require_screen_recording() -> Result<()> {
+    let access = ScreenCaptureAccess::default();
+    if permission_granted(
+        || access.preflight(),
+        &SCREEN_RECORDING_REQUESTED,
+        || {
+            access.request();
+        },
+    ) {
+        Ok(())
+    } else {
+        Err(err(
+            ERR_PERMISSION,
+            "Screen Recording access was requested from macOS but is not granted yet. \
+             Ask the user to approve the responsible app/process, then retry. \
+             If no popup appears, use System Settings → Privacy & Security → Screen Recording.",
         ))
     }
 }
@@ -1770,6 +1820,51 @@ fn release_held() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denied_permission_requests_once_without_claiming_a_grant() {
+        let requested = AtomicBool::new(false);
+        let count = std::cell::Cell::new(0);
+        for _ in 0..3 {
+            assert!(!permission_granted(
+                || false,
+                &requested,
+                || count.set(count.get() + 1)
+            ));
+        }
+        assert_eq!(count.get(), 1);
+    }
+
+    #[test]
+    fn granted_permission_never_prompts_and_later_approval_is_rechecked() {
+        let requested = AtomicBool::new(false);
+        assert!(permission_granted(
+            || true,
+            &requested,
+            || panic!("already granted")
+        ));
+        assert!(!requested.load(Ordering::Relaxed));
+        assert!(!permission_granted(|| false, &requested, || {}));
+        assert!(permission_granted(
+            || true,
+            &requested,
+            || panic!("must not prompt again")
+        ));
+    }
+
+    #[test]
+    fn permission_requests_are_independent_and_recheck_after_request() {
+        let ax_requested = AtomicBool::new(false);
+        let screen_requested = AtomicBool::new(false);
+        let granted = std::cell::Cell::new(false);
+        assert!(permission_granted(
+            || granted.get(),
+            &ax_requested,
+            || granted.set(true)
+        ));
+        assert!(!permission_granted(|| false, &screen_requested, || {}));
+        assert!(screen_requested.load(Ordering::Relaxed));
+    }
 
     #[test]
     #[ignore = "read-only live capture; requires Finder and Screen Recording permission"]

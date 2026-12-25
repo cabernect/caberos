@@ -18,12 +18,26 @@ Cấp riêng cho agent các quyền `computer_apps`, `computer_observe`,
 bị bỏ trống không tự cấp quyền desktop. Standard yêu cầu duyệt thao tác;
 YOLO bỏ qua hỏi duyệt, không bỏ qua quyền.
 
-Khi phát triển, chạy `cargo build --bin caberos-desktop-helper` trong
-`frontend/src-tauri`, sau đó khởi động lại backend.
+Khi phát triển, chạy `scripts/build-desktop-helper.sh` từ thư mục gốc repo
+để build, ký và cài crate riêng `frontend/desktop-helper`, sau đó khởi động
+lại backend.
 `CABEROS_DESKTOP_HELPER_PATH` cho phép chọn binary cụ thể. Bắt buộc helper
 protocol 2; binary cũ sẽ bị từ chối để tránh mất kiểm tra đích thao tác.
 Cần cấp Accessibility và Screen Recording cho tiến trình/ứng dụng dev
 mà macOS xác định là chịu trách nhiệm.
+
+Lần gọi công cụ đầu tiên cần Accessibility hoặc Screen Recording còn thiếu
+sẽ tự yêu cầu macOS cấp quyền. Hãy duyệt ứng dụng/tiến trình macOS hiển thị,
+rồi thử lại công cụ/tác vụ. Mỗi loại quyền chỉ được yêu cầu một lần trong
+mỗi phiên helper; kiểm tra trạng thái không hiện hộp thoại. Chỉ bạn mới có
+thể cấp quyền: trong lúc chờ duyệt, công cụ vẫn trả `permission_denied` và
+không giữ input để thực thi muộn.
+
+Nếu macOS không hiện lại hộp thoại sau lần từ chối trước, cấp quyền tại
+**System Settings → Privacy & Security → Accessibility / Screen Recording**.
+Thoát và mở lại ứng dụng/backend chịu trách nhiệm nếu macOS yêu cầu.
+Kiểm tra từ terminal không chứng minh helper do ứng dụng mở đã có quyền;
+macOS có thể quy trách nhiệm khác nhau cho bản dev và bản đóng gói.
 
 Hãy thử bằng tài liệu nháp, không dùng tin nhắn hay thiết lập nhạy cảm.
 Thao tác tọa độ dùng chung con trỏ thật; phím bấm dùng chung focus.

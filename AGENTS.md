@@ -203,9 +203,9 @@ The trace Messages tab also projects session-close summary/extraction receipts a
 ### Computer-Use Development (W7)
 
 The standalone Rust helper lives in
-`frontend/src-tauri/src/bin/caberos-desktop-helper/`; the Python backend
+`frontend/desktop-helper/`; the Python backend
 spawns it without Tauri. Protocol 2 is required: rebuild with
-`cargo build --bin caberos-desktop-helper` after native edits, then restart
+`scripts/build-desktop-helper.sh` after native edits, then restart
 the backend. Screenshots carry pixel dimensions plus desktop-point bounds;
 explicit screenshot coordinates are mapped inside the registry, never by
 assuming Retina is always 2x. Input is bound to the observed window.
@@ -214,6 +214,12 @@ configure `CABEROS_PROTECTED_WEB_ORIGINS` for nondefault dashboard origins.
 This can refuse browsers with incomplete AX identity. Background input and
 live-video control are not implemented. See `docs/plans/v0.2.10/contracts.md`
 and the EN/VI `guides/computer-use` docs.
+When a tool needs missing OS access, the helper requests Accessibility or
+Screen Recording automatically, once per permission per helper lifetime.
+Status checks never prompt. Only the user grants access in macOS; pending
+approval returns `permission_denied` so no delayed input runs without a retry.
+Terminal-launched permission checks do not prove an app-launched helper has
+access: macOS responsibility attribution can differ.
 macOS TCC gotcha: capture failure mode is a **hang**, not an error, and the
 poisoning is per-path and permanent once triggered. Overwriting the helper
 binary in place corrupts that path's TCC state even with a stable signing

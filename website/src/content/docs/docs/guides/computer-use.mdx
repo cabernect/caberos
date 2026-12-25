@@ -17,12 +17,26 @@ and `computer_release`. A skill, YOLO mode or omitted legacy capability list
 does not grant desktop access. Standard mode prompts for actions; YOLO skips
 those prompts, not the grants.
 
-In development, build `caberos-desktop-helper` in `frontend/src-tauri` with
-`cargo build --bin caberos-desktop-helper`, then restart the backend.
+In development, run `scripts/build-desktop-helper.sh` from the repository
+root to build, sign and install the standalone `frontend/desktop-helper`
+crate, then restart the backend.
 `CABEROS_DESKTOP_HELPER_PATH` can select a particular binary. Helper protocol
 2 is required; an older binary is refused rather than silently losing
 target validation. macOS Accessibility and Screen Recording permissions
 must be granted to the responsible development process/app.
+
+The first tool call needing missing Accessibility or Screen Recording access
+automatically requests it from macOS. Approve the responsible app/process
+shown by macOS, then retry the tool/task. Permission requests are limited to
+once per permission per helper session; status checks never prompt. Only you
+can grant access: pending approval still returns `permission_denied`, and no
+input is held to execute later.
+
+If macOS suppresses a popup after a previous denial, enable the permission in
+**System Settings → Privacy & Security → Accessibility / Screen Recording**.
+Quit and reopen the responsible app/backend if macOS requires it. A
+terminal-launched permission check does not prove an app-launched helper has
+access; macOS may attribute dev and packaged processes differently.
 
 Start with a scratch document, not sensitive messages or settings.
 Coordinate actions share your real cursor; keyboard actions share focus.
