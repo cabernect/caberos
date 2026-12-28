@@ -1252,9 +1252,7 @@ class TestScrubByteLevelCleanliness:
 
         # cookie headers are credentials — a denylist of secret-ish names
         # can never enumerate every carrier
-        out = json.loads(
-            _redact_inline_json_secrets(json.dumps({"Cookie": "session=abc123"}))
-        )
+        out = json.loads(_redact_inline_json_secrets(json.dumps({"Cookie": "session=abc123"})))
         assert out["Cookie"] == ""
 
         # unknown custom headers are blanked too: the cost of overstripping
@@ -1278,8 +1276,65 @@ class TestScrubByteLevelCleanliness:
         assert out["x-api-key"] == "{{credential_value}}"
 
         # safe env config survives, unknown env does not
-        out = json.loads(
-            _redact_inline_json_secrets(json.dumps({"HOME": "/tmp", "ODD_VAR": "x"}))
-        )
+        out = json.loads(_redact_inline_json_secrets(json.dumps({"HOME": "/tmp", "ODD_VAR": "x"})))
         assert out["HOME"] == "/tmp"
         assert out["ODD_VAR"] == ""
+
+
+class TestTemplatePurityAndOAuthScrubbing:
+    """Round-3 review: templates must be whole-value references, and
+    oauth_config needs its own allowlist."""
+
+    def test_literal_alongside_template_is_not_preserved(self):
+        from agentos.services.migration import _redact_inline_json_secrets
+
+        # a literal key riding next to a valid placeholder is still a
+        # literal key — the whole value is forfeit
+        out = json.loads(
+            _redact_inline_json_secrets(
+                json.dumps({"x-api-key": "sk-livekey {{credential_value}}"})
+            )
+        )
+        assert out["x-api-key"] == ""
+
+    def test_supported_template_forms_survive(self):
+        from agentos.services.migration import _redact_inline_json_secrets
+
+        for good in (
+            "{{credential_value}}",
+            "{{credential.access_token}}",
+            "Bearer {{credential_value}}",
+            "token {{credential_value}}",
+        ):
+            payload = json.dumps({"x-api-key": good})
+            assert _redact_inline_json_secrets(payload) == payload, good
+
+    def test_arbitrary_surrounding_text_is_not_a_template(self):
+        from agentos.services.migration import _redact_inline_json_secrets
+
+        for bad in (
+            "prefix {{credential_value}} suffix",
+            "{{credential_value}} extra",
+            "key={{credential_value}}; backup=abc",
+        ):
+            out = json.loads(_redact_inline_json_secrets(json.dumps({"x-api-key": bad})))
+            assert out["x-api-key"] == "", bad
+
+    def test_oauth_config_preserves_scope_and_redirect_uri(self):
+        from agentos.services.migration import MERGE_STRIP_REPLACEMENTS
+
+        redact = MERGE_STRIP_REPLACEMENTS["mcp_servers"]["oauth_config"]
+        out = json.loads(
+            redact(
+                json.dumps(
+                    {
+                        "scope": "read:user repo",
+                        "redirect_uri": "http://localhost:51918/api/mcp/oauth/callback",
+                        "client_secret": "oauth-secret-value",
+                    }
+                )
+            )
+        )
+        assert out["scope"] == "read:user repo"
+        assert out["redirect_uri"] == "http://localhost:51918/api/mcp/oauth/callback"
+        assert out["client_secret"] == ""

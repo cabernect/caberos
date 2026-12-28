@@ -486,15 +486,51 @@ _SAFE_INLINE_CONFIG_NAMES = frozenset(
 )
 
 
-def _redact_inline_json_secrets(text: object) -> object:
+# OAuth metadata is public configuration, not credential material —
+# client_secret notably absent. scope in particular must survive: a blank
+# scope changes what the next authorization asks for, so stripping it
+# silently downgrades access on reauthorization.
+_SAFE_OAUTH_CONFIG_NAMES = frozenset(
+    {
+        "auth_url",
+        "authorization_endpoint",
+        "authorization_url",
+        "client_id",
+        "grant_type",
+        "redirect_uri",
+        "response_type",
+        "scope",
+        "token_endpoint",
+        "token_url",
+    }
+)
+
+_TEMPLATE_REF_RE = re.compile(r"\{\{[^{}]*\}\}")
+# After removing every template reference, a preserved value may contain
+# nothing but whitespace and an optional auth scheme word — the forms MCP
+# configs actually use ("{{credential_value}}", "Bearer {{credential_value}}",
+# "token ..."). Any other surrounding text makes the whole value forfeit:
+# "literal-key {{credential_value}}" is still a literal key.
+_TEMPLATE_STATIC_RE = re.compile(r"^(\s*(bearer|token|basic))?\s*$", re.IGNORECASE)
+
+
+def _is_pure_template_value(value: object) -> bool:
+    if not isinstance(value, str) or "{{" not in value:
+        return False
+    remainder = _TEMPLATE_REF_RE.sub("", value)
+    return bool(_TEMPLATE_STATIC_RE.fullmatch(remainder))
+
+
+def _redact_inline_json_secrets(text: object, safe_names: frozenset = ()) -> object:
     """Redact everything not provably safe inside a JSON config object.
 
-    A value survives only when it is a ``{{credential...}}`` template —
-    a reference, not a secret — or its key is on the allowlist of names
-    that cannot carry credentials. Anything else is blanked, including
-    custom non-secret config; that is the intended cost direction. Values
-    that are not a JSON object at all pass through unchanged: the scrub
-    redacts secrets, it does not repair malformed config.
+    A value survives only when it is wholly a credential template — pure
+    placeholder references plus at most an auth scheme word — or its key
+    is on the allowlist of names that cannot carry credentials. Anything
+    else is blanked, including custom non-secret config; that is the
+    intended cost direction. Values that are not a JSON object at all pass
+    through unchanged: the scrub redacts secrets, it does not repair
+    malformed config.
     """
     if not isinstance(text, str) or not text:
         return text
@@ -504,17 +540,22 @@ def _redact_inline_json_secrets(text: object) -> object:
         return text
     if not isinstance(data, dict):
         return text
+    effective_names = safe_names or _SAFE_INLINE_CONFIG_NAMES
     out = dict(data)
     changed = False
     for key, value in data.items():
-        if isinstance(value, str) and "{{" in value:
+        if _is_pure_template_value(value):
             continue
-        if str(key).lower() in _SAFE_INLINE_CONFIG_NAMES:
+        if str(key).lower() in effective_names:
             continue
         if value != "":
             changed = True
         out[key] = ""
     return json.dumps(out) if changed else text
+
+
+def _redact_oauth_config_json(text: object) -> object:
+    return _redact_inline_json_secrets(text, safe_names=_SAFE_OAUTH_CONFIG_NAMES)
 
 
 MERGE_STRIP_REPLACEMENTS: dict[str, dict[str, object]] = {
@@ -530,7 +571,7 @@ MERGE_STRIP_REPLACEMENTS: dict[str, dict[str, object]] = {
     "mcp_servers": {
         "headers": _redact_inline_json_secrets,
         "env_template": _redact_inline_json_secrets,
-        "oauth_config": _redact_inline_json_secrets,
+        "oauth_config": _redact_oauth_config_json,
     },
 }
 
