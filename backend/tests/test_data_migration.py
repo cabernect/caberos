@@ -1669,3 +1669,126 @@ class TestScrubbedUrlIdentity:
         tool_map = {by_server.get(t[0]): t[1] for t in tools}
         assert tool_map.get("tenant-a") == "tool_a"
         assert tool_map.get("tenant-b") == "tool_b"
+
+
+class TestMergePrefersExactIdOverAmbiguousUrl:
+    """Re-merging into a populated target: scrubbed URLs collide, but the
+    imported rows carry their source ids and a previous merge kept them.
+    Exact id matches must win; an ambiguous url match must not guess."""
+
+    def _fixture(self, tmp_path, monkeypatch, target_servers):
+        target_dir = tmp_path / "target"
+        target_dir.mkdir()
+        target_db = target_dir / "agentos.db"
+        conn = sqlite3.connect(str(target_db))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute(
+            "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, transport TEXT,"
+            " command TEXT, args TEXT, url TEXT, headers TEXT, env_template TEXT,"
+            " oauth_config TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE mcp_tools (id TEXT PRIMARY KEY, mcp_server_id TEXT,"
+            " tool_name TEXT, capability_name TEXT, parameters_schema TEXT,"
+            " description TEXT)"
+        )
+        for sid, name in target_servers:
+            conn.execute(
+                "INSERT INTO mcp_servers VALUES (?, ?, 'http', NULL, NULL, ?, NULL, NULL, NULL)",
+                (sid, name, "https://mcp.example.com/mcp?tenant=&api_key="),
+            )
+        conn.commit()
+        conn.close()
+
+        source_db = tmp_path / "source.db"
+        conn = sqlite3.connect(str(source_db))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute(
+            "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, transport TEXT,"
+            " command TEXT, args TEXT, url TEXT, headers TEXT, env_template TEXT,"
+            " oauth_config TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE mcp_tools (id TEXT PRIMARY KEY, mcp_server_id TEXT,"
+            " tool_name TEXT, capability_name TEXT, parameters_schema TEXT,"
+            " description TEXT)"
+        )
+        # Alpha imported FIRST this time — insertion order must not matter
+        conn.execute(
+            "INSERT INTO mcp_servers VALUES ('srv-alpha', 'alpha', 'http', NULL, NULL, ?,"
+            " NULL, NULL, NULL)",
+            ("https://mcp.example.com/mcp?tenant=&api_key=",),
+        )
+        conn.execute(
+            "INSERT INTO mcp_servers VALUES ('srv-beta', 'beta', 'http', NULL, NULL, ?,"
+            " NULL, NULL, NULL)",
+            ("https://mcp.example.com/mcp?tenant=&api_key=",),
+        )
+        conn.execute(
+            "INSERT INTO mcp_tools VALUES ('t-alpha', 'srv-alpha', 'tool_alpha',"
+            " 'mcp.a.tool_alpha', '{}', '')"
+        )
+        conn.execute(
+            "INSERT INTO mcp_tools VALUES ('t-beta', 'srv-beta', 'tool_beta',"
+            " 'mcp.b.tool_beta', '{}', '')"
+        )
+        conn.commit()
+        conn.close()
+
+        from agentos.config import settings
+
+        monkeypatch.setattr(settings, "db_path", target_db)
+        monkeypatch.setattr(settings, "secret_key_path", target_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", target_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", target_dir / "workspaces")
+        (target_dir / "agents").mkdir()
+        (target_dir / "workspaces").mkdir()
+        (target_dir / "secret.key").write_bytes(b"k" * 44)
+        return target_db
+
+    def test_exact_id_match_beats_url_order(self, tmp_path, monkeypatch):
+        # target already has both servers under their source ids, same
+        # scrubbed url — the url match alone would pick whichever row the
+        # query returns first
+        target_db = self._fixture(
+            tmp_path, monkeypatch, [("srv-alpha", "alpha"), ("srv-beta", "beta")]
+        )
+        archive = _make_zip(db_bytes=(tmp_path / "source.db").read_bytes())
+        zf = zipfile.ZipFile(io.BytesIO(archive))
+
+        from agentos.services import migration as migration_svc
+
+        result = migration_svc.do_merge(zf, zf.namelist())
+        assert result["status"] == "ok"
+
+        conn = sqlite3.connect(str(target_db))
+        tools = conn.execute(
+            "SELECT mcp_server_id, tool_name FROM mcp_tools ORDER BY tool_name"
+        ).fetchall()
+        conn.close()
+        by_server = {t[0]: t[1] for t in tools}
+        assert by_server.get("srv-alpha") == "tool_alpha"
+        assert by_server.get("srv-beta") == "tool_beta"
+
+    def test_ambiguous_url_match_inserts_distinct_server(self, tmp_path, monkeypatch):
+        # target has two rows sharing the url but NEITHER matches the
+        # imported id — guessing would attach tools to an arbitrary one
+        target_db = self._fixture(tmp_path, monkeypatch, [("other-1", "x"), ("other-2", "y")])
+        archive = _make_zip(db_bytes=(tmp_path / "source.db").read_bytes())
+        zf = zipfile.ZipFile(io.BytesIO(archive))
+
+        from agentos.services import migration as migration_svc
+
+        result = migration_svc.do_merge(zf, zf.namelist())
+        assert result["status"] == "ok"
+
+        conn = sqlite3.connect(str(target_db))
+        count = conn.execute("SELECT COUNT(*) FROM mcp_servers").fetchone()[0]
+        tools = conn.execute(
+            "SELECT mcp_server_id, tool_name FROM mcp_tools ORDER BY tool_name"
+        ).fetchall()
+        conn.close()
+        assert count == 4  # two target + two distinct imported
+        by_server = {t[0]: t[1] for t in tools}
+        assert by_server.get("srv-alpha") == "tool_alpha"
+        assert by_server.get("srv-beta") == "tool_beta"

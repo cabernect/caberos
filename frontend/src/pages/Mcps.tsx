@@ -297,8 +297,7 @@ function AddServerModal({
       };
       if (transport === "stdio") {
         data.command = command;
-        const cleanArgs = args.map((a) => a.trim()).filter(Boolean);
-        if (cleanArgs.length > 0) data.args = cleanArgs;
+        if (args.length > 0) data.args = args;
       } else {
         data.url = url;
       }
@@ -716,9 +715,10 @@ function ServerDetail({
     setSavingArgs(true);
     try {
       // One field per argument — joining to a string and re-splitting
-      // would destroy boundaries for values containing spaces.
-      const args = argsDraft.map((a) => a.trim()).filter(Boolean);
-      await api.updateMcpServer(server.id, { args });
+      // would destroy boundaries for values containing spaces, and
+      // trimming/filtering would alter arguments on a no-op save.
+      // Send the array verbatim; the Remove control deletes entries.
+      await api.updateMcpServer(server.id, { args: argsDraft });
       setEditingArgs(false);
       onChanged();
       toast("Arguments updated.");
@@ -946,7 +946,7 @@ function ServerDetail({
             <button
               type="button"
               onClick={() => {
-                const initial = server.args && server.args.length > 0 ? [...server.args] : [""];
+                const initial = server.args && server.args.length > 0 ? [...server.args] : [];
                 setArgsDraft(initial);
                 setEditingArgs(true);
               }}

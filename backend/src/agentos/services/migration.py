@@ -711,9 +711,11 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
 
             # A scrubbed URL is not a reliable identity: two servers on the
             # same endpoint with different tenant query values collapse to
-            # the same stored URL. Track which target ids this merge has
-            # already claimed — an ambiguous match must insert a distinct
-            # server rather than absorb a second one and misattach its tools.
+            # the same stored URL. Match order: (1) exact source id — merge
+            # keeps source ids, so a re-merge finds its own rows; (2) url
+            # (http) or name+command (stdio) only when it resolves to
+            # exactly one unclaimed target row — an ambiguous match must
+            # insert a distinct server rather than guess and misattach tools.
             claimed_server_ids: set[str] = set()
 
             for row in imported_servers:
@@ -722,20 +724,24 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
                 name = row[col_idx["name"]] if "name" in col_idx else None
                 command = row[col_idx["command"]] if "command" in col_idx else None
 
-                # Match by URL for HTTP servers, by name+command for stdio
-                if url:
-                    existing = conn.execute(
-                        "SELECT id FROM mcp_servers WHERE url = ?", (url,)
-                    ).fetchone()
-                else:
-                    existing = conn.execute(  # noqa: S608
-                        "SELECT id FROM mcp_servers WHERE name = ? AND "
-                        "(command = ? OR (command IS NULL AND ? IS NULL))",
-                        (name, command, command),
-                    ).fetchone()
+                existing: tuple | None = conn.execute(
+                    "SELECT id FROM mcp_servers WHERE id = ?", (imp_id,)
+                ).fetchone()
+                if existing is None:
+                    if url:
+                        matches = conn.execute(
+                            "SELECT id FROM mcp_servers WHERE url = ?", (url,)
+                        ).fetchall()
+                    else:
+                        matches = conn.execute(  # noqa: S608
+                            "SELECT id FROM mcp_servers WHERE name = ? AND "
+                            "(command = ? OR (command IS NULL AND ? IS NULL))",
+                            (name, command, command),
+                        ).fetchall()
+                    unclaimed = [m for m in matches if m[0] not in claimed_server_ids]
+                    if len(unclaimed) == 1:
+                        existing = unclaimed[0]
 
-                if existing and existing[0] in claimed_server_ids:
-                    existing = None  # ambiguous after scrubbing — keep distinct
                 if existing:
                     server_id_map[imp_id] = existing[0]
                     claimed_server_ids.add(existing[0])
