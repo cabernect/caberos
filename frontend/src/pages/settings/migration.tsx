@@ -214,7 +214,7 @@ export function MigrationTab() {
         message:
           importMode === "replace"
             ? "This will WIPE all current data (agents, providers, MCP, channels, sessions, memory) and restore everything from the archive. This cannot be undone."
-            : "This will add new data from the archive into the current instance. Existing data is kept. Encrypted credentials only work if both instances share the same secret key.",
+            : "This will add new data from the archive into the current instance. Existing data is kept. Credentials never migrate — you will need to re-enter provider keys and channel tokens afterwards.",
         confirmLabel: importMode === "replace" ? "Wipe & Restore" : "Merge",
         cancelLabel: "Cancel",
         danger: importMode === "replace",

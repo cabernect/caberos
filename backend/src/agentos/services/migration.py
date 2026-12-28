@@ -8,6 +8,7 @@ v0.1.3 Trust Bundle: atomic, integrity-checked migration with automatic backups.
 """
 
 import io
+import json
 import logging
 import os
 import re
@@ -154,23 +155,46 @@ def _scrub_export_copy(db_copy: Path) -> None:
 
     Rows and configuration survive — a provider keeps its name and type,
     a channel keeps its platform binding — but every secret is removed:
-    Fernet columns are emptied, webhook secrets blanked, and MCP credential
-    rows (which are nothing but secret envelopes) deleted. Emptied tokens
-    fail decryption loudly at runtime, which is the correct signal: the
-    operator re-enters them and the row becomes whole again.
+    Fernet columns are emptied, webhook secrets blanked, literal secrets
+    inside legacy inline MCP config redacted, and MCP credential rows
+    (which are nothing but secret envelopes) deleted. Emptied tokens fail
+    decryption loudly at runtime, which is the correct signal: the operator
+    re-enters them and the row becomes whole again.
+
+    Columns are introspected rather than assumed — archives made by older
+    versions predate columns like channel_configs.encrypted_app_token, and
+    the scrub must clean those databases too, not crash on them.
     """
     conn = sqlite3.connect(str(db_copy))
     try:
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-        if "providers" in tables:
-            conn.execute("UPDATE providers SET encrypted_key = NULL, encrypted_credentials = NULL")
-        if "channel_configs" in tables:
-            conn.execute(
-                "UPDATE channel_configs SET encrypted_bot_token = '',"
-                " encrypted_app_token = NULL, webhook_secret = ''"
-            )
+        for table, replacements in MERGE_STRIP_REPLACEMENTS.items():
+            if table not in tables:
+                continue
+            columns = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]  # noqa: S608 — table names are hardcoded constants
+            present = [column for column in replacements if column in columns]
+            if not present:
+                continue
+            select_list = ", ".join(["rowid", *present])
+            rows = conn.execute(f"SELECT {select_list} FROM {table}").fetchall()  # noqa: S608
+            assignments = ", ".join(f"{column} = ?" for column in present)
+            for row in rows:
+                rowid, values = row[0], list(row[1:])
+                new_values = []
+                dirty = False
+                for column, value in zip(present, values, strict=True):
+                    replacement = replacements[column]
+                    new_value = replacement(value) if callable(replacement) else replacement
+                    if new_value != value:
+                        dirty = True
+                    new_values.append(new_value)
+                if dirty:
+                    conn.execute(
+                        f"UPDATE {table} SET {assignments} WHERE rowid = ?",  # noqa: S608
+                        [*new_values, rowid],
+                    )
         if "mcp_server_credentials" in tables:
             conn.execute("DELETE FROM mcp_server_credentials")
         conn.commit()
@@ -419,6 +443,44 @@ def do_replace_validated(zf: zipfile.ZipFile, names: list[str]) -> dict:
 # archive was made. Values are per-column replacements: providers blank to
 # NULL, non-nullable channel tokens to empty string (a loud decrypt failure
 # until the operator re-enters, which is the correct signal).
+# Header/env names that carry secrets — mirrors api/mcp.py's regex, kept
+# local because services must not depend on the API layer.
+_SECRET_FIELD_RE = re.compile(
+    r"api[-_.]?key|token|secret|password|authorization|credential", re.IGNORECASE
+)
+
+
+def _redact_inline_json_secrets(text: object) -> object:
+    """Redact literal secrets inside a JSON config object, in serialized form.
+
+    Modern rows hold only ``{{credential...}}`` templates here — references,
+    not secrets — and pass through untouched. Legacy rows stored raw keys
+    inline ("x-api-key": "abc"); those values are blanked while non-secret
+    config (content-type headers, plain paths) survives. Anything that is
+    not a JSON object at all is left as-is: the scrub redacts secrets, it
+    does not repair malformed config.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text
+    if not isinstance(data, dict):
+        return text
+    out = dict(data)
+    changed = False
+    for key, value in data.items():
+        if not _SECRET_FIELD_RE.search(str(key)):
+            continue
+        if isinstance(value, str) and "{{" in value:
+            continue
+        if value != "":
+            changed = True
+        out[key] = ""
+    return json.dumps(out) if changed else text
+
+
 MERGE_STRIP_REPLACEMENTS: dict[str, dict[str, object]] = {
     "providers": {"encrypted_key": None, "encrypted_credentials": None},
     "channel_configs": {
@@ -426,15 +488,31 @@ MERGE_STRIP_REPLACEMENTS: dict[str, dict[str, object]] = {
         "encrypted_app_token": None,
         "webhook_secret": "",
     },
+    # Legacy versions stored raw keys inline in the server row itself;
+    # values are redacted per-field so templates and non-secret config
+    # survive. Callables transform instead of replacing outright.
+    "mcp_servers": {
+        "headers": _redact_inline_json_secrets,
+        "env_template": _redact_inline_json_secrets,
+        "oauth_config": _redact_inline_json_secrets,
+    },
 }
 
 
 def _strip_row_secrets(row: list, col_idx: dict, replacements: dict, stripped: list) -> None:
     """Blank the secret columns of one imported row in place; count values
-    that actually held something so the operator warning is truthful."""
+    that actually held something so the operator warning is truthful.
+    Callable replacements transform the value and count only when the
+    redaction actually changed it."""
     for column, replacement_value in replacements.items():
         idx = col_idx.get(column)
         if idx is None:
+            continue
+        if callable(replacement_value):
+            redacted = replacement_value(row[idx])
+            if redacted != row[idx]:
+                stripped.append(column)
+                row[idx] = redacted
             continue
         if row[idx]:
             stripped.append(column)
@@ -445,10 +523,12 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
     """Merge mode: copy rows from the imported DB into the existing one.
 
     - Database: INSERT OR IGNORE for each table (keeps existing rows, adds new)
-    - Secret key: NOT replaced (keep target's key)
+    - Secret key: NOT replaced (keep target's key) — and never needed,
+      since no credential material migrates
     - Agent home dirs: only add files that don't exist (MEMORY.md, etc.)
     - Workspaces: only add files that don't exist
-    - Credentials: copied as-is — will only decrypt if secret keys match
+    - Credentials: never migrated — stripped on the way in, uniformly,
+      whether the archive is modern (pre-stripped) or legacy
     """
     # Create a backup before merge
     create_backup(label="pre_merge")
@@ -527,9 +607,16 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
                     server_id_map[imp_id] = existing[0]
                     skipped_rows += 1
                 else:
+                    row_list = list(row)
+                    _strip_row_secrets(
+                        row_list,
+                        col_idx,
+                        MERGE_STRIP_REPLACEMENTS["mcp_servers"],
+                        stripped_secrets,
+                    )
                     conn.execute(
                         f"INSERT OR IGNORE INTO mcp_servers ({col_list}) VALUES ({placeholders})",
-                        row,
+                        row_list,
                     )
                     server_id_map[imp_id] = imp_id  # keeps same ID
                     imported_rows += 1

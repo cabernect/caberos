@@ -16,7 +16,6 @@ This module contains only FastAPI route handlers.
 v0.1.3 Trust Bundle: atomic, integrity-checked migration with automatic backups.
 """
 
-import io
 import os
 import zipfile
 from datetime import datetime
@@ -40,6 +39,16 @@ from ..services.migration import (
 router = APIRouter(prefix="/api/data", tags=["data"])
 
 
+def _spooled_size(file: UploadFile) -> int:
+    """Size of the uploaded archive without reading it — the spooled file
+    is queried in place and left rewound for ZIP processing."""
+    pos = file.file.tell()
+    file.file.seek(0, os.SEEK_END)
+    size = file.file.tell()
+    file.file.seek(pos)
+    return size
+
+
 class DeleteAllDataRequest(BaseModel):
     confirmation: str
 
@@ -51,10 +60,13 @@ async def export_data(
     """Export all CaberOS data as a ZIP archive.
 
     Includes:
-    - agentos.db (SQLite database)
-    - secret.key (Fernet key for decrypting credentials)
+    - agentos.db (SQLite database, scrubbed of all credential material)
     - agents/ (agent home dirs with MEMORY.md, per-agent skills)
     - workspaces/ (workspace files, attachments)
+
+    secret.key is never exported: an archive carrying both encrypted
+    credentials and the key that decrypts them would be plaintext in
+    practice. Operators re-enter keys and tokens after importing.
 
     Refuses to export if the source database fails integrity_check.
 
@@ -114,12 +126,11 @@ async def preview_data(
     if not file.filename or not file.filename.endswith(".zip"):
         raise HTTPException(status_code=400, detail="File must be a .zip archive")
 
-    content = await file.read()
-    if not content:
+    if _spooled_size(file) == 0:
         raise HTTPException(status_code=400, detail="Empty file")
 
     try:
-        preview = preview_archive(io.BytesIO(content))
+        preview = preview_archive(file.file)
     except zipfile.BadZipFile:
         raise HTTPException(status_code=400, detail="Invalid ZIP file")
     except KeyError:
@@ -142,7 +153,10 @@ async def import_data(
 
     mode=replace (default): Wipe and restore all data from the archive.
     mode=merge: Keep existing data, add new rows from the archive.
-               Encrypted credentials only work if secret keys match.
+
+    Credentials never migrate, in either mode: archives carry no secrets
+    and legacy archives that do are stripped on the way in. The operator
+    re-enters provider keys and channel tokens after importing.
 
     Both modes create an automatic backup before modifying data.
     Replace mode validates the archive DB integrity before swapping.
@@ -153,16 +167,19 @@ async def import_data(
     if not file.filename or not file.filename.endswith(".zip"):
         raise HTTPException(status_code=400, detail="File must be a .zip archive")
 
-    content = await file.read()
-    if not content:
+    if _spooled_size(file) == 0:
         raise HTTPException(status_code=400, detail="Empty file")
 
-    # Validate the archive before doing anything
-    is_valid, error = validate_archive(io.BytesIO(content))
+    # Validate the archive before doing anything. The upload is processed
+    # straight from Starlette's spooled file — memory-resident for small
+    # archives, disk-backed past the spool threshold — so a 500MB backup
+    # never becomes 500MB of gateway RAM. `await file.read()` would defeat
+    # the spooling by pulling every byte back into memory.
+    is_valid, error = validate_archive(file.file)
     if not is_valid:
         raise HTTPException(status_code=400, detail=error)
 
-    zf = zipfile.ZipFile(io.BytesIO(content))
+    zf = zipfile.ZipFile(file.file)
     names = zf.namelist()
 
     if mode == "replace":

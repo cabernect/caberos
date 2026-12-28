@@ -189,7 +189,19 @@ const baseReady =
           resolvedBase = url.replace(/\/$/, "");
           return resolvedBase;
         })
-        .catch(() => resolvedBase);
+        .catch(async () => {
+          // The shell command failing already means trouble, but the
+          // correct guess still depends on identity: the dev build binds
+          // its own gateway port (51918) so the two shells never compete.
+          try {
+            const { getIdentifier } = await import("@tauri-apps/api/app");
+            const port = (await getIdentifier()) === "com.caberos.dev" ? 51918 : 51718;
+            resolvedBase = `http://127.0.0.1:${port}`;
+          } catch {
+            /* keep the compile-time fallback */
+          }
+          return resolvedBase;
+        });
 
 const SESSION_TOKEN_KEY = "agentos_session_token";
 
@@ -278,6 +290,55 @@ async function downloadFile(
     }
     return true;
   }
+  // Chromium's File System Access API streams bytes straight to disk —
+  // the only bounded-memory download path a browser offers. The writable
+  // itself stages into a swap file, so a failed download never leaves a
+  // partial file behind. Firefox/Safari lack the API and keep the Blob
+  // fallback below.
+  const picker = (
+    window as unknown as {
+      showSaveFilePicker?: (opts: { suggestedName: string }) => Promise<{
+        createWritable: () => Promise<{
+          write: (chunk: Uint8Array) => Promise<void>;
+          close: () => Promise<void>;
+          abort: () => Promise<void>;
+        }>;
+      }>;
+    }
+  ).showSaveFilePicker;
+  if (picker) {
+    let handle;
+    try {
+      handle = await picker({ suggestedName: filename });
+    } catch (err) {
+      if ((err as Error).name === "AbortError") return false; // user cancelled
+      throw err;
+    }
+    const resp = await fetch(`${base}${path}`, {
+      credentials: "include",
+      headers: authHeaders(),
+    });
+    if (!resp.ok) throw await apiError(resp);
+    const total = Number(resp.headers.get("content-length")) || null;
+    const writable = await handle.createWritable();
+    try {
+      if (!resp.body) throw new Error("response has no body stream");
+      const reader = resp.body.getReader();
+      let written = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        await writable.write(value);
+        written += value.byteLength;
+        onProgress?.({ written, total });
+      }
+      await writable.close();
+    } catch (err) {
+      await writable.abort().catch(() => {});
+      throw err;
+    }
+    return true;
+  }
   const resp = await fetch(`${base}${path}`, {
     credentials: "include",
     headers: authHeaders(),
@@ -287,7 +348,9 @@ async function downloadFile(
   let blob: Blob;
   if (onProgress && resp.body) {
     // Stream with byte counting — resp.blob() is one silent black hole
-    // for minutes on large archives.
+    // for minutes on large archives. Memory note: the chunks accumulate
+    // here because a Blob must be whole before the anchor click; this is
+    // the fallback path for browsers without the File System Access API.
     const reader = resp.body.getReader();
     const parts: BlobPart[] = [];
     let written = 0;

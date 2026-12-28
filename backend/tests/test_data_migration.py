@@ -15,6 +15,7 @@ Covers:
 """
 
 import io
+import json
 import sqlite3
 import tempfile
 import zipfile
@@ -1018,3 +1019,153 @@ class TestExportStripsSecrets:
         row = conn.execute("SELECT encrypted_key FROM providers").fetchone()
         conn.close()
         assert row[0] is not None and row[0] != ""
+
+
+class TestInlineMcpCredentialScrubbing:
+    """Legacy CaberOS stored raw keys inline in mcp_servers.headers /
+    env_template / oauth_config. Credentials never migrate — the scrub
+    must redact those literals while preserving templates and non-secret
+    config, in export, merge, and replace alike."""
+
+    def test_redact_unit_behavior(self):
+        from agentos.services.migration import _redact_inline_json_secrets
+
+        # literal secrets in secret-named fields are blanked
+        out = _redact_inline_json_secrets(
+            json.dumps({"x-api-key": "abc123", "content-type": "application/json"})
+        )
+        data = json.loads(out)
+        assert data["x-api-key"] == ""
+        assert data["content-type"] == "application/json"
+
+        # credential templates are references, not secrets — untouched
+        tmpl = json.dumps({"Authorization": "Bearer {{credential_value}}"})
+        assert _redact_inline_json_secrets(tmpl) == tmpl
+
+        # authorization field with a literal bearer token is redacted
+        out = _redact_inline_json_secrets(json.dumps({"Authorization": "Bearer abc"}))
+        assert json.loads(out)["Authorization"] == ""
+
+        # non-JSON and non-dict payloads pass through — the scrub redacts
+        # secrets, it does not repair malformed config
+        assert _redact_inline_json_secrets("not json") == "not json"
+        assert _redact_inline_json_secrets(json.dumps(["a", "b"])) == json.dumps(["a", "b"])
+        assert _redact_inline_json_secrets(None) is None
+
+    def test_export_scrub_redacts_legacy_inline_mcp_secrets(self, tmp_path):
+        import json as json_mod
+
+        from agentos.services.migration import _scrub_export_copy
+
+        db = tmp_path / "copy.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, transport TEXT,"
+            " headers TEXT, env_template TEXT, oauth_config TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO mcp_servers VALUES ('s-1', 'github', 'http', ?, ?, NULL)",
+            (
+                json_mod.dumps({"x-api-key": "ghp_literal", "accept": "application/json"}),
+                json_mod.dumps({"GITHUB_TOKEN": "tok_literal", "HOME": "/tmp"}),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO mcp_servers VALUES ('s-2', 'modern', 'http', ?, NULL, NULL)",
+            (json_mod.dumps({"x-api-key": "{{credential_value}}"}),),
+        )
+        conn.commit()
+        conn.close()
+
+        _scrub_export_copy(db)
+
+        conn = sqlite3.connect(str(db))
+        rows = conn.execute("SELECT id, headers, env_template FROM mcp_servers ORDER BY id").fetchall()
+        conn.close()
+
+        legacy_headers = json_mod.loads(rows[0][1])
+        assert legacy_headers["x-api-key"] == ""
+        assert legacy_headers["accept"] == "application/json"
+        legacy_env = json_mod.loads(rows[0][2])
+        assert legacy_env["GITHUB_TOKEN"] == ""
+        assert legacy_env["HOME"] == "/tmp"
+
+        # modern template rows survive unchanged
+        assert json_mod.loads(rows[1][1])["x-api-key"] == "{{credential_value}}"
+
+    def test_scrub_tolerates_pre_slack_channel_schema(self, tmp_path):
+        """Archives from versions before encrypted_app_token existed must
+        scrub cleanly — introspected columns, not assumed ones."""
+        from agentos.services.migration import _scrub_export_copy
+
+        db = tmp_path / "old.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            "CREATE TABLE channel_configs (id TEXT PRIMARY KEY, platform TEXT,"
+            " encrypted_bot_token TEXT, webhook_secret TEXT)"
+        )
+        conn.execute("INSERT INTO channel_configs VALUES ('c-1', 'discord', 'enc-token', 'whsec')")
+        conn.commit()
+        conn.close()
+
+        _scrub_export_copy(db)  # must not raise no such column
+
+        conn = sqlite3.connect(str(db))
+        row = conn.execute("SELECT encrypted_bot_token, webhook_secret FROM channel_configs").fetchone()
+        conn.close()
+        assert row == ("", "")
+
+    def test_merge_strips_inline_mcp_secrets(self, tmp_path, monkeypatch):
+        import json as json_mod
+
+        target_dir = tmp_path / "target"
+        target_dir.mkdir()
+        target_db = target_dir / "agentos.db"
+        conn = sqlite3.connect(str(target_db))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute(
+            "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, transport TEXT,"
+            " command TEXT, url TEXT, headers TEXT, env_template TEXT, oauth_config TEXT)"
+        )
+        conn.commit()
+        conn.close()
+
+        source_db = tmp_path / "source.db"
+        conn = sqlite3.connect(str(source_db))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute(
+            "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, transport TEXT,"
+            " command TEXT, url TEXT, headers TEXT, env_template TEXT, oauth_config TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO mcp_servers VALUES ('srv-1', 'legacy', 'http', NULL,"
+            " 'https://mcp.example.com', ?, NULL, NULL)",
+            (json_mod.dumps({"x-api-key": "raw-secret", "accept": "application/json"}),),
+        )
+        conn.commit()
+        conn.close()
+
+        from agentos.config import settings
+
+        monkeypatch.setattr(settings, "db_path", target_db)
+        monkeypatch.setattr(settings, "secret_key_path", target_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", target_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", target_dir / "workspaces")
+        (target_dir / "agents").mkdir()
+        (target_dir / "workspaces").mkdir()
+        (target_dir / "secret.key").write_bytes(b"k" * 44)
+
+        archive = _make_zip(db_bytes=source_db.read_bytes())
+        zf = zipfile.ZipFile(io.BytesIO(archive))
+
+        from agentos.services import migration as migration_svc
+
+        result = migration_svc.do_merge(zf, zf.namelist())
+        assert result["status"] == "ok"
+
+        conn = sqlite3.connect(str(target_db))
+        row = conn.execute("SELECT headers FROM mcp_servers WHERE id = 'srv-1'").fetchone()
+        conn.close()
+        headers = json_mod.loads(row[0])
+        assert headers["x-api-key"] == ""
+        assert headers["accept"] == "application/json"

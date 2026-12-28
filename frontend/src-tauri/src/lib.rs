@@ -1,7 +1,7 @@
 mod gateway;
 mod shell_sandbox;
 
-use gateway::{GatewayProcess, GATEWAY_PORT};
+use gateway::{gateway_port_for, GatewayProcess};
 use serde::Serialize;
 use std::path::Path;
 use tauri::{AppHandle, Emitter, Manager, RunEvent};
@@ -13,10 +13,12 @@ struct DroppedFile {
 }
 
 #[tauri::command]
-fn gateway_url(gateway: tauri::State<'_, GatewayProcess>) -> String {
+fn gateway_url(app: AppHandle, gateway: tauri::State<'_, GatewayProcess>) -> String {
     format!(
         "http://127.0.0.1:{}",
-        gateway.port().unwrap_or(GATEWAY_PORT)
+        gateway
+            .port()
+            .unwrap_or_else(|| gateway_port_for(&app.config().identifier))
     )
 }
 
@@ -194,14 +196,48 @@ fn download_blocking(
     if !response.status().is_success() {
         return Err(format!("download failed with status {}", response.status()));
     }
-    // Write to a sibling .part file first: a failed or cancelled download
-    // must never leave a partial file masquerading as the real thing.
+    // Write to a unique staging file first: a failed or cancelled download
+    // must never leave a partial file masquerading as the real thing. The
+    // file is created exclusively (create_new) so we can never truncate a
+    // pre-existing sibling — two concurrent downloads of the same basename
+    // each own their staging file, and the cleanup below only ever removes
+    // the file this download itself created.
     let target = Path::new(path);
-    let part = target.with_extension("part");
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    let mut staging: Option<(std::path::PathBuf, std::fs::File)> = None;
+    for attempt in 0..100u32 {
+        let candidate = dir.join(format!(
+            ".{file_name}.caberos-part-{}-{attempt}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                staging = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot create staging file in {}: {e}",
+                    dir.display()
+                ))
+            }
+        }
+    }
+    let Some((part, file)) = staging else {
+        return Err("cannot create a unique staging file (too many stale .part files)".to_string());
+    };
     let total = response.content_length();
     let result = (|| {
-        let mut file = std::fs::File::create(&part)
-            .map_err(|e| format!("cannot create {}: {e}", part.display()))?;
+        let mut file = file;
         // Chunked copy with progress events — io::copy would be one silent
         // black hole for minutes on large exports.
         use std::io::{Read, Write};
