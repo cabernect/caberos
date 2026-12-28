@@ -189,6 +189,7 @@ async def compact_session(
     from ..harness.context import assemble_system_prompt, assemble_tool_schemas
     from ..models.session import Session
     from ..providers import ProviderRegistry
+    from ..services.run_budget import compaction_run_rollup
 
     async with async_session_factory() as db:
         # Load agent config
@@ -333,6 +334,11 @@ async def compact_session(
                 if run is not None:
                     run.status = "failed"
                     run.completed_at = datetime.now(UTC)
+                    # Even a failed compaction burned real tokens (e.g. a
+                    # reasoning model exhausting its budget on thinking) —
+                    # the trace must show them, not zeros.
+                    ti, to, cost = await compaction_run_rollup(db, compact_run_id)
+                    run.tokens_in, run.tokens_out, run.cost = ti, to, cost
                     await db.commit()
 
             await retry_locked_transaction(_fail_compact_run, db, "compact run fail")
@@ -343,6 +349,8 @@ async def compact_session(
             if run is not None:
                 run.status = "completed"
                 run.completed_at = datetime.now(UTC)
+                ti, to, cost = await compaction_run_rollup(db, compact_run_id)
+                run.tokens_in, run.tokens_out, run.cost = ti, to, cost
                 await db.commit()
 
         await retry_locked_transaction(_complete_compact_run, db, "compact run complete")

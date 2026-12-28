@@ -32,6 +32,32 @@ from .episodic import SessionClosePermanentError
 TERMINAL_STATUSES = ("completed", "failed", "stopped", "interrupted")
 
 
+def _parse_llm_json_object(text: str) -> dict | None:
+    """Parse a JSON object from LLM output, tolerating markdown fences and
+    leading/trailing prose. Reasoning models rarely answer with bare JSON —
+    the strict shape validation downstream is unchanged; this only finds
+    the object in the wrapping text."""
+    import json as _json
+
+    candidates = [text]
+    if text.startswith("```"):
+        lines = text.splitlines()
+        # Drop the opening fence (```json) and any closing fence line.
+        inner = [ln for ln in lines[1:] if not ln.strip().startswith("```")]
+        candidates.append("\n".join(inner).strip())
+    first, last = text.find("{"), text.rfind("}")
+    if first != -1 and last > first:
+        candidates.append(text[first : last + 1])
+    for candidate in candidates:
+        try:
+            parsed = _json.loads(candidate)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
 async def auto_extract_memory(
     db: AsyncSession,
     agent_config: Any,
@@ -317,10 +343,10 @@ async def auto_extract_memory(
         )
         raise
 
-    try:
-        data = json.loads((getattr(response, "content", "") or "").strip())
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise RuntimeError("Memory extraction returned invalid JSON") from exc
+    raw_content = (getattr(response, "content", "") or "").strip()
+    data = _parse_llm_json_object(raw_content)
+    if data is None:
+        raise RuntimeError("Memory extraction returned invalid JSON")
     if not isinstance(data, dict):
         raise RuntimeError("Memory extraction returned a non-object payload")
     # Strict shape — malformed payloads keep scratch (no durable writes).

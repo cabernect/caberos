@@ -849,3 +849,86 @@ def test_stored_tool_result_replay_is_bounded():
     assert tool_msg["role"] == "tool"
     assert "truncated" in tool_msg["content"]
     assert len(tool_msg["content"]) < TOOL_RESULT_MAX_CHARS + 400
+
+
+class TestRetainRecentToolImages:
+    def test_no_images_returns_same_object(self):
+        from agentos.harness.conversation import retain_recent_tool_images
+
+        msgs = [{"role": "user", "content": "hi"}, {"role": "tool", "content": "plain"}]
+        assert retain_recent_tool_images(msgs) is msgs
+
+    def test_single_image_untouched(self):
+        from agentos.harness.conversation import retain_recent_tool_images
+
+        msgs = [
+            {
+                "role": "tool",
+                "content": [
+                    {"type": "text", "text": "obs"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}},
+                ],
+            }
+        ]
+        out = retain_recent_tool_images(msgs)
+        assert any(p.get("type") == "image_url" for p in out[0]["content"])
+
+    def test_older_images_stripped_newest_kept(self):
+        from agentos.harness.conversation import retain_recent_tool_images
+
+        def imgmsg(n):
+            return {
+                "role": "tool",
+                "content": [
+                    {"type": "text", "text": f"obs{n}"},
+                    {"type": "image_url", "image_url": {"url": f"data:img{n}"}},
+                ],
+            }
+
+        msgs = [imgmsg(1), {"role": "assistant", "content": "ok"}, imgmsg(2), imgmsg(3)]
+        out = retain_recent_tool_images(msgs)
+        # oldest two stripped, newest intact
+        assert not any(p.get("type") == "image_url" for p in out[0]["content"])
+        assert not any(p.get("type") == "image_url" for p in out[2]["content"])
+        assert any(p.get("type") == "image_url" for p in out[3]["content"])
+        # text parts survive stripping
+        assert out[0]["content"][0]["text"] == "obs1"
+        assert any("omitted" in (p.get("text") or "") for p in out[0]["content"])
+        # canonical history not mutated
+        assert any(p.get("type") == "image_url" for p in msgs[0]["content"])
+
+    def test_user_images_never_stripped(self):
+        from agentos.harness.conversation import retain_recent_tool_images
+
+        msgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "look"},
+                    {"type": "image_url", "image_url": {"url": "data:user"}},
+                ],
+            },
+            {
+                "role": "tool",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:tool1"}},
+                ],
+            },
+            {
+                "role": "tool",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "data:tool2"}},
+                ],
+            },
+        ]
+        out = retain_recent_tool_images(msgs)
+        assert any(p.get("type") == "image_url" for p in out[0]["content"])
+
+    def test_keep_zero_strips_everything(self):
+        from agentos.harness.conversation import retain_recent_tool_images
+
+        msgs = [
+            {"role": "tool", "content": [{"type": "image_url", "image_url": {"url": "data:x"}}]},
+        ]
+        out = retain_recent_tool_images(msgs, keep=0)
+        assert not any(p.get("type") == "image_url" for p in out[0]["content"])

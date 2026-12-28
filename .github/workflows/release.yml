@@ -25,6 +25,11 @@ name: Release
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD — password for the private key (empty string if none)
 #   CLOUDFLARE_API_TOKEN — Cloudflare API token with Workers Deploy permissions
 #   CLOUDFLARE_ACCOUNT_ID — Cloudflare account ID
+#   CABEROS_SIGNING_P12_BASE64 — base64 .p12 of the self-signed "CaberOS Code
+#     Signing" identity (macOS only; TCC grants persist across updates).
+#     Optional: without it the build degrades to ad-hoc signing and users
+#     re-grant Accessibility/Screen Recording on every update.
+#   CABEROS_SIGNING_P12_PASSWORD — export password of that .p12
 #
 # Platform: macOS ARM64 (Apple Silicon, Tier 1) and Windows x64 (Tier 2, beta).
 
@@ -188,6 +193,36 @@ jobs:
       # tested — the "Smoke test packaged gateway" step above would have
       # tested a throwaway build. Setting it here tells that rebuild to reuse
       # the binary already confirmed working.
+      # Self-signed stable identity: TCC grants anchor on the signing cert,
+      # so updates keep Accessibility/Screen Recording grants. Without the
+      # secret the build degrades to ad-hoc (works, re-prompts per update).
+      # The ephemeral keychain dies with the runner; the p12 only exists
+      # on disk for the import line itself.
+      - name: Import macOS signing certificate
+        if: runner.os == 'macOS'
+        env:
+          CABEROS_SIGNING_P12_BASE64: ${{ secrets.CABEROS_SIGNING_P12_BASE64 }}
+          CABEROS_SIGNING_P12_PASSWORD: ${{ secrets.CABEROS_SIGNING_P12_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${CABEROS_SIGNING_P12_BASE64:-}" ]; then
+            echo "No CABEROS_SIGNING_P12_BASE64 secret — build will be ad-hoc signed"
+            echo "Computer use will work but users re-grant permissions on every update."
+            exit 0
+          fi
+          KEYCHAIN="caberos-signing.keychain"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 16)"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          echo "$CABEROS_SIGNING_P12_BASE64" | base64 --decode > signing.p12
+          security import signing.p12 -k "$KEYCHAIN" -P "$CABEROS_SIGNING_P12_PASSWORD" -T /usr/bin/codesign
+          rm -f signing.p12
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain
+          echo "Signing identity ready: $(security find-identity -v -p codesigning | grep -c 'CaberOS Code Signing') cert(s)"
+
       - name: Build Tauri app with updater artifacts
         working-directory: frontend
         env:

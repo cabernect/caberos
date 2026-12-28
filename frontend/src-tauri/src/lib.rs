@@ -34,6 +34,15 @@ fn quit_app(app: AppHandle) {
 /// `stop()` SIGKILLs the process group and waits for the reap — means the
 /// port is free before the new process exists.
 #[tauri::command]
+fn retry_gateway(gateway: tauri::State<'_, GatewayProcess>, app: AppHandle) -> Result<(), String> {
+    // Only re-attempt when nothing is running; a live gateway is left alone.
+    if gateway.is_running() {
+        return Ok(());
+    }
+    gateway.start(&app)
+}
+
+#[tauri::command]
 fn restart_app(app: AppHandle) {
     app.state::<GatewayProcess>().stop();
     app.restart();
@@ -213,9 +222,11 @@ pub fn run() {
                 )?;
             }
 
-            app.state::<GatewayProcess>()
-                .start(app.handle())
-                .map_err(std::io::Error::other)?;
+            // Deliberately not propagated: a gateway that cannot start (port
+            // held by a stray process, missing resource) must not kill the
+            // app silently — the frontend's GatewayStatus screen names the
+            // recorded error and offers retry. Error is stored in last_error.
+            let _ = app.state::<GatewayProcess>().start(app.handle());
             Ok(())
         })
         // Microphone is operator-initiated dictation only; macOS still shows
@@ -231,6 +242,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             quit_app,
             restart_app,
+            retry_gateway,
             enable_shell_sandbox,
             gateway_url,
             gateway_error,

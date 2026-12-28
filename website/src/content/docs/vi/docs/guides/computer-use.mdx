@@ -1,0 +1,106 @@
+---
+title: Điều khiển máy tính (đang phát triển v0.2.10)
+description: Điều khiển macOS qua accessibility, ảnh chụp lưu trữ kiểm tra được và giới hạn hiện tại.
+sidebar:
+  order: 10
+---
+
+Tính năng đang được phát triển cho v0.2.10, chưa thuộc bản phát hành v0.2.9.
+Công cụ điều khiển giao diện trên **máy chạy backend**, không phải máy đang
+mở trang web. Bản dev web dùng được khi backend chạy trực tiếp trên macOS
+và có desktop helper; backend cloud/container không có GUI được hỗ trợ thì
+không thể điều khiển máy của người xem.
+
+## Bật Và Thử Nghiệm
+
+Cấp riêng cho agent các quyền `computer_apps`, `computer_observe`,
+`computer_act` và `computer_release`. Skill, YOLO hay danh sách quyền cũ
+bị bỏ trống không tự cấp quyền desktop. Standard yêu cầu duyệt thao tác;
+YOLO bỏ qua hỏi duyệt, không bỏ qua quyền.
+
+Khi phát triển, chạy `scripts/build-desktop-helper.sh` từ thư mục gốc repo
+để build, ký và cài crate riêng `frontend/desktop-helper`, sau đó khởi động
+lại backend.
+`CABEROS_DESKTOP_HELPER_PATH` cho phép chọn binary cụ thể. Bắt buộc helper
+protocol 2; binary cũ sẽ bị từ chối để tránh mất kiểm tra đích thao tác.
+Cần cấp Accessibility và Screen Recording cho tiến trình/ứng dụng dev
+mà macOS xác định là chịu trách nhiệm.
+
+Lần gọi công cụ đầu tiên cần Accessibility hoặc Screen Recording còn thiếu
+sẽ tự yêu cầu macOS cấp quyền. Hãy duyệt ứng dụng/tiến trình macOS hiển thị,
+rồi thử lại công cụ/tác vụ. Mỗi loại quyền chỉ được yêu cầu một lần trong
+mỗi phiên helper; kiểm tra trạng thái không hiện hộp thoại. Chỉ bạn mới có
+thể cấp quyền: trong lúc chờ duyệt, công cụ vẫn trả `permission_denied` và
+không giữ input để thực thi muộn.
+
+Nếu macOS không hiện lại hộp thoại sau lần từ chối trước, cấp quyền tại
+**System Settings → Privacy & Security → Accessibility / Screen Recording**.
+Thoát và mở lại ứng dụng/backend chịu trách nhiệm nếu macOS yêu cầu.
+Kiểm tra từ terminal không chứng minh helper do ứng dụng mở đã có quyền;
+macOS có thể quy trách nhiệm khác nhau cho bản dev và bản đóng gói.
+
+Hãy thử bằng tài liệu nháp, không dùng tin nhắn hay thiết lập nhạy cảm.
+Thao tác tọa độ dùng chung con trỏ thật; phím bấm dùng chung focus.
+Không tương tác với cửa sổ đích trong một nhóm thao tác ngắn.
+Chỉ báo quyền điều khiển hiện agent đang sở hữu desktop và nút Stop.
+
+## Quan Sát Và Kiểm Chứng
+
+`computer_observe` trả cây accessibility, ref theo từng observation và
+ảnh chụp tùy chọn. Accessibility không phải truy cập DOM trực tiếp.
+Với tác vụ web, ưu tiên managed browser nếu phiên của nó truy cập được
+trang; nó không tự chia sẻ đăng nhập với trình duyệt cá nhân.
+
+Khung AX và tọa độ mặc định là **point** toàn desktop; ảnh chụp dùng
+**pixel**. Thêm `coordinate_space: "screenshot"` để runtime tự quy đổi
+pixel theo đúng ảnh, gồm tỉ lệ Retina và vị trí cửa sổ. Cửa sổ đổi vị
+trí/kích thước/tiêu đề thì phải quan sát lại. Tọa độ không được nhắm sang
+cửa sổ khác hoặc bị che. Phím bấm bị từ chối nếu focus ở app/cửa sổ khác.
+Root của ứng dụng và các kết quả ghép cửa sổ không khớp hoặc mơ hồ sẽ bị
+từ chối, thay vì gán nhầm sang cửa sổ phụ.
+
+Nếu chụp ảnh lỗi, `screenshot_error` nêu lý do và các ref accessibility vẫn
+dùng được (trừ khi chính đích quan sát đã cũ). Screen Recording được cấp
+không bảo đảm mọi cửa sổ đều chụp được. Runtime không âm thầm đổi yêu cầu
+chụp cửa sổ thành chụp toàn màn hình.
+
+`computer_act` hỗ trợ `observe_after: {}` hoặc
+`observe_after: { screenshot: true }` để trả trạng thái mới của cùng cửa
+sổ ngay trong một lần gọi, tiết kiệm một vòng gọi model. Cần cả quyền act
+và observe. `settle_ms` cho đợi 0-1000ms (mặc định 150ms); nếu trang vẫn
+tải thì quan sát lại sau. Kết quả gửi input vẫn là `unverified`, không
+đồng nghĩa tác vụ thành công; model phải kiểm tra trạng thái thực.
+
+Sau ba nhóm thao tác trên trạng thái quan sát giống nhau, runtime trả
+`no_observed_change`. Đây là quy tắc phục hồi, không phải bằng chứng app
+không đổi. Cây AX thiếu có thể cần ảnh chụp hoặc quan sát chi tiết hơn.
+Agent nên giải thích vướng mắc và hỏi người dùng, không click âm thầm
+hay dùng lệnh shell để vượt qua từ chối.
+Một nhóm input làm hết hiệu lực các observation cũ của cửa sổ đó, kể cả khi
+chỉ hoàn tất một phần. Lần đọc tiếp theo không được tự lấy lại quyền điều
+khiển sau Stop/release.
+
+## Riêng Tư Và Bảo Vệ Giao Diện
+
+Ảnh chụp desktop được lưu thành artifact trong workspace (`artifacts/desktop/`)
+để bạn kiểm tra chính xác những gì agent nhìn thấy, và có thể được gửi đến
+nhà cung cấp model đã cấu hình. Ảnh nằm trong workspace cho tới khi bạn tự
+xóa; audit và bản ghi request model cục bộ loại bỏ dữ liệu ảnh. Việc lưu giữ
+phía nhà cung cấp phụ thuộc chính sách của họ.
+
+App CaberOS native được bảo vệ. Với dashboard trong trình duyệt được nhận
+diện, helper kiểm tra tiêu đề cửa sổ và URL tài liệu. Origin mặc định gồm
+localhost/loopback cổng dev 5173, 8081 và origin cục bộ của Tauri. Nếu dùng
+địa chỉ dashboard khác, đặt biến môi trường helper
+`CABEROS_PROTECTED_WEB_ORIGINS` thành danh sách origin đầy đủ cách nhau bằng
+dấu phẩy, rồi khởi động lại backend/helper. Ví dụ: `https://caber.example.com`.
+Origin gồm scheme, host và port, không phải đường dẫn trang.
+
+Input trình duyệt bị từ chối nếu không xác minh được URL hoặc vượt giới
+hạn quét. Vì vậy, trình duyệt/app có accessibility kém có thể bị hạn chế.
+Kiểm tra desktop này không sandbox các công cụ shell được cấp quyền riêng,
+và không cấp quyền thao tác giao diện đồng ý của app khác.
+
+Chưa có input nền, con trỏ agent độc lập, DOM của phiên trình duyệt cá
+nhân hay điều khiển video liên tục/realtime. Tốc độ vẫn phụ thuộc lớn vào
+độ trễ phản hồi của model.

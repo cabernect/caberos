@@ -33,6 +33,7 @@ from .api import (  # noqa: E402
     data,
     deck_exports,
     dependencies,
+    desktop,
     elicitation,
     fs,
     home,
@@ -680,6 +681,12 @@ async def lifespan(app: FastAPI):
 
     await browser_registry.shutdown_all()
 
+    # W7: desktop ownership is in-memory — release it and stop the native
+    # helper so no held input or orphaned process survives gateway exit.
+    from .desktop.registry import desktop_registry
+
+    await desktop_registry.shutdown_all()
+
     # Shutdown: disconnect all MCP servers
     await mcp_registry.disconnect_all()
 
@@ -769,6 +776,7 @@ app.include_router(observability.router)
 app.include_router(settings.router)
 app.include_router(data.router)
 app.include_router(browser.router)
+app.include_router(desktop.router)
 app.include_router(dependencies.router)
 app.include_router(fs.router)
 app.include_router(speech.router)

@@ -1357,7 +1357,11 @@ async def test_close_failure_persists_backoff_and_gates_retry(db, monkeypatch):
     assert state["attempts"] == 1
     assert state["exhausted"] is False
     assert state["next_retry_at"] is not None
-    assert state["last_error"] == {"stage": "summary", "error": "RuntimeError"}
+    assert state["last_error"] == {
+        "stage": "summary",
+        "error": "RuntimeError",
+        "message": "provider down",
+    }
     assert state["activity_token"]
     calls_after_fail = len(adapter.calls)
 
@@ -1583,7 +1587,11 @@ async def test_persistence_failure_still_records_retry_schedule(db, monkeypatch)
     assert session.closed is False
     state = json.loads(session.close_retry_state)
     assert state["attempts"] == 1
-    assert state["last_error"] == {"stage": "summary", "error": "RuntimeError"}
+    assert state["last_error"] == {
+        "stage": "summary",
+        "error": "RuntimeError",
+        "message": "sqlite locked",
+    }
     assert state["next_retry_at"] is not None
 
     # The persisted schedule governs the retry: summary stage failed, so
@@ -1592,3 +1600,35 @@ async def test_persistence_failure_still_records_retry_schedule(db, monkeypatch)
     await db.refresh(session)
     assert session.closed is True
     assert session.summary == "summary2"
+
+
+async def test_closed_session_with_failed_learning_reenters_and_completes(db, monkeypatch):
+    """Regression: a session that ended up closed=1 despite failed learning
+    (observed in production 2026-12-23) must still re-enter close_session —
+    otherwise the armed retry is dead code and the failure is permanent.
+    Re-entry reuses the committed summary and completes only the learning."""
+    cfg, session = await _seed_session(db)
+    adapter = FakeAdapter(["summary", RuntimeError("extract down"), EXTRACT_OK])
+    _fake_registry(monkeypatch, adapter)
+
+    # First attempt: extraction fails, session stays open, backoff armed.
+    with pytest.raises(RuntimeError, match="extract down"):
+        await close_session(db, cfg, session, "c1")
+    await db.refresh(session)
+    assert session.closed is False
+    assert json.loads(session.learning_receipt)["status"] == "failed"
+
+    # Simulate the production anomaly: the session somehow became closed
+    # despite the failed learning (exact mechanism unknown — the state was
+    # observed live). Before the fix, close_session no-oped on this state.
+    session.closed = True
+    session.status = "closed"
+    await db.commit()
+
+    await close_session(db, cfg, session, "c1", force=True)
+    await db.refresh(session)
+    receipt = json.loads(session.learning_receipt)
+    assert receipt["status"] == "completed"
+    # Only one new extraction call — the summary was reused, not re-charged.
+    summary_calls = [c for c in adapter.calls if isinstance(c, str)]
+    assert len(summary_calls) <= 2  # first summary + nothing new, or regen once

@@ -369,6 +369,7 @@ async def generate_summary(
     raw: Any = None
     error: Exception | None = None
     cap_ref = None
+    content_out = ""
     started = time.monotonic()
     from ..providers.litellm_transport import LiteLLMTransport
     from ..services.context_capture import capture_dispatch, capture_scope
@@ -383,7 +384,7 @@ async def generate_summary(
             kwargs: dict[str, Any] = {
                 "model": model_str,
                 "input": messages,
-                "max_output_tokens": 2000,
+                "max_output_tokens": 32768,
             }
             if api_key:
                 kwargs["api_key"] = api_key
@@ -410,11 +411,16 @@ async def generate_summary(
                     for block in getattr(item, "content", []) or []:
                         if getattr(block, "type", "") in ("output_text", "text"):
                             content += getattr(block, "text", "") or ""
+            content_out = content
             return content
+        # Reasoning tokens share this budget with the summary text — a small
+        # cap is consumed entirely by thinking on large inputs and returns
+        # empty content with an "ok" status (proven 2026-12-23: three
+        # deterministic failures at exactly 1000/1000 thinking tokens).
         kwargs = {
             "model": model_str,
             "messages": messages,
-            "max_tokens": 1000,  # Summary should be compact
+            "max_tokens": 32768,
         }
         if api_key:
             kwargs["api_key"] = api_key
@@ -434,7 +440,8 @@ async def generate_summary(
             source_message_ids_total=len(source_ids or []),
         ):
             raw, cap_ref = await capture_dispatch("chat", kwargs, _transport.completion)
-        return raw.choices[0].message.content or ""
+        content_out = raw.choices[0].message.content or ""
+        return content_out
     except Exception as e:
         error = e
         logger.warning("Compaction summary LLM call failed (%s)", type(e).__name__)
@@ -457,6 +464,7 @@ async def generate_summary(
                 latency_ms=int((time.monotonic() - started) * 1000),
                 capture_ref=cap_ref or getattr(error, "capture_ref", None),
                 budget_run_id=budget_run_id,
+                content=content_out or None,
             )
 
 
@@ -473,6 +481,7 @@ async def _record_summary_call(
     latency_ms: int = 0,
     capture_ref: Any = None,
     budget_run_id: str | None = None,
+    content: str | None = None,
 ) -> None:
     """Ledger the summary aux call — one row per provider request, even
     with no rate snapshot (genuine reported amounts still count)."""
@@ -498,6 +507,7 @@ async def _record_summary_call(
                 cost=cost,
                 cost_source=assessment.source,
                 cost_receipt=cost_receipt,
+                content=content,
             )
         await record_system_call(
             capture_ref=capture_ref,

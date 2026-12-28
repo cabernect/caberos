@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": [
+      "resources/gateway/caberos-gateway",
+      "resources/skills",
+      "resources/helper/caberos-desktop-helper"
+    ]
+  }
+}

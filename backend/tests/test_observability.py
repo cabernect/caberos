@@ -269,6 +269,50 @@ class TestObservabilityAPI:
         resp = client.get("/api/runs/nonexistent")
         assert resp.status_code == 404
 
+    def test_run_detail_audit_records_time_ordered(self, client, db_session):
+        """Regression: audit ids are random uuids — ordering by them shuffled
+        the syscall tab. Rows must come back in wall-clock order; legacy rows
+        without a timestamp sort last (they cannot be honestly positioned)."""
+        import asyncio
+        from datetime import UTC, datetime
+
+        run_id = _make_run(db_session, agent_id="agent-ord")
+
+        async def _insert():
+            async with db_session() as db:
+                # Ids deliberately sort OPPOSITE to created_at — the old
+                # id ordering would return exactly the reverse of correct.
+                rows = [
+                    ("00000000-0000-0000-0000-0000000000aa", datetime(2026, 1, 1, 10, 2), "late"),
+                    ("ffffffff-ffff-ffff-ffff-ffffffffffff", datetime(2026, 1, 1, 10, 0), "early"),
+                    ("55555555-5555-5555-5555-555555555555", datetime(2026, 1, 1, 10, 1), "mid"),
+                    ("11111111-1111-1111-1111-111111111111", None, "legacy"),
+                ]
+                for rid, ts, cap in rows:
+                    db.add(
+                        AuditRecord(
+                            id=rid,
+                            run_id=run_id,
+                            agent_id="agent-ord",
+                            capability_name=cap,
+                            allowed=True,
+                            cost=0.0,
+                            latency_ms=1,
+                            created_at=ts.replace(tzinfo=UTC) if ts else None,
+                        )
+                    )
+                await db.commit()
+
+        asyncio.get_event_loop().run_until_complete(_insert())
+        resp = client.get(f"/api/runs/{run_id}")
+        assert resp.status_code == 200
+        caps = [r["capability_name"] for r in resp.json()["audit_records"]]
+        # Fixture row (no timestamp) and the legacy row both sort after
+        # the timestamped ones; the timestamped order is early → mid → late.
+        positioned = [c for c in caps if c in ("early", "mid", "late")]
+        assert positioned == ["early", "mid", "late"]
+        assert caps.index("legacy") > caps.index("late")
+
     def test_list_audit_empty(self, client, db_session):
         resp = client.get("/api/audit")
         assert resp.status_code == 200

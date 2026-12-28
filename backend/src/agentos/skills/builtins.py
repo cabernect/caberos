@@ -21,6 +21,7 @@ BUILTIN_SKILLS: frozenset[str] = frozenset(
     {
         "agent-creation",
         "browser-workflows",
+        "computer-use",
         "doc-coauthoring",
         "frontend-design",
         "office-documents",

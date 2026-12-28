@@ -144,12 +144,16 @@ Status: planned. Owns implementation readiness, not product acceptance.
   reordered, cross-actor/thread, disconnected, stale-token and crash-recovery
   cases. Record real-platform credentials as operator prerequisites, not
   environment assumptions. Never copy live credentials into fixtures.
-- [ ] W0.10 Settle D10 with the operator-approved desktop platform/display
+- [x] W0.10 Settle D10 with the operator-approved desktop platform/display
   matrix, native backend/IPC and dependency choices, explicit grants and
   sandbox compatibility, OS permission flow, run-bound ownership/Stop lifecycle,
   protected CaberOS consent surfaces across all input paths, observation
   validity, screenshot egress/retention and tool schemas.
   Use synthetic desktop fixtures; no real OS control is authorized by planning.
+  **Settled:** see `contracts.md` "D10 Resolution" — macOS-only matrix,
+  Rust `caberos-desktop-helper` JSON-RPC sidecar, frozen tool names/schemas,
+  opt-in grants, run-bound single-owner lifecycle, whole-app protected
+  surfaces, transient screenshots, in-app ownership indicator.
 
 ## Source Starting Points
 

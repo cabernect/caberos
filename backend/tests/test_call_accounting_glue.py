@@ -446,6 +446,8 @@ class TestSummaryLedger:
         assert row.detail["operation"] == "compaction_summary"
         assert row.detail["cost_assessment"]["usage"]["input_tokens"] == 50
         assert row.detail["cost_source"] == "unknown"
+        # The trace shows what the compaction actually produced.
+        assert row.detail["post_run_output"] == "sum"
 
     async def test_failure_records_one_error_row(self, db, monkeypatch):
         """Failed RPC → exactly one error row, no cost claim, fallback

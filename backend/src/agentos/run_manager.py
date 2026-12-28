@@ -220,6 +220,14 @@ async def start_run(
             status = payload.get("status", "completed")
             ctx.status = status
             asyncio.create_task(_update_run_status(rid, status))
+            # W7/D10: every terminal run outcome releases desktop ownership
+            # and invalidates element references — run-bound, never reused.
+            try:
+                from .desktop.registry import desktop_registry
+
+                asyncio.create_task(desktop_registry.release_for_run(rid))
+            except Exception:
+                pass
             if status == "failed":
                 asyncio.create_task(
                     _notify_run_event(
@@ -303,6 +311,12 @@ async def start_run(
                     from .browser.registry import browser_registry
 
                     await browser_registry.close_for_run(rid)
+                except Exception:
+                    pass
+                try:
+                    from .desktop.registry import desktop_registry
+
+                    await desktop_registry.release_for_run(rid)
                 except Exception:
                     pass
             if rid and rid in _active_runs:

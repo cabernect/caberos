@@ -200,6 +200,36 @@ The trace Messages tab also projects session-close summary/extraction receipts a
 ### Scheduler
 `Schedule`/`ScheduleRevision`/`ScheduleOccurrence` — persisted `next_fire_at` is truth; restart recovery is a DB read + missed-run sweep (`skip`/`run_once`/`catch_up`, capped 25). Triggers: once/interval/cron (croniter) with IANA timezone; DST handled (nonexistent → first valid instant, ambiguous → once). Overlap: skip/queue/cancel_previous/allow_parallel. Failure: `no_retry`/`bounded_retry` (retries = new occurrences via `retry_of`). Heartbeat is a facade over a managed schedule row — old `/api/scheduler/heartbeat*` endpoints unchanged; managed rows reject edit/delete.
 
+### Computer-Use Development (W7)
+
+The standalone Rust helper lives in
+`frontend/desktop-helper/`; the Python backend
+spawns it without Tauri. Protocol 2 is required: rebuild with
+`scripts/build-desktop-helper.sh` after native edits, then restart
+the backend. Screenshots carry pixel dimensions plus desktop-point bounds;
+explicit screenshot coordinates are mapped inside the registry, never by
+assuming Retina is always 2x. Input is bound to the observed window.
+Recognized browser input additionally requires an accessible document URL;
+configure `CABEROS_PROTECTED_WEB_ORIGINS` for nondefault dashboard origins.
+This can refuse browsers with incomplete AX identity. Background input and
+live-video control are not implemented. See `docs/plans/v0.2.10/contracts.md`
+and the EN/VI `guides/computer-use` docs.
+When a tool needs missing OS access, the helper requests Accessibility or
+Screen Recording automatically, once per permission per helper lifetime.
+Status checks never prompt. Only the user grants access in macOS; pending
+approval returns `permission_denied` so no delayed input runs without a retry.
+Terminal-launched permission checks do not prove an app-launched helper has
+access: macOS responsibility attribution can differ.
+macOS TCC gotcha: capture failure mode is a **hang**, not an error, and the
+poisoning is per-path and permanent once triggered. Overwriting the helper
+binary in place corrupts that path's TCC state even with a stable signing
+identity — while the same bytes at any fresh path capture instantly with no
+new prompt. Always build via `scripts/build-desktop-helper.sh`: it signs
+with a stable identity and installs under the binary's own cdhash, so no
+path is ever reused with different content; the backend resolves the newest
+versioned install. Never approve a TCC prompt for the raw `target/debug`
+binary. See `docs/plans/v0.2.10/test_result/2026-12-22-w7-hardening.md`.
+
 ### Browser automation
 Managed Chrome-for-Testing (explicit first-use install consent), CDP sessions, headless/visible modes, domain-scoped opt-in persistent profiles, domain leash, approval-gated actions, takeover requests, download staging. Browser sessions are scoped to the conversation session with agent ownership checks (sessionless runs fall back to run scope); idle headless sessions reap after `browser_idle_timeout_seconds` (default 8h; `AGENTOS_BROWSER_IDLE_TIMEOUT_SECONDS` or Settings → Browser). Stop preserves the conversation browser; explicit browser close, successful conversation close, and gateway shutdown clean it up. To continue page state across runs use observe/act; browser_open navigates, even on reuse. Registry allocation/profile locking and per-browser operation locks prevent duplicate launches and concurrent page-state races. `web_fetch` stays the non-interactive path.
 
@@ -275,6 +305,30 @@ cd frontend && npm run desktop:build  # packaged app
 Latest local v0.2.1 backend gate: 1,771 passed, 4 skipped. The four skipped cases require `CABEROS_TEST_SEATBELT_LIVE=1` on an isolated macOS security-test runner; they are not evidence of live enforcement. Previously verified frontend: 271 tests across 37 files. CI and packaged/platform runs are separate evidence.
 
 ## Gotchas
+
+- **Never trust launch/port health without verifying WHICH binary serves it.**
+  Packaged-app verification must `ps` the gateway process path. An old
+  `/Applications` install or an orphaned dev gateway can hold the port and
+  masquerade as the build under test (burned hours 2026-12-24).
+- **Exactly one bin target may exist in the Tauri app crate.** `tauri build`
+  "renames cargo's output binary" to mainBinaryName — with multiple bins it
+  picks wrong and ships the wrong binary as the app (the helper crate lives
+  at `frontend/desktop-helper/` for this reason). Neither mainBinaryName nor
+  explicit `[[bin]]` pinning prevents it. Detection trick: compare binary
+  size, pipe a JSON-RPC probe in — a stdio service exits cleanly in ~50ms.
+- **Killing the dev app/process does not kill its gateway child** — orphaned
+  gateways hold port 51718 and poison subsequent launches. Clean them with
+  `ps aux | grep caberos-gateway` before retesting.
+- **AX resolution degrades under heavy system load** (parallel cargo builds):
+  the 0.2s AX messaging timeout expires and window observes fail with
+  "window match missing or ambiguous" on healthy binaries. Re-run on a quiet
+  machine before believing contract-test failures.
+- **macOS signing for TCC persistence:** the self-signed `CaberOS Code
+  Signing` identity (login keychain) signs helper+app; TCC anchors grants on
+  the cert so updates keep permissions. `.p12` backup is load-bearing.
+  `scripts/prepare-desktop-helper.sh` + `scripts/sign-app.sh` handle the
+  pipeline; CI reads `CABEROS_SIGNING_P12_BASE64`/`_PASSWORD` secrets.
+
 
 - **Release:** `./scripts/release.sh X.Y.Z` from a clean tree — two-phase (release branch PR → merge → re-run to tag). Version is a literal in all manifests; never hand-edit or tag a stale commit.
 - **Path containment vs CodeQL:** canonicalize the root and candidate, then check containment before reading/listing. Use `resolve_within()` for workspace paths; the home-confined picker uses `realpath()` + `relative_to()`. A correct runtime guard is not necessarily modeled by CodeQL. Review the full flow before dismissing; do not promise inline suppression works or rewrite guards merely to chase alerts.
