@@ -19,6 +19,7 @@ from .adapter import (
     DesktopObservation,
     DesktopScreenshot,
     DesktopWindow,
+    LaunchOutcome,
 )
 from .errors import (
     HELPER_ERROR,
@@ -102,8 +103,9 @@ class FixtureAdapter:
             a.active = a is target
         return target
 
-    async def launch(self, app: str) -> DesktopApp:
-        return await self.activate(app)
+    async def launch(self, app: str) -> LaunchOutcome:
+        resolved = await self.activate(app)
+        return LaunchOutcome(name=resolved.name, app=resolved, verified=True)
 
     async def observe(
         self,

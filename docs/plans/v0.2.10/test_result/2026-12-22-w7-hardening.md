@@ -639,3 +639,34 @@ Two further P2 findings, both verified against source and fixed.
 - Backend contract + desktop tests against the freshly signed/installed
   helper (`88211e7bdc03`): 90 passed.
 - No Python source changed; native-only round.
+
+## Round 5 — review follow-up (2026-12-28)
+
+One P2 finding, verified against source, reproduced red, fixed.
+
+1. **Unverified launch triggered post-release activate and lost its
+   uncertainty (P2).** Verified: `HelperAdapter.launch` ignored the
+   helper's `accepted`/`verified` fields and unconditionally chained into
+   `activate` — a fresh desktop mutation written AFTER `release_input`,
+   so pipe-order semantics stamp it with the new generation and the
+   native interruption machinery cannot stop it. Only never sending it
+   can. It also erased the accepted-but-unverified state the round-4
+   native fix existed to preserve, reporting an ordinary successful
+   launch with a fabricated-resolution pid. Red tests: scripted-call
+   adapter repro (the reviewer's shape — `launch` then forbidden
+   `activate`) plus tool-level propagation. Fixed end to end:
+   - `LaunchOutcome` in the adapter contract — typed honesty: `verified`
+     plus `app=None` when resolution was deliberately never attempted;
+   - `HelperAdapter.launch` returns the uncertain outcome WITHOUT
+     activating or even listing apps when `verified` is false;
+   - `computer_apps` propagates `{ok, launched, accepted, verified:
+     false, detail}` — never fabricating a pid, because the mutation IS
+     accepted (reporting failure would lie in the other direction);
+   - control test: verified launches still activate+resolve as before.
+
+### Validation this round
+
+- Red-first: all three new tests failed before the fix (LaunchOutcome
+  absent, adapter still activating).
+- Backend `pytest tests/test_desktop.py` + contract tests: 93 passed.
+- Ruff lint/format clean. No native changes this round — Python-only.

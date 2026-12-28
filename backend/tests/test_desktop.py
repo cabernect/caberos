@@ -630,6 +630,108 @@ class TestToolValidation:
         assert out["launched"] == "TextEdit"
         assert reg.owner_run_id() is not None
 
+    async def test_unverified_launch_skips_activate_and_propagates(self):
+        """Accepted-but-unverified launch: ownership died during verification,
+        so activating would be a fresh mutation for dead ownership — written
+        after release_input, pipe-order semantics make it legitimate
+        new-generation work only the Python layer can withhold. The outcome
+        must stay explicitly uncertain all the way to the tool result."""
+        from agentos.desktop.adapter import LaunchOutcome
+
+        reg, adapter = _desktop()
+
+        async def uncertain_launch(app: str) -> LaunchOutcome:
+            return LaunchOutcome(
+                name=app,
+                app=None,
+                verified=False,
+                detail="launch accepted but unverified — ownership released",
+            )
+
+        adapter.launch = uncertain_launch  # type: ignore[method-assign]
+        out = await computer_tools.computer_apps(
+            {"action": "launch", "app": "TextEdit"}, **_kwargs(reg)
+        )
+        assert out["ok"] is True
+        assert out["verified"] is False
+        assert out["accepted"] is True
+        assert "unverified" in out["detail"]
+        assert "pid" not in out  # never fabricate resolution we refused to perform
+
+    async def test_adapter_unverified_launch_never_sends_activate(self, monkeypatch):
+        """The reviewer's repro shape: real HelperAdapter, scripted helper
+        responses. helper_methods must NOT grow an activate entry."""
+        from agentos.desktop.helper import HelperAdapter
+
+        adapter = HelperAdapter()
+        methods = []
+
+        async def fake_call(method, params=None, timeout=30.0):
+            methods.append(method)
+            if method == "launch":
+                return {
+                    "ok": True,
+                    "launched": "SyntheticApp",
+                    "accepted": True,
+                    "verified": False,
+                    "detail": "launch accepted but unverified",
+                }
+            if method == "activate":
+                return {"ok": True, "activated": "SyntheticApp", "pid": 123}
+            if method == "list_apps":
+                return {
+                    "apps": [
+                        {
+                            "pid": 123,
+                            "name": "SyntheticApp",
+                            "bundle_id": "x",
+                            "active": True,
+                            "windows": [],
+                        }
+                    ]
+                }
+            raise AssertionError(f"unexpected method {method}")
+
+        monkeypatch.setattr(adapter, "call", fake_call)
+        outcome = await adapter.launch("SyntheticApp")
+        assert outcome.verified is False
+        assert outcome.app is None
+        assert "activate" not in methods
+        assert "list_apps" not in methods
+
+    async def test_adapter_verified_launch_still_activates(self, monkeypatch):
+        """Control: the normal contract — launch means launch+activate+resolve."""
+        from agentos.desktop.helper import HelperAdapter
+
+        adapter = HelperAdapter()
+        methods = []
+
+        async def fake_call(method, params=None, timeout=30.0):
+            methods.append(method)
+            if method == "launch":
+                return {"ok": True, "launched": "SyntheticApp", "pid": 123}
+            if method == "activate":
+                return {"ok": True, "activated": "SyntheticApp", "pid": 123}
+            if method == "list_apps":
+                return {
+                    "apps": [
+                        {
+                            "pid": 123,
+                            "name": "SyntheticApp",
+                            "bundle_id": "x",
+                            "active": True,
+                            "windows": [],
+                        }
+                    ]
+                }
+            raise AssertionError(f"unexpected method {method}")
+
+        monkeypatch.setattr(adapter, "call", fake_call)
+        outcome = await adapter.launch("SyntheticApp")
+        assert outcome.verified is True
+        assert outcome.app is not None and outcome.app.pid == 123
+        assert "activate" in methods
+
     async def test_apps_activate_takes_ownership(self):
         reg, _ = _desktop()
         out = await computer_tools.computer_apps(

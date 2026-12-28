@@ -214,8 +214,20 @@ async def computer_apps(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 
         async def _activate(registry, rid, aid, sid, name):
             if action == "launch":
-                target = await registry.launch(rid, aid, sid, name.strip())
-                return {"ok": True, "launched": target.name, "pid": target.pid}
+                outcome = await registry.launch(rid, aid, sid, name.strip())
+                if not outcome.verified:
+                    # The launch IS accepted — reporting failure would lie in
+                    # the other direction — but resolution was deliberately
+                    # never attempted, so there is no pid to report.
+                    return {
+                        "ok": True,
+                        "launched": outcome.name,
+                        "accepted": True,
+                        "verified": False,
+                        "detail": outcome.detail,
+                    }
+                assert outcome.app is not None  # verified implies resolved
+                return {"ok": True, "launched": outcome.app.name, "pid": outcome.app.pid}
             target = await registry.activate(rid, aid, sid, name.strip())
             return {"ok": True, "activated": target.name, "pid": target.pid}
 

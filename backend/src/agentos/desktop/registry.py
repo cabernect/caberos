@@ -24,7 +24,13 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from .adapter import DesktopAdapter, DesktopApp, DesktopObservation, DesktopScreenshot
+from .adapter import (
+    DesktopAdapter,
+    DesktopApp,
+    DesktopObservation,
+    DesktopScreenshot,
+    LaunchOutcome,
+)
 from .errors import (
     INVALID_TARGET,
     OWNERSHIP_CONFLICT,
@@ -285,7 +291,7 @@ class DesktopRegistry:
 
     async def launch(
         self, run_id: str, agent_id: str, session_id: str | None, app: str
-    ) -> DesktopApp:
+    ) -> LaunchOutcome:
         async with self._op_lock:
             self._require_owner(run_id, agent_id).session_id = session_id
             adapter = self._get_adapter()

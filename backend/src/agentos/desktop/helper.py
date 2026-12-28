@@ -30,6 +30,7 @@ from .adapter import (
     DesktopObservation,
     DesktopScreenshot,
     DesktopWindow,
+    LaunchOutcome,
 )
 from .errors import (
     HELPER_ERROR,
@@ -291,12 +292,30 @@ class HelperAdapter:
         )
         return matches[0]
 
-    async def launch(self, app: str) -> DesktopApp:
+    async def launch(self, app: str) -> LaunchOutcome:
         result = await self.call("launch", {"app": app}, timeout=15.0)
         if not isinstance(result, dict):
             raise DesktopError(HELPER_ERROR, "malformed launch response")
+        launched = result.get("launched", app)
+        if result.get("verified") is False:
+            # open(1) accepted the launch but ownership was released before
+            # the process appeared. Activating now would be a fresh desktop
+            # mutation for dead ownership — written after release_input it
+            # carries the NEW generation, so the helper's interruption
+            # machinery cannot stop it. Only never sending it can.
+            return LaunchOutcome(
+                name=launched,
+                app=None,
+                verified=False,
+                detail=(
+                    result.get("detail")
+                    or "launch accepted but unverified"
+                    " — ownership released before the process appeared"
+                ),
+            )
         # Resolve full app details now that the process exists.
-        return await self.activate(result.get("launched", app))
+        resolved = await self.activate(launched)
+        return LaunchOutcome(name=resolved.name, app=resolved, verified=True)
 
     async def observe(
         self,

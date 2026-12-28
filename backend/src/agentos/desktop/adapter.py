@@ -35,6 +35,21 @@ class DesktopApp:
 
 
 @dataclass
+class LaunchOutcome:
+    """Result of a launch request. An accepted launch is undispatchable once
+    open(1) succeeds — interruption after that point cannot cancel it, only
+    cut verification short. `verified=False` means the application may be
+    starting but nobody confirmed it, and `app` stays None because resolving
+    it was never (and must never be) attempted for released ownership.
+    """
+
+    name: str
+    app: DesktopApp | None
+    verified: bool
+    detail: str | None = None
+
+
+@dataclass
 class DesktopElement:
     """One addressable accessibility element inside an observation."""
 
