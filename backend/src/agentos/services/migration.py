@@ -97,14 +97,42 @@ def collect_paths() -> list[tuple[Path, str]]:
     return pairs
 
 
-def export_archive_bytes() -> bytes:
-    """Build a ZIP archive of all CaberOS data in memory.
+def _compacted_db_copy(workdir: Path) -> Path | None:
+    """VACUUM INTO a compacted copy of the live database — or None.
 
-    Checkpoints the WAL file first so the main DB file has all recent
-    changes. Without this, SQLite WAL mode keeps recent writes in
-    agentos.db-wal and the exported agentos.db would be stale.
+    SQLite never shrinks files: deleted content leaves free pages inside
+    agentos.db, and a database that once held large payloads can be mostly
+    dead space. Archiving the compacted copy keeps exports honest-sized —
+    the uncompressed import size check counts what we actually ship.
+    Runs on a read-only connection: the source is never written, compacted
+    or otherwise — and any contention failure degrades to None, meaning the
+    caller falls back to the raw file rather than failing the export.
+    """
+    db_path = Path(settings.db_path)
+    if not db_path.exists():
+        return None
+    target = workdir / "agentos-compacted.db"
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            # VACUUM INTO takes a string literal, not a bound parameter —
+            # escape single quotes by doubling, per SQL.
+            safe = str(target).replace("'", "''")
+            conn.execute(f"VACUUM INTO '{safe}'")
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        log.warning("export compaction failed (%s) — archiving uncompacted copy", e)
+        target.unlink(missing_ok=True)
+        return None
+    return target
 
-    Raises if the source database fails integrity_check.
+
+def _collect_validated_export_paths() -> list[tuple[Path, str]]:
+    """Checkpoint + integrity-check the source, then collect export paths.
+
+    Shared by both export builders; raises on a corrupt source database
+    or an empty installation before any bytes are written.
     """
     db_path = Path(settings.db_path)
     if db_path.exists():
@@ -117,12 +145,58 @@ def export_archive_bytes() -> bytes:
     pairs = collect_paths()
     if not pairs:
         raise ValueError("No data found to export")
+    return pairs
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+
+def _write_export_zip(zf: zipfile.ZipFile, workdir: Path) -> None:
+    """Write all export members into zf, substituting the compacted
+    database copy when compaction succeeds."""
+    pairs = _collect_validated_export_paths()
+    compacted = _compacted_db_copy(workdir)
+    try:
         for abs_path, arcname in pairs:
-            zf.write(abs_path, arcname)
+            if arcname == "agentos.db" and compacted is not None:
+                zf.write(compacted, "agentos.db")
+            else:
+                zf.write(abs_path, arcname)
+    finally:
+        if compacted is not None:
+            compacted.unlink(missing_ok=True)
+
+
+def export_archive_bytes() -> bytes:
+    """Build a ZIP archive of all CaberOS data in memory.
+
+    Test/utility path — the export endpoint uses export_archive_file()
+    because real installations outgrow memory: a 500 MB workspace zipped
+    into BytesIO means the compressed archive is held whole in RAM on top
+    of the read working set.
+    """
+    buf = io.BytesIO()
+    with tempfile.TemporaryDirectory(prefix="caberos-export-") as workdir:
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            _write_export_zip(zf, Path(workdir))
     return buf.getvalue()
+
+
+def export_archive_file(dest_dir: Path | None = None) -> Path:
+    """Build the export ZIP as a temporary file ON DISK and return its path.
+
+    Memory stays flat at any data size: zipfile streams entries into the
+    file as it writes them. The caller owns the file — stream it out and
+    unlink it (see api/data.py for the unlink-after-open pattern).
+    """
+    fd, tmp_name = tempfile.mkstemp(prefix="caberos-export-", suffix=".zip", dir=dest_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        with tempfile.TemporaryDirectory(prefix="caberos-export-") as workdir:
+            with os.fdopen(fd, "wb") as f:
+                with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as zf:
+                    _write_export_zip(zf, Path(workdir))
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return tmp_path
 
 
 def _checkpoint_wal(db_path: Path) -> None:

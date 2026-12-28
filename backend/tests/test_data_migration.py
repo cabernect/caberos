@@ -316,6 +316,116 @@ class TestMigrationIntegrity:
         assert not (tgt_dir / "agentos.db-wal").exists()
         assert not (tgt_dir / "agentos.db-shm").exists()
 
+    async def test_export_archive_file_streams_to_disk(self, tmp_path, monkeypatch):
+        """The endpoint path: export builds the archive as a real file on
+        disk (flat memory at any size), valid zip, correct members, and the
+        caller can unlink it after opening — the POSIX streaming pattern."""
+        import os
+
+        from agentos.config import settings
+        from agentos.services import migration as migration_svc
+
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        db_path = src_dir / "agentos.db"
+        _make_valid_db(db_path)
+        monkeypatch.setattr(settings, "db_path", db_path)
+        monkeypatch.setattr(settings, "secret_key_path", src_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", src_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", src_dir / "workspaces")
+        ws = src_dir / "workspaces"
+        ws.mkdir()
+        (ws / "hello.txt").write_bytes(b"workspace content")
+
+        archive_path = migration_svc.export_archive_file()
+        try:
+            assert archive_path.exists() and archive_path.stat().st_size > 0
+            with zipfile.ZipFile(archive_path) as zf:
+                names = zf.namelist()
+                assert "agentos.db" in names
+                assert any(n.startswith("workspaces/") for n in names)
+                assert zf.read("workspaces/workspaces/hello.txt") == b"workspace content"
+            # The endpoint's unlink-after-open contract: fd survives unlink.
+            fd = open(archive_path, "rb")
+            os.unlink(archive_path)
+            assert fd.read(2) == b"PK"
+            fd.close()
+        finally:
+            archive_path.unlink(missing_ok=True)
+        assert not archive_path.exists()
+
+    async def test_export_archive_file_refuses_corrupt_source(self, tmp_path, monkeypatch):
+        """Disk-backed export keeps the integrity gate and leaves no file."""
+        from agentos.config import settings
+        from agentos.services import migration as migration_svc
+
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        db_path = src_dir / "agentos.db"
+        db_path.write_bytes(b"not a database")
+        monkeypatch.setattr(settings, "db_path", db_path)
+        monkeypatch.setattr(settings, "secret_key_path", src_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", src_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", src_dir / "workspaces")
+
+        import pytest
+
+        with pytest.raises(ValueError):
+            migration_svc.export_archive_file(dest_dir=tmp_path)
+        assert not list(tmp_path.glob("caberos-export-*"))
+
+    async def test_export_compacts_database_dead_space(self, tmp_path, monkeypatch):
+        """A database that once held large deleted content exports COMPACTED:
+        VACUUM INTO produces the archived copy, so free pages (erased but
+        never reclaimed) stop inflating the archive and the uncompressed
+        import size check. The source file is untouched."""
+        import os
+
+        from agentos.config import settings
+        from agentos.services import migration as migration_svc
+
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        db_path = src_dir / "agentos.db"
+        _make_valid_db(db_path)
+        # Fragment it: write ~1MB, delete it, checkpoint — pages stay allocated.
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE bulk(x)")
+        conn.executemany("INSERT INTO bulk VALUES (?)", [(os.urandom(500),) for _ in range(2000)])
+        conn.commit()
+        conn.execute("DELETE FROM bulk")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.close()
+        bloated_size = db_path.stat().st_size
+        assert bloated_size > 500_000  # the fixture really is bloated
+
+        monkeypatch.setattr(settings, "db_path", db_path)
+        monkeypatch.setattr(settings, "secret_key_path", src_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", src_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", src_dir / "workspaces")
+
+        archive_path = migration_svc.export_archive_file()
+        try:
+            with zipfile.ZipFile(archive_path) as zf:
+                exported = zf.read("agentos.db")
+            assert len(exported) < bloated_size // 2, (
+                f"exported db {len(exported)}B should be far below bloated source {bloated_size}B"
+            )
+            probe = tmp_path / "probe.db"
+            probe.write_bytes(exported)
+            conn = sqlite3.connect(str(probe))
+            assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert conn.execute("PRAGMA freelist_count").fetchone()[0] == 0
+            # surviving data must be intact — compaction is not loss
+            assert conn.execute("SELECT COUNT(*) FROM bulk").fetchone()[0] == 0
+            assert conn.execute("SELECT name FROM sqlite_master WHERE name='bulk'").fetchone()
+            conn.close()
+            # the source keeps its shape — export never shrinks the live db
+            assert db_path.stat().st_size == bloated_size
+        finally:
+            archive_path.unlink(missing_ok=True)
+
     async def test_export_refuses_corrupt_source(self, tmp_path, monkeypatch):
         """Export refuses to package a corrupt source database."""
         from agentos.config import settings

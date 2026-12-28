@@ -6,7 +6,11 @@ interface DroppedFile {
 }
 
 interface DesktopFileDropOptions {
-  onFiles: (files: File[]) => void | Promise<void>;
+  onFiles?: (files: File[]) => void | Promise<void>;
+  /** When set, drops deliver raw filesystem paths WITHOUT reading bytes —
+   *  required for large files (backup archives), where shuttling bytes
+   *  through IPC JSON would explode memory. onFiles is then unused. */
+  onNativePaths?: (files: { name: string; path: string }[]) => void | Promise<void>;
   onDraggingChange?: (dragging: boolean) => void;
   onError?: (error: unknown) => void;
 }
@@ -29,9 +33,9 @@ function mimeTypeFor(name: string): string {
   }[extension || ""] || "application/octet-stream";
 }
 
-export function useDesktopFileDrop({ onFiles, onDraggingChange, onError }: DesktopFileDropOptions) {
-  const callbacks = useRef({ onFiles, onDraggingChange, onError });
-  callbacks.current = { onFiles, onDraggingChange, onError };
+export function useDesktopFileDrop({ onFiles, onNativePaths, onDraggingChange, onError }: DesktopFileDropOptions) {
+  const callbacks = useRef({ onFiles, onNativePaths, onDraggingChange, onError });
+  callbacks.current = { onFiles, onNativePaths, onDraggingChange, onError };
 
   useEffect(() => {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
@@ -54,6 +58,15 @@ export function useDesktopFileDrop({ onFiles, onDraggingChange, onError }: Deskt
           if (event.payload.type !== "drop") return;
           callbacks.current.onDraggingChange?.(false);
           const paths = event.payload.paths;
+          if (callbacks.current.onNativePaths) {
+            void callbacks.current.onNativePaths(
+              paths.map((path) => ({
+                path,
+                name: path.split("/").pop() || path,
+              })),
+            );
+            return;
+          }
           void (async () => {
             try {
               const { invoke } = await import("@tauri-apps/api/core");
@@ -61,7 +74,7 @@ export function useDesktopFileDrop({ onFiles, onDraggingChange, onError }: Deskt
                 paths.map((path) => invoke<DroppedFile>("read_dropped_file", { path })),
               );
               const files = dropped.map(({ name, bytes }) => new File([new Uint8Array(bytes)], name, { type: mimeTypeFor(name) }));
-              if (files.length > 0) await callbacks.current.onFiles(files);
+              if (files.length > 0) await callbacks.current.onFiles?.(files);
             } catch (error) {
               callbacks.current.onError?.(error);
             }

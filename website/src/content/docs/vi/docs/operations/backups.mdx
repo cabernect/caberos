@@ -5,6 +5,17 @@ description: Bảo vệ và di chuyển agent, memory, credential và workspace 
 
 Dùng data control trong **Settings** để export CaberOS backup. Backup có thể gồm agent config, provider, MCP setting, channel, session, memory, credential mã hóa và workspace file.
 
+## Export hoạt động thế nào
+
+Export đóng gói `agentos.db`, secret key, agent home directory và workspace thành một ZIP archive. Archive stream từ disk thay vì memory, nên installation lớn (hàng trăm MB) vẫn export ổn định — download sẽ lâu khi workspace nặng. Database được compact lúc export (bản copy `VACUUM INTO` — database đang chạy không bị động vào), nên dung lượng từng bị data cũ đã xoá chiếm giữ không làm archive phình to.
+
+File về đâu tùy cách bạn chạy CaberOS:
+
+- **Desktop app:** save dialog native hỏi chỗ lưu archive. File stream thẳng tới đó — không copy qua webview memory của app. Điều này áp cho mọi download trong desktop app (run export, statistics, room file, presentation), không chỉ backup.
+- **Browser:** archive download qua download manager bình thường của browser.
+
+Nếu export fail, database nguồn có thể không qua được integrity check — export từ chối đóng gói database hỏng thay vì lan hư hỏng sang archive.
+
 ## Trước khi chuyển máy
 
 1. Tạo export từ instance nguồn.

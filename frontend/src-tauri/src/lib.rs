@@ -75,6 +75,166 @@ fn gateway_log_path(app: AppHandle) -> Result<String, String> {
         .map_err(|error| format!("could not resolve gateway log path: {error}"))
 }
 
+/// Stream a gateway download straight to disk. The webview cannot save
+/// downloads — WKWebView has no download manager, so blob-anchor clicks
+/// silently no-op — and buffering hundreds of MB through webview memory
+/// is fragile besides. The native save dialog picks the destination;
+/// this command ferries bytes backend → disk without the webview
+/// materializing anything.
+#[tauri::command]
+async fn download_to_file(
+    app: AppHandle,
+    url: String,
+    path: String,
+    token: Option<String>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        download_blocking(&app, &url, &path, token.as_deref())
+    })
+    .await
+    .map_err(|e| format!("download task failed: {e}"))?
+}
+
+#[derive(serde::Serialize)]
+struct UploadResult {
+    status: u16,
+    body: String,
+}
+
+/// Multipart-POST a local file to the backend, streaming disk → socket.
+/// The bytes never enter the webview: a 100+ MB archive as an IPC JSON
+/// array would be catastrophic, which is exactly why read_dropped_file
+/// caps at 25 MB — that path is for small chat attachments, not backups.
+#[tauri::command]
+async fn upload_file(
+    url: String,
+    path: String,
+    field: String,
+    extra_fields: Option<std::collections::HashMap<String, String>>,
+    token: Option<String>,
+) -> Result<UploadResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        upload_blocking(&url, &path, &field, extra_fields, token.as_deref())
+    })
+    .await
+    .map_err(|e| format!("upload task failed: {e}"))?
+}
+
+fn upload_blocking(
+    url: &str,
+    path: &str,
+    field: &str,
+    extra_fields: Option<std::collections::HashMap<String, String>>,
+    token: Option<&str>,
+) -> Result<UploadResult, String> {
+    if !(url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")) {
+        return Err("uploads are restricted to the local backend".to_string());
+    }
+    let file_name = Path::new(path)
+        .file_name()
+        .and_then(|v| v.to_str())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "file has no valid name".to_string())?
+        .to_string();
+    let part = reqwest::blocking::multipart::Part::file(path)
+        .map_err(|e| format!("cannot open {}: {e}", path))?
+        .file_name(file_name)
+        .mime_str("application/zip")
+        .map_err(|e| format!("mime error: {e}"))?;
+    let mut form = reqwest::blocking::multipart::Form::new().part(field.to_string(), part);
+    if let Some(fields) = extra_fields {
+        for (key, value) in fields {
+            form = form.text(key, value);
+        }
+    }
+    let client = reqwest::blocking::Client::builder()
+        .build()
+        .map_err(|e| format!("cannot build http client: {e}"))?;
+    let mut request = client.post(url).multipart(form);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().map_err(|e| format!("upload failed: {e}"))?;
+    let status = response.status().as_u16();
+    let body = response
+        .text()
+        .map_err(|e| format!("cannot read response: {e}"))?;
+    Ok(UploadResult { status, body })
+}
+
+#[derive(Clone, serde::Serialize)]
+struct DownloadProgress {
+    path: String,
+    written: u64,
+    total: Option<u64>,
+}
+
+fn download_blocking(
+    app: &AppHandle,
+    url: &str,
+    path: &str,
+    token: Option<&str>,
+) -> Result<(), String> {
+    // Loopback HTTP only: this command exists to ferry bytes from the local
+    // gateway. Anything else is outside its job — refuse rather than become
+    // a general-purpose network fetch primitive.
+    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid url: {e}"))?;
+    let host = parsed.host_str().unwrap_or("");
+    if parsed.scheme() != "http" || !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return Err("downloads are restricted to the local gateway".to_string());
+    }
+    let client = reqwest::blocking::Client::new();
+    let mut req = client.get(parsed);
+    if let Some(token) = token {
+        req = req.bearer_auth(token);
+    }
+    let mut response = req
+        .send()
+        .map_err(|e| format!("download request failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("download failed with status {}", response.status()));
+    }
+    // Write to a sibling .part file first: a failed or cancelled download
+    // must never leave a partial file masquerading as the real thing.
+    let target = Path::new(path);
+    let part = target.with_extension("part");
+    let total = response.content_length();
+    let result = (|| {
+        let mut file = std::fs::File::create(&part)
+            .map_err(|e| format!("cannot create {}: {e}", part.display()))?;
+        // Chunked copy with progress events — io::copy would be one silent
+        // black hole for minutes on large exports.
+        use std::io::{Read, Write};
+        let mut written: u64 = 0;
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            let n = response
+                .read(&mut buf)
+                .map_err(|e| format!("download read failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("write failed: {e}"))?;
+            written += n as u64;
+            let _ = app.emit(
+                "download-progress",
+                DownloadProgress {
+                    path: path.to_string(),
+                    written,
+                    total,
+                },
+            );
+        }
+        std::fs::rename(&part, target).map_err(|e| format!("cannot finalize download: {e}"))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
 #[tauri::command]
 fn read_dropped_file(path: String) -> Result<DroppedFile, String> {
     let file_path = Path::new(&path);
@@ -247,7 +407,9 @@ pub fn run() {
             gateway_url,
             gateway_error,
             gateway_log_path,
+            download_to_file,
             read_dropped_file,
+            upload_file,
             notification_os_state,
             notification_os_request,
             notification_os_send,

@@ -5,6 +5,17 @@ description: Protect and move CaberOS agents, memory, credentials, and workspace
 
 Use the data controls in **Settings** to export a CaberOS backup. A backup can include agent configuration, providers, MCP settings, channels, sessions, memory, encrypted credentials, and workspace files.
 
+## How export works
+
+Export packages `agentos.db`, the secret key, agent home directories, and workspaces into one ZIP archive. The archive streams from disk rather than memory, so large installations (hundreds of MB) export reliably — expect the download to take a while when workspaces are big. The database is compacted at export time (a `VACUUM INTO` copy — the live database is never modified), so space once occupied by deleted data does not inflate the archive.
+
+Where the file lands depends on how you run CaberOS:
+
+- **Desktop app:** a native save dialog asks where to put the archive. The file streams directly to that location — nothing is copied through the app's webview memory. This applies to every download in the desktop app (run exports, statistics, room files, presentations), not just backups.
+- **Browser:** the archive downloads through the browser's normal download manager.
+
+If an export fails, the source database may have failed its integrity check — the export refuses to package a corrupt database rather than propagate the damage.
+
 ## Before moving to another machine
 
 1. Create an export from the source instance.

@@ -17,6 +17,7 @@ v0.1.3 Trust Bundle: atomic, integrity-checked migration with automatic backups.
 """
 
 import io
+import os
 import zipfile
 from datetime import datetime
 
@@ -31,7 +32,7 @@ from ..services.data_lifecycle import DataResetError, delete_all_local_data
 from ..services.migration import (
     do_merge,
     do_replace_validated,
-    export_archive_bytes,
+    export_archive_file,
     preview_archive,
     validate_archive,
 )
@@ -56,20 +57,46 @@ async def export_data(
     - workspaces/ (workspace files, attachments)
 
     Refuses to export if the source database fails integrity_check.
+
+    Streams from a temporary file on disk — real installations outgrow
+    memory (hundreds of MB of database + workspaces), and buffering the
+    whole archive in RAM made large exports slow, fragile, and silent.
     """
     try:
-        archive_bytes = export_archive_bytes()
+        archive_path = export_archive_file()
     except ValueError as e:
         raise HTTPException(status_code=400, detail="Data export failed") from e
 
-    buf = io.BytesIO(archive_bytes)
+    fd = open(archive_path, "rb")
+    try:
+        # POSIX: the fd stays valid after unlink — no cleanup path can leak
+        # the temp file, even if the process dies mid-stream. Windows
+        # refuses to unlink an open file; the generator's finally covers it.
+        os.unlink(archive_path)
+        unlinked = True
+    except OSError:
+        unlinked = False
+
+    def stream():
+        try:
+            while chunk := fd.read(4 * 1024 * 1024):
+                yield chunk
+        finally:
+            fd.close()
+            if not unlinked:
+                archive_path.unlink(missing_ok=True)
+
+    size = os.fstat(fd.fileno()).st_size
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"caberos-backup-{timestamp}.zip"
 
     return StreamingResponse(
-        buf,
+        stream(),
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Length": str(size),
+        },
     )
 
 

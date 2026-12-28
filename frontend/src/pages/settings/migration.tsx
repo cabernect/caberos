@@ -4,6 +4,7 @@ import {
   Download,
   HardDrive,
   Info,
+  Loader2,
   RefreshCw,
   Upload,
   X,
@@ -42,58 +43,102 @@ interface PreviewResult {
   secret_keys_match: boolean | null;
 }
 
+
+function formatMb(bytes: number): string {
+  return (bytes / (1024 * 1024)).toFixed(1);
+}
+
 export function MigrationTab() {
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<ImportResult | null>(null);
   const [preview, setPreview] = useState<PreviewResult | null>(null);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  // Desktop drops/picks are filesystem paths streamed by the shell —
+  // bytes never cross into the webview (a 100+ MB archive would explode
+  // IPC memory). Browser selections are real File objects as before.
+  const [selectedFile, setSelectedFile] = useState<
+    | { kind: "web"; file: File }
+    | { kind: "desktop"; path: string; name: string }
+    | null
+  >(null);
   const [dragActive, setDragActive] = useState(false);
   const { confirm, toast } = useConfirm();
 
+  // Export gets its own flag — sharing `busy` with import made the export
+  // button animate while an import was processing.
+  const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<{
+    written: number;
+    total: number | null;
+  } | null>(null);
+
   const handleExport = async () => {
-    setBusy(true);
+    setExporting(true);
+    setExportProgress(null);
     try {
-      const resp = await fetch(`${api.baseURL}/api/data/export`, {
-        credentials: "include",
-        headers: api.authHeaders(),
-      });
-      if (!resp.ok) throw new Error("Export failed");
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `caberos-backup-${Date.now()}.zip`;
-      a.click();
-      URL.revokeObjectURL(url);
-      toast("Export downloaded");
+      const downloaded = await api.downloadDataExport((p) => setExportProgress(p));
+      // false = save dialog cancelled — stay quiet, nothing happened.
+      if (downloaded) toast("Export downloaded");
     } catch {
       toast("Export failed");
     } finally {
-      setBusy(false);
+      setExporting(false);
+      setExportProgress(null);
     }
   };
 
+  // One multipart POST for both shells: web streams the File through
+  // fetch, desktop hands the shell a path and it streams disk → backend.
+  const postArchive = async (
+    endpoint: string,
+    archive: NonNullable<typeof selectedFile>,
+    extraFields?: Record<string, string>,
+  ): Promise<{ ok: boolean; body: unknown }> => {
+    if (archive.kind === "desktop") {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const base = await api.baseURL;
+      const result = await invoke<{ status: number; body: string }>("upload_file", {
+        url: `${base}${endpoint}`,
+        path: archive.path,
+        field: "file",
+        extraFields: extraFields ?? null,
+        token: localStorage.getItem("agentos_session_token"),
+      });
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(result.body);
+      } catch {
+        /* non-JSON error body — surfaced below */
+      }
+      return { ok: result.status >= 200 && result.status < 300, body: parsed };
+    }
+    const formData = new FormData();
+    formData.append("file", archive.file);
+    if (extraFields) {
+      for (const [key, value] of Object.entries(extraFields)) formData.append(key, value);
+    }
+    const resp = await fetch(`${api.baseURL}${endpoint}`, {
+      method: "POST",
+      credentials: "include",
+      headers: api.authHeaders(),
+      body: formData,
+    });
+    return { ok: resp.ok, body: await resp.json().catch(() => null) };
+  };
+
   // Single entry point: pick or drop a file -> auto-preview -> choose action
-  const startPreview = async (file: File) => {
-    setSelectedFile(file);
+  const startPreview = async (archive: NonNullable<typeof selectedFile>) => {
+    setSelectedFile(archive);
     setPreview(null);
     setResult(null);
     setBusy(true);
-    const formData = new FormData();
-    formData.append("file", file);
     try {
-      const resp = await fetch(`${api.baseURL}/api/data/preview`, {
-        method: "POST",
-        credentials: "include",
-        headers: api.authHeaders(),
-        body: formData,
-      });
-      if (!resp.ok) {
-        const err = await resp.json();
-        toast(`Preview failed: ${err.detail || "unknown error"}`);
+      const { ok, body } = await postArchive("/api/data/preview", archive);
+      if (!ok) {
+        const detail = (body as { detail?: string } | null)?.detail;
+        toast(`Preview failed: ${detail || "unknown error"}`);
         setSelectedFile(null);
       } else {
-        setPreview(await resp.json());
+        setPreview(body as PreviewResult);
       }
     } catch (err) {
       toast(`Preview failed: ${err}`);
@@ -103,40 +148,62 @@ export function MigrationTab() {
     }
   };
 
-  const handlePickFile = () => {
+  const handlePickFile = async () => {
+    if ("__TAURI_INTERNALS__" in window) {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: "CaberOS backup", extensions: ["zip"] }],
+      });
+      if (typeof picked === "string") {
+        void startPreview({
+          kind: "desktop",
+          path: picked,
+          name: picked.split("/").pop() || picked,
+        });
+      }
+      return;
+    }
     const input = document.createElement("input");
     input.type = "file";
     input.accept = ".zip";
     input.onchange = (e) => {
       const file = (e.target as HTMLInputElement).files?.[0];
-      if (file) void startPreview(file);
+      if (file) void startPreview({ kind: "web", file });
     };
     input.click();
   };
 
-  // One entry for DOM drops and native Tauri drops — validate + busy guard.
-  const acceptDroppedFiles = (files: File[]) => {
-    if (busy) return;
-    const file = files[0];
+  // Native Tauri drops arrive as filesystem paths — streamed by the shell,
+  // no size ceiling beyond the backend's own import cap.
+  const acceptDroppedPaths = (dropped: { name: string; path: string }[]) => {
+    if (busy || exporting) return;
+    const file = dropped[0];
     if (!file) return;
     if (!file.name.toLowerCase().endsWith(".zip")) {
       toast("Import expects a .zip archive from Export");
       return;
     }
-    void startPreview(file);
+    void startPreview({ kind: "desktop", path: file.path, name: file.name });
   };
 
-  // Native Tauri file drops bypass DOM drag events — the webview takes them.
   useDesktopFileDrop({
-    onFiles: acceptDroppedFiles,
-    onDraggingChange: (d) => setDragActive(d && !busy),
+    onNativePaths: acceptDroppedPaths,
+    onDraggingChange: (d) => setDragActive(d && !busy && !exporting),
     onError: () => toast("Could not read the dropped file"),
   });
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragActive(false);
-    acceptDroppedFiles(Array.from(e.dataTransfer.files ?? []));
+    if (busy || exporting) return;
+    const file = (e.dataTransfer.files ?? [])[0];
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".zip")) {
+      toast("Import expects a .zip archive from Export");
+      return;
+    }
+    void startPreview({ kind: "web", file });
   };
 
   const handleImport = (importMode: "replace" | "merge") => {
@@ -156,21 +223,14 @@ export function MigrationTab() {
 
       setBusy(true);
       setResult(null);
-      const formData = new FormData();
-      formData.append("file", selectedFile);
-      formData.append("mode", importMode);
+      const archive = selectedFile;
       try {
-        const resp = await fetch(`${api.baseURL}/api/data/import`, {
-          method: "POST",
-          credentials: "include",
-          headers: api.authHeaders(),
-          body: formData,
-        });
-        if (!resp.ok) {
-          const err = await resp.json();
-          toast(`Import failed: ${err.detail || "unknown error"}`);
+        const { ok, body } = await postArchive("/api/data/import", archive, { mode: importMode });
+        if (!ok) {
+          const detail = (body as { detail?: string } | null)?.detail;
+          toast(`Import failed: ${detail || "unknown error"}`);
         } else {
-          const res = (await resp.json()) as ImportResult;
+          const res = body as ImportResult;
           setResult(res);
           toast(
             importMode === "replace"
@@ -223,6 +283,8 @@ export function MigrationTab() {
   ];
 
   return (
+    <>
+      <style>{`@keyframes export-indeterminate { 0%, 100% { opacity: 0.4; width: 30%; } 50% { opacity: 1; width: 100%; } }`}</style>
     <div className="max-w-4xl space-y-8">
       {/* Export */}
       <section id="export">
@@ -244,13 +306,53 @@ export function MigrationTab() {
             </p>
             <button
               onClick={handleExport}
-              disabled={busy}
+              disabled={busy || exporting}
               className="mt-4 flex items-center gap-1.5 rounded-lg px-3 py-2 text-[12px] font-medium transition-opacity hover:opacity-90 disabled:opacity-50"
               style={{ background: "var(--ink)", color: "var(--white)" }}
             >
-              <Download className="h-3.5 w-3.5" />
-              Export data
+              {exporting ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {exporting ? "Exporting…" : "Export data"}
             </button>
+            {exporting && (
+              <div className="mt-2.5 max-w-72">
+                <div
+                  className="h-1 overflow-hidden rounded-full"
+                  style={{ background: "var(--border)" }}
+                >
+                  <div
+                    className="h-full rounded-full transition-[width] duration-200"
+                    style={{
+                      background: "var(--accent)",
+                      width:
+                        exportProgress?.total
+                          ? `${Math.min(100, (exportProgress.written / exportProgress.total) * 100)}%`
+                          : exportProgress
+                            ? "100%"
+                            : "0%",
+                      // No total known (or no bytes yet) → indeterminate pulse.
+                      animation:
+                        !exportProgress || !exportProgress.total
+                          ? "export-indeterminate 1.2s ease-in-out infinite"
+                          : undefined,
+                    }}
+                  />
+                </div>
+                <p className="mt-1.5 text-[11px] text-[var(--ink-3)]">
+                  {exportProgress
+                    ? `Downloading — ${formatMb(exportProgress.written)} MB` +
+                      (exportProgress.total
+                        ? ` of ${formatMb(exportProgress.total)} MB (${Math.round(
+                            (exportProgress.written / exportProgress.total) * 100,
+                          )}%)`
+                        : "")
+                    : "Preparing archive — large databases can take a minute"}
+                </p>
+              </div>
+            )}
           </div>
           <div
             className="w-56 shrink-0 border-l pl-5"
@@ -380,10 +482,12 @@ export function MigrationTab() {
                 <div className="flex min-w-0 items-center gap-2">
                   <HardDrive className="h-4 w-4 shrink-0 text-[var(--accent)]" />
                   <span className="truncate text-[13px] font-semibold text-[var(--ink)]">
-                    {selectedFile.name}
+                    {selectedFile.kind === "web" ? selectedFile.file.name : selectedFile.name}
                   </span>
                   <span className="shrink-0 text-[11px] text-[var(--ink-3)]">
-                    {(selectedFile.size / 1024 / 1024).toFixed(1)} MB
+                    {selectedFile.kind === "web"
+                      ? `${(selectedFile.file.size / 1024 / 1024).toFixed(1)} MB`
+                      : "on disk"}
                   </span>
                 </div>
                 <button
@@ -714,9 +818,34 @@ export function MigrationTab() {
                   </div>
                 )}
 
-                <p className="mt-3 text-[11px] font-medium text-[var(--ink)]">
-                  Restart the server for changes to take effect.
-                </p>
+                {"__TAURI_INTERNALS__" in window ? (
+                  <div className="mt-3 flex items-center gap-3">
+                    <button
+                      onClick={() => {
+                        void (async () => {
+                          // restart_app SIGKILLs the gateway child, waits for
+                          // the reap, then relaunches the shell — the same
+                          // path the updater uses, so the port is free before
+                          // the new instance probes it.
+                          const { invoke } = await import("@tauri-apps/api/core");
+                          await invoke("restart_app");
+                        })();
+                      }}
+                      className="flex items-center gap-1.5 rounded-lg px-3 py-2 text-[12px] font-medium transition-opacity hover:opacity-90"
+                      style={{ background: "var(--ink)", color: "var(--white)" }}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Restart app now
+                    </button>
+                    <span className="text-[11px] text-[var(--ink-3)]">
+                      Required for imported data to take effect
+                    </span>
+                  </div>
+                ) : (
+                  <p className="mt-3 text-[11px] font-medium text-[var(--ink)]">
+                    Restart the backend server for changes to take effect.
+                  </p>
+                )}
               </div>
             </div>
           )}
@@ -759,6 +888,7 @@ export function MigrationTab() {
         </div>
       </section>
     </div>
+    </>
   );
 }
 
