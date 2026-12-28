@@ -1571,3 +1571,101 @@ class TestUrlCredentialScrubbing:
         row = conn.execute("SELECT url FROM mcp_servers").fetchone()
         conn.close()
         assert row[0] == "https://mcp.example.com/mcp?api_key=&login"
+
+
+class TestScrubbedUrlIdentity:
+    """Scrubbing can make two distinct servers' URLs identical (same
+    endpoint, different tenant query values). A scrubbed URL is not a
+    reliable identity: each imported server must keep its own row, or
+    tools attach to the wrong server."""
+
+    def _fixture(self, tmp_path, monkeypatch):
+        target_dir = tmp_path / "target"
+        target_dir.mkdir()
+        target_db = target_dir / "agentos.db"
+        conn = sqlite3.connect(str(target_db))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute(
+            "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, transport TEXT,"
+            " command TEXT, args TEXT, url TEXT, headers TEXT, env_template TEXT,"
+            " oauth_config TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE mcp_tools (id TEXT PRIMARY KEY, mcp_server_id TEXT,"
+            " tool_name TEXT, capability_name TEXT, parameters_schema TEXT,"
+            " description TEXT)"
+        )
+        conn.commit()
+        conn.close()
+
+        source_db = tmp_path / "source.db"
+        conn = sqlite3.connect(str(source_db))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute(
+            "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, transport TEXT,"
+            " command TEXT, args TEXT, url TEXT, headers TEXT, env_template TEXT,"
+            " oauth_config TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE mcp_tools (id TEXT PRIMARY KEY, mcp_server_id TEXT,"
+            " tool_name TEXT, capability_name TEXT, parameters_schema TEXT,"
+            " description TEXT)"
+        )
+        # two tenants of the same endpoint — after export scrubbing both
+        # urls are identical, exactly like a modern archive
+        scrubbed_url = "https://mcp.example.com/mcp?tenant=&api_key="
+        conn.execute(
+            "INSERT INTO mcp_servers VALUES ('srv-a', 'tenant-a', 'http', NULL, NULL, ?,"
+            " NULL, NULL, NULL)",
+            (scrubbed_url,),
+        )
+        conn.execute(
+            "INSERT INTO mcp_servers VALUES ('srv-b', 'tenant-b', 'http', NULL, NULL, ?,"
+            " NULL, NULL, NULL)",
+            (scrubbed_url,),
+        )
+        conn.execute(
+            "INSERT INTO mcp_tools VALUES ('t-a', 'srv-a', 'tool_a', 'mcp.a.tool_a', '{}', '')"
+        )
+        conn.execute(
+            "INSERT INTO mcp_tools VALUES ('t-b', 'srv-b', 'tool_b', 'mcp.b.tool_b', '{}', '')"
+        )
+        conn.commit()
+        conn.close()
+
+        from agentos.config import settings
+
+        monkeypatch.setattr(settings, "db_path", target_db)
+        monkeypatch.setattr(settings, "secret_key_path", target_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", target_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", target_dir / "workspaces")
+        (target_dir / "agents").mkdir()
+        (target_dir / "workspaces").mkdir()
+        (target_dir / "secret.key").write_bytes(b"k" * 44)
+
+        return target_db
+
+    def test_collapsed_urls_stay_distinct_servers(self, tmp_path, monkeypatch):
+        target_db = self._fixture(tmp_path, monkeypatch)
+        archive = _make_zip(db_bytes=(tmp_path / "source.db").read_bytes())
+        zf = zipfile.ZipFile(io.BytesIO(archive))
+
+        from agentos.services import migration as migration_svc
+
+        result = migration_svc.do_merge(zf, zf.namelist())
+        assert result["status"] == "ok"
+
+        conn = sqlite3.connect(str(target_db))
+        servers = conn.execute("SELECT id, name FROM mcp_servers ORDER BY name").fetchall()
+        tools = conn.execute(
+            "SELECT mcp_server_id, tool_name FROM mcp_tools ORDER BY tool_name"
+        ).fetchall()
+        conn.close()
+
+        # both servers survive — the scrubbed url must not collapse them
+        assert [s[1] for s in servers] == ["tenant-a", "tenant-b"]
+        # and each tool stays bound to its own server
+        by_server = {s[0]: s[1] for s in servers}
+        tool_map = {by_server.get(t[0]): t[1] for t in tools}
+        assert tool_map.get("tenant-a") == "tool_a"
+        assert tool_map.get("tenant-b") == "tool_b"

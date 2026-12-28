@@ -709,6 +709,13 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
             ).fetchall()
             col_idx = {c: i for i, c in enumerate(cols)}
 
+            # A scrubbed URL is not a reliable identity: two servers on the
+            # same endpoint with different tenant query values collapse to
+            # the same stored URL. Track which target ids this merge has
+            # already claimed — an ambiguous match must insert a distinct
+            # server rather than absorb a second one and misattach its tools.
+            claimed_server_ids: set[str] = set()
+
             for row in imported_servers:
                 imp_id = row[col_idx["id"]]
                 url = row[col_idx["url"]] if "url" in col_idx else None
@@ -727,8 +734,11 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
                         (name, command, command),
                     ).fetchone()
 
+                if existing and existing[0] in claimed_server_ids:
+                    existing = None  # ambiguous after scrubbing — keep distinct
                 if existing:
                     server_id_map[imp_id] = existing[0]
+                    claimed_server_ids.add(existing[0])
                     skipped_rows += 1
                 else:
                     row_list = list(row)
@@ -743,6 +753,7 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
                         row_list,
                     )
                     server_id_map[imp_id] = imp_id  # keeps same ID
+                    claimed_server_ids.add(imp_id)
                     imported_rows += 1
 
             after = conn.execute("SELECT COUNT(*) FROM mcp_servers").fetchone()[0]
