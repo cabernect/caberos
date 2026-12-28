@@ -1080,7 +1080,9 @@ class TestInlineMcpCredentialScrubbing:
         _scrub_export_copy(db)
 
         conn = sqlite3.connect(str(db))
-        rows = conn.execute("SELECT id, headers, env_template FROM mcp_servers ORDER BY id").fetchall()
+        rows = conn.execute(
+            "SELECT id, headers, env_template FROM mcp_servers ORDER BY id"
+        ).fetchall()
         conn.close()
 
         legacy_headers = json_mod.loads(rows[0][1])
@@ -1111,7 +1113,9 @@ class TestInlineMcpCredentialScrubbing:
         _scrub_export_copy(db)  # must not raise no such column
 
         conn = sqlite3.connect(str(db))
-        row = conn.execute("SELECT encrypted_bot_token, webhook_secret FROM channel_configs").fetchone()
+        row = conn.execute(
+            "SELECT encrypted_bot_token, webhook_secret FROM channel_configs"
+        ).fetchone()
         conn.close()
         assert row == ("", "")
 
