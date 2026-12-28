@@ -16,6 +16,7 @@ Covers:
 
 import io
 import sqlite3
+import tempfile
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -643,9 +644,11 @@ class TestMigrationIntegrity:
         zf = zipfile.ZipFile(io.BytesIO(archive))
         result = migration_svc.do_merge(zf, zf.namelist())
 
-        # Should add 0 rows — everything already exists by natural key
+        # Should add 0 rows — everything already exists by natural key.
+        # The source credential row is neither added nor skipped: credential
+        # material never migrates, it is simply out of scope.
         assert result["rows_added"] == 0
-        assert result["rows_skipped"] == 30  # 1 server + 28 tools + 1 credential
+        assert result["rows_skipped"] == 29  # 1 server + 28 tools
 
         # Verify no duplicates in the target DB
         conn = sqlite3.connect(str(tgt_db))
@@ -689,3 +692,329 @@ def _do_replace_safe(zf: zipfile.ZipFile, target_db: Path) -> dict:
     from agentos.services import migration as migration_svc
 
     return migration_svc.do_replace_validated(zf, zf.namelist())
+
+
+class TestMergeStripsLegacyCredentials:
+    """Credential material never migrates — not even from legacy archives
+    that still carry secrets and a secret key. Rows and configuration come
+    across; every secret is blanked on the way in."""
+
+    def _build_fixture(self, tmp_path, monkeypatch, source_key: bytes, target_key: bytes):
+        from cryptography.fernet import Fernet
+
+        f = Fernet(source_key)
+
+        def make_db(path: Path) -> None:
+            conn = sqlite3.connect(str(path))
+            conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+            conn.execute("INSERT INTO operators VALUES ('op-1', 'admin')")
+            conn.execute(
+                "CREATE TABLE providers (id TEXT PRIMARY KEY, name TEXT, type TEXT,"
+                " encrypted_key TEXT, encrypted_credentials TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE channel_configs (id TEXT PRIMARY KEY, platform TEXT,"
+                " agent_id TEXT, encrypted_bot_token TEXT, encrypted_app_token TEXT,"
+                " webhook_secret TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE mcp_server_credentials (id TEXT PRIMARY KEY,"
+                " mcp_server_id TEXT, credential_type TEXT, encrypted_value TEXT)"
+            )
+            conn.commit()
+            conn.close()
+
+        target_dir = tmp_path / "target"
+        target_dir.mkdir()
+        target_db = target_dir / "agentos.db"
+        make_db(target_db)
+
+        source_db = tmp_path / "source.db"
+        make_db(source_db)
+        conn = sqlite3.connect(str(source_db))
+        conn.execute(
+            "INSERT INTO providers VALUES ('p-1', 'openai-main', 'openai', ?, ?)",
+            (f.encrypt(b"sk-real-key").decode(), f.encrypt(b'{"azure": "secret"}').decode()),
+        )
+        conn.execute(
+            "INSERT INTO channel_configs VALUES ('c-1', 'discord', 'agent-1', ?, NULL, 'whsec')",
+            (f.encrypt(b"bot-token-value").decode(),),
+        )
+        conn.execute(
+            "INSERT INTO mcp_server_credentials VALUES ('m-1', 'srv-1', 'api_key', ?)",
+            (f.encrypt(b'{"key": "mcp-secret"}').decode(),),
+        )
+        conn.commit()
+        conn.close()
+
+        from agentos.config import settings
+
+        monkeypatch.setattr(settings, "db_path", target_db)
+        monkeypatch.setattr(settings, "secret_key_path", target_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", target_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", target_dir / "workspaces")
+        (target_dir / "agents").mkdir()
+        (target_dir / "workspaces").mkdir()
+        (target_dir / "secret.key").write_bytes(target_key)
+
+        archive = _make_zip(db_bytes=source_db.read_bytes(), secret_key=source_key)
+        return target_db, archive
+
+    async def test_legacy_secrets_are_stripped_during_merge(self, tmp_path, monkeypatch):
+        from cryptography.fernet import Fernet
+
+        from agentos.services import migration as migration_svc
+
+        source_key = Fernet.generate_key()
+        target_key = Fernet.generate_key()
+        target_db, archive = self._build_fixture(tmp_path, monkeypatch, source_key, target_key)
+
+        zf = zipfile.ZipFile(io.BytesIO(archive))
+        result = migration_svc.do_merge(zf, zf.namelist())
+        assert result["status"] == "ok"
+
+        conn = sqlite3.connect(str(target_db))
+        # rows and configuration survive — the secrets are gone
+        row = conn.execute(
+            "SELECT name, type, encrypted_key, encrypted_credentials FROM providers"
+        ).fetchone()
+        assert row[0] == "openai-main"
+        assert row[1] == "openai"
+        assert row[2] is None
+        assert row[3] is None
+
+        row = conn.execute(
+            "SELECT platform, encrypted_bot_token, webhook_secret FROM channel_configs"
+        ).fetchone()
+        assert row[0] == "discord"
+        assert row[1] == ""
+        assert row[2] == ""
+
+        count = conn.execute("SELECT COUNT(*) FROM mcp_server_credentials").fetchone()[0]
+        assert count == 0
+        conn.close()
+
+        assert any("never migrate" in w for w in result.get("warnings", []))
+
+    async def test_merge_without_archive_key_keeps_warning(self, tmp_path, monkeypatch):
+        """Keyless archives with credential-bearing rows still warn about re-entry."""
+        from cryptography.fernet import Fernet
+
+        from agentos.config import settings
+        from agentos.services import migration as migration_svc
+
+        target_dir = tmp_path / "target"
+        target_dir.mkdir()
+        target_db = target_dir / "agentos.db"
+        conn = sqlite3.connect(str(target_db))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute("INSERT INTO operators VALUES ('op-1', 'admin')")
+        conn.execute(
+            "CREATE TABLE providers (id TEXT PRIMARY KEY, name TEXT, type TEXT,"
+            " encrypted_key TEXT, encrypted_credentials TEXT)"
+        )
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setattr(settings, "db_path", target_db)
+        monkeypatch.setattr(settings, "secret_key_path", target_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", target_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", target_dir / "workspaces")
+        (target_dir / "agents").mkdir()
+        (target_dir / "workspaces").mkdir()
+        (target_dir / "secret.key").write_bytes(Fernet.generate_key())
+
+        # modern-archive shape: provider row present, key already null
+        source_db = tmp_path / "source.db"
+        conn = sqlite3.connect(str(source_db))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute("INSERT INTO operators VALUES ('op-2', 'other')")
+        conn.execute(
+            "CREATE TABLE providers (id TEXT PRIMARY KEY, name TEXT, type TEXT,"
+            " encrypted_key TEXT, encrypted_credentials TEXT)"
+        )
+        conn.execute("INSERT INTO providers VALUES ('p-1', 'openai-main', 'openai', NULL, NULL)")
+        conn.commit()
+        conn.close()
+
+        archive = _make_zip(db_bytes=source_db.read_bytes())  # no secret.key member
+        zf = zipfile.ZipFile(io.BytesIO(archive))
+        result = migration_svc.do_merge(zf, zf.namelist())
+        assert result["status"] == "ok"
+        assert result["secret_keys_match"] is None
+        assert any("never migrate" in w for w in result.get("warnings", []))
+
+
+class TestExportStripsSecrets:
+    """Migration archives must not carry credential material. A backup zip
+    with both encrypted secrets and the key that decrypts them is plaintext
+    in practice — and backups are exactly the files that end up in cloud
+    sync, email, or a drawer. Rows and configuration travel; secrets don't.
+    Internal restore points (create_backup) are same-instance and keep their
+    key — this stripping applies to migration export only."""
+
+    def _source_tree(self, tmp_path, monkeypatch):
+        from cryptography.fernet import Fernet
+
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        db_path = src_dir / "agentos.db"
+        f = Fernet(Fernet.generate_key())
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute("INSERT INTO operators VALUES ('op-1', 'admin')")
+        conn.execute(
+            "CREATE TABLE providers (id TEXT PRIMARY KEY, name TEXT, type TEXT,"
+            " encrypted_key TEXT, encrypted_credentials TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO providers VALUES ('p-1', 'openai-main', 'openai', ?, ?)",
+            (f.encrypt(b"sk-real").decode(), f.encrypt(b"{}").decode()),
+        )
+        conn.execute(
+            "CREATE TABLE channel_configs (id TEXT PRIMARY KEY, platform TEXT,"
+            " agent_id TEXT, encrypted_bot_token TEXT NOT NULL,"
+            " encrypted_app_token TEXT, webhook_secret TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO channel_configs VALUES ('c-1', 'discord', 'a-1', ?, ?, 'whsec')",
+            (f.encrypt(b"bot").decode(), f.encrypt(b"app").decode()),
+        )
+        conn.execute(
+            "CREATE TABLE mcp_server_credentials (id TEXT PRIMARY KEY,"
+            " mcp_server_id TEXT, credential_type TEXT, encrypted_value TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO mcp_server_credentials VALUES ('m-1', 'srv-1', 'api_key', ?)",
+            (f.encrypt(b"secret").decode(),),
+        )
+        conn.commit()
+        conn.close()
+
+        key_path = src_dir / "secret.key"
+        key_path.write_bytes(Fernet.generate_key())
+
+        from agentos.config import settings
+
+        monkeypatch.setattr(settings, "db_path", db_path)
+        monkeypatch.setattr(settings, "secret_key_path", key_path)
+        monkeypatch.setattr(settings, "agent_home_root", src_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", src_dir / "workspaces")
+        (src_dir / "agents").mkdir()
+        (src_dir / "workspaces").mkdir()
+        return db_path, key_path
+
+    def test_export_archive_carries_no_secret_key(self, tmp_path, monkeypatch):
+        from agentos.services import migration as migration_svc
+
+        _, key_path = self._source_tree(tmp_path, monkeypatch)
+        key_bytes_before = key_path.read_bytes()
+
+        archive = migration_svc.export_archive_bytes()
+        names = zipfile.ZipFile(io.BytesIO(archive)).namelist()
+        assert "secret.key" not in names
+        assert "agentos.db" in names
+        # the live key is never touched
+        assert key_path.read_bytes() == key_bytes_before
+
+    def test_exported_database_has_credentials_stripped(self, tmp_path, monkeypatch):
+        from agentos.services import migration as migration_svc
+
+        self._source_tree(tmp_path, monkeypatch)
+        archive = migration_svc.export_archive_bytes()
+        zf = zipfile.ZipFile(io.BytesIO(archive))
+
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+            tmp.write(zf.read("agentos.db"))
+            tmp_path = tmp.name
+        conn = sqlite3.connect(tmp_path)
+
+        # rows survive — configuration travels — but every secret is gone
+        row = conn.execute(
+            "SELECT name, encrypted_key, encrypted_credentials FROM providers"
+        ).fetchone()
+        assert row[0] == "openai-main"
+        assert row[1] is None
+        assert row[2] is None
+
+        row = conn.execute(
+            "SELECT platform, encrypted_bot_token, encrypted_app_token, webhook_secret"
+            " FROM channel_configs"
+        ).fetchone()
+        assert row[0] == "discord"
+        assert row[1] == ""
+        assert row[2] is None
+        assert row[3] == ""
+
+        count = conn.execute("SELECT COUNT(*) FROM mcp_server_credentials").fetchone()[0]
+        assert count == 0
+        conn.close()
+        Path(tmp_path).unlink()
+
+    def test_replace_mode_also_strips_legacy_secrets(self, tmp_path, monkeypatch):
+        """Replace is migration too: a legacy archive (key + encrypted creds)
+        must come out the other end keyless — scrubbed db, no secret.key."""
+        from cryptography.fernet import Fernet
+
+        f = Fernet(Fernet.generate_key())
+        source_db = tmp_path / "source.db"
+        conn = sqlite3.connect(str(source_db))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute("INSERT INTO operators VALUES ('op-1', 'admin')")
+        conn.execute(
+            "CREATE TABLE providers (id TEXT PRIMARY KEY, name TEXT, type TEXT,"
+            " encrypted_key TEXT, encrypted_credentials TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO providers VALUES ('p-1', 'openai-main', 'openai', ?, NULL)",
+            (f.encrypt(b"sk-real").decode(),),
+        )
+        conn.commit()
+        conn.close()
+
+        archive = _make_zip(db_bytes=source_db.read_bytes(), secret_key=Fernet.generate_key())
+
+        from agentos.config import settings
+
+        tgt_dir = tmp_path / "tgt"
+        tgt_dir.mkdir()
+        tgt_db = tgt_dir / "agentos.db"
+        conn = sqlite3.connect(str(tgt_db))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute("INSERT INTO operators VALUES ('op-1', 'admin')")
+        conn.commit()
+        conn.close()
+        target_key = Fernet.generate_key()
+        (tgt_dir / "secret.key").write_bytes(target_key)
+
+        monkeypatch.setattr(settings, "db_path", tgt_db)
+        monkeypatch.setattr(settings, "secret_key_path", tgt_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", tgt_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", tgt_dir / "workspaces")
+        (tgt_dir / "agents").mkdir()
+        (tgt_dir / "workspaces").mkdir()
+
+        zf = zipfile.ZipFile(io.BytesIO(archive))
+        result = _do_replace_safe(zf, tgt_db)
+        assert result["status"] == "ok"
+
+        # the swapped-in db is scrubbed
+        conn = sqlite3.connect(str(tgt_db))
+        row = conn.execute("SELECT name, encrypted_key FROM providers").fetchone()
+        conn.close()
+        assert row[0] == "openai-main"
+        assert row[1] is None
+
+        # the archive's key never lands — target key file untouched
+        assert (tgt_dir / "secret.key").read_bytes() == target_key
+
+    def test_source_database_keeps_its_secrets(self, tmp_path, monkeypatch):
+        """Scrubbing happens on the disposable copy — never the live db."""
+        from agentos.services import migration as migration_svc
+
+        db_path, _ = self._source_tree(tmp_path, monkeypatch)
+        migration_svc.export_archive_bytes()
+        conn = sqlite3.connect(str(db_path))
+        row = conn.execute("SELECT encrypted_key FROM providers").fetchone()
+        conn.close()
+        assert row[0] is not None and row[0] != ""

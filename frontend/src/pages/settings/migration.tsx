@@ -364,11 +364,9 @@ export function MigrationTab() {
             <ul className="space-y-1.5">
               {[
                 "Agents and versioned configs",
-                "Providers and encrypted API keys",
-                "MCP servers and channels",
+                "Providers, MCP servers and channels",
                 "Sessions, messages and memory",
                 "Workspace files",
-                "Secret key (credential decryption)",
               ].map((item) => (
                 <li
                   key={item}
@@ -379,6 +377,10 @@ export function MigrationTab() {
                 </li>
               ))}
             </ul>
+            <p className="mt-3 text-[11px] leading-relaxed text-[var(--ink-3)]">
+              Credentials never travel: API keys, bot tokens and OAuth
+              secrets are stripped — you re-enter them after import.
+            </p>
           </div>
         </div>
       </section>
@@ -520,26 +522,11 @@ export function MigrationTab() {
                     className="flex items-center gap-1.5 border-b px-4 py-2.5 text-[12px]"
                     style={{ borderColor: "var(--border-soft)" }}
                   >
-                    {preview.secret_keys_match === true ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-[var(--accent)]" />
-                        <span className="text-[var(--ink-2)]">
-                          Secret keys match — credentials will decrypt
-                        </span>
-                      </>
-                    ) : preview.secret_keys_match === false ? (
-                      <>
-                        <Info className="h-3.5 w-3.5 text-[var(--danger)]" />
-                        <span className="text-[var(--danger)]">
-                          Secret keys differ — credentials won't decrypt after
-                          merge
-                        </span>
-                      </>
-                    ) : (
-                      <span className="text-[var(--ink-3)]">
-                        No secret key in archive
-                      </span>
-                    )}
+                    <Info className="h-3.5 w-3.5 text-[var(--ink-3)]" />
+                    <span className="text-[var(--ink-2)]">
+                      Credentials never migrate — re-enter keys and tokens
+                      after import
+                    </span>
                   </div>
 
                   {/* Table breakdown */}
@@ -782,28 +769,6 @@ export function MigrationTab() {
                         </div>
                       )}
 
-                    {/* Secret key match indicator */}
-                    {result.secret_keys_match != null && (
-                      <div className="mt-2 flex items-center gap-1.5">
-                        {result.secret_keys_match ? (
-                          <>
-                            <Check className="h-3.5 w-3.5 text-[var(--accent)]" />
-                            <span className="text-[var(--ink-3)]">
-                              Secret keys match — credentials will decrypt
-                              correctly
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <Info className="h-3.5 w-3.5 text-[var(--danger)]" />
-                            <span className="text-[var(--danger)]">
-                              Secret keys differ — re-enter credentials in the
-                              target instance
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    )}
                   </div>
                 )}
 

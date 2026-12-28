@@ -1,13 +1,13 @@
 ---
 title: Backups and restore
-description: Protect and move CaberOS agents, memory, credentials, and workspaces.
+description: Protect and move CaberOS agents, memory, providers, and workspaces.
 ---
 
-Use the data controls in **Settings** to export a CaberOS backup. A backup can include agent configuration, providers, MCP settings, channels, sessions, memory, encrypted credentials, and workspace files.
+Use the data controls in **Settings** to export a CaberOS backup. A backup includes agent configuration, providers, MCP settings, channels, sessions, memory, and workspace files — but never credential material.
 
 ## How export works
 
-Export packages `agentos.db`, the secret key, agent home directories, and workspaces into one ZIP archive. The archive streams from disk rather than memory, so large installations (hundreds of MB) export reliably — expect the download to take a while when workspaces are big. The database is compacted at export time (a `VACUUM INTO` copy — the live database is never modified), so space once occupied by deleted data does not inflate the archive.
+Export packages `agentos.db`, agent home directories, and workspaces into one ZIP archive. The secret key is never included, and credential columns (provider API keys, channel bot tokens, MCP and OAuth secrets, webhook secrets) are stripped from the database copy before it is archived: an archive holding both encrypted secrets and the key that decrypts them would be plaintext in practice, and backups are exactly the files that end up in cloud sync or email. Rows and configuration survive intact — after importing, you re-enter the secrets and each provider or channel becomes whole again. The archive streams from disk rather than memory, so large installations (hundreds of MB) export reliably — expect the download to take a while when workspaces are big. The database is compacted at export time (a `VACUUM INTO` copy — the live database is never modified), so space once occupied by deleted data does not inflate the archive.
 
 Where the file lands depends on how you run CaberOS:
 
@@ -29,6 +29,6 @@ If an export fails, the source database may have failed its integrity check — 
 
 Create a restore point before a risky migration or replacement import. Restore operations should be performed after confirming the target backup and should be followed by a database integrity check.
 
-Credential data remains encrypted in the archive. The destination secret key must be able to decrypt it; otherwise, re-enter affected credentials after import.
+Credentials never travel in a migration archive. After importing, re-enter provider API keys in **Settings → Providers** and channel tokens in **Settings → Channels**. Same-instance restore points are the exception: they keep everything, including the secret key, because they never leave the machine.
 
-Never upload a backup to a public location. It may contain private conversations, workspace files, and encrypted secrets.
+Never upload a backup to a public location. It contains no credentials, but it still holds private conversations, memory, and workspace files.
