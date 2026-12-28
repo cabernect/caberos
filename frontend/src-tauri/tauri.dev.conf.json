@@ -23,7 +23,14 @@
         "resizable": true,
         "fullscreen": false
       }
-    ]
+    ],
+    "security": {
+      // The dev gateway binds 51918, not 51718 — inheriting the release
+      // CSP wholesale would block every webview→gateway request and pin
+      // the shell on its startup screen. Overlay configs replace strings
+      // whole, so this is the full policy with the dev port substituted.
+      "csp": "default-src 'self'; connect-src 'self' http://tauri.localhost:51918 http://127.0.0.1:51918 http://localhost:51918 ws://localhost:5173 https://github.com https://api.github.com https://*.githubusercontent.com; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
+    }
   },
   "plugins": {
     "updater": {

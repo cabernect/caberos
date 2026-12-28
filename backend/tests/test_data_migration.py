@@ -1173,3 +1173,113 @@ class TestInlineMcpCredentialScrubbing:
         headers = json_mod.loads(row[0])
         assert headers["x-api-key"] == ""
         assert headers["accept"] == "application/json"
+
+
+class TestScrubByteLevelCleanliness:
+    """SQL-level blanking is not enough: overwritten overflow pages and
+    deleted rows keep their original bytes in the SQLite freelist, and a
+    zip of the file carries them. The scrub must rebuild the database so
+    no secret byte sequence survives anywhere in the archived file."""
+
+    def test_export_archive_bytes_carry_no_secret_remains(self, tmp_path, monkeypatch):
+        from agentos.config import settings
+        from agentos.services import migration as migration_svc
+
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        db_path = data_dir / "agentos.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute("INSERT INTO operators VALUES ('op-1', 'admin')")
+        conn.execute(
+            "CREATE TABLE providers (id TEXT PRIMARY KEY, name TEXT, type TEXT,"
+            " encrypted_key TEXT, encrypted_credentials TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE mcp_server_credentials (id TEXT PRIMARY KEY,"
+            " mcp_server_id TEXT, credential_type TEXT, encrypted_value TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, transport TEXT,"
+            " headers TEXT, env_template TEXT, oauth_config TEXT)"
+        )
+        # long enough to force overflow pages — the exact vector that
+        # survives naive UPDATE blanking
+        long_secret = "sk-overflow-" + "LEAK" * 3000
+        conn.execute(
+            "INSERT INTO providers VALUES ('p-1', 'openai-main', 'openai', ?, NULL)",
+            (long_secret,),
+        )
+        # deleted-row vector: credential rows are DELETEd by the scrub
+        deleted_secret = "mcp-deleted-row-secret-cafe"
+        conn.execute(
+            "INSERT INTO mcp_server_credentials VALUES ('m-1', 'srv-1', 'api_key', ?)",
+            (deleted_secret,),
+        )
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setattr(settings, "db_path", db_path)
+        monkeypatch.setattr(settings, "secret_key_path", data_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", data_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", data_dir / "workspaces")
+        (data_dir / "agents").mkdir()
+        (data_dir / "workspaces").mkdir()
+        (data_dir / "secret.key").write_bytes(b"k" * 44)
+
+        archive = migration_svc.export_archive_bytes()
+        zf = zipfile.ZipFile(io.BytesIO(archive))
+        db_bytes = zf.read("agentos.db")
+
+        # rows are blank at the SQL level…
+        probe = tmp_path / "probe.db"
+        probe.write_bytes(db_bytes)
+        conn = sqlite3.connect(str(probe))
+        row = conn.execute("SELECT encrypted_key FROM providers").fetchone()
+        cred_rows = conn.execute("SELECT COUNT(*) FROM mcp_server_credentials").fetchone()
+        conn.close()
+        assert row[0] in (None, "")
+        assert cred_rows[0] == 0
+
+        # …and no byte trace survives anywhere in the file — not in live
+        # pages, not in the freelist, not in former overflow chains
+        assert long_secret[:64].encode() not in db_bytes
+        assert deleted_secret.encode() not in db_bytes
+        assert b"LEAKLEAKLEAK" not in db_bytes
+
+    def test_redact_uses_allowlist_not_denylist(self):
+        from agentos.services.migration import _redact_inline_json_secrets
+
+        # cookie headers are credentials — a denylist of secret-ish names
+        # can never enumerate every carrier
+        out = json.loads(
+            _redact_inline_json_secrets(json.dumps({"Cookie": "session=abc123"}))
+        )
+        assert out["Cookie"] == ""
+
+        # unknown custom headers are blanked too: the cost of overstripping
+        # is reconfiguration, the cost of understripping is a leaked secret
+        out = json.loads(_redact_inline_json_secrets(json.dumps({"x-team-id": "blue"})))
+        assert out["x-team-id"] == ""
+
+        # universally safe names survive — operators don't rebuild mundane config
+        out = json.loads(
+            _redact_inline_json_secrets(
+                json.dumps({"content-type": "application/json", "Accept": "application/json"})
+            )
+        )
+        assert out["content-type"] == "application/json"
+        assert out["Accept"] == "application/json"
+
+        # templates are references, always safe
+        out = json.loads(
+            _redact_inline_json_secrets(json.dumps({"x-api-key": "{{credential_value}}"}))
+        )
+        assert out["x-api-key"] == "{{credential_value}}"
+
+        # safe env config survives, unknown env does not
+        out = json.loads(
+            _redact_inline_json_secrets(json.dumps({"HOME": "/tmp", "ODD_VAR": "x"}))
+        )
+        assert out["HOME"] == "/tmp"
+        assert out["ODD_VAR"] == ""

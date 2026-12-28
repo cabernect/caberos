@@ -198,6 +198,16 @@ def _scrub_export_copy(db_copy: Path) -> None:
         if "mcp_server_credentials" in tables:
             conn.execute("DELETE FROM mcp_server_credentials")
         conn.commit()
+        # SQL-level blanking is only half the contract. SQLite releases
+        # overwritten overflow chains and deleted rows into the freelist
+        # *with their original bytes intact*, and a zip of the file would
+        # carry those bytes to whoever holds the archive — the secret is
+        # gone from every query result yet present in the file. VACUUM
+        # rebuilds the database page by page from live data only, which
+        # is the sole mechanism that erases the remains. This is required,
+        # not best-effort: an export that cannot rebuild must fail loudly
+        # rather than ship a silent byte-level leak.
+        conn.execute("VACUUM")
     finally:
         conn.close()
 
@@ -443,22 +453,48 @@ def do_replace_validated(zf: zipfile.ZipFile, names: list[str]) -> dict:
 # archive was made. Values are per-column replacements: providers blank to
 # NULL, non-nullable channel tokens to empty string (a loud decrypt failure
 # until the operator re-enters, which is the correct signal).
-# Header/env names that carry secrets — mirrors api/mcp.py's regex, kept
-# local because services must not depend on the API layer.
-_SECRET_FIELD_RE = re.compile(
-    r"api[-_.]?key|token|secret|password|authorization|credential", re.IGNORECASE
+# Header/env names provably incapable of carrying a credential. The scrub
+# keeps ONLY these (plus {{credential}} templates): a denylist of
+# secret-ish names can never enumerate every carrier — Cookie, x-session,
+# a vendor-specific x-acme-auth — so anything unknown is blanked instead.
+# The failure asymmetry is deliberate: overstripping costs the operator
+# some reconfiguration, understripping leaks a secret into a zip file.
+_SAFE_INLINE_CONFIG_NAMES = frozenset(
+    {
+        # HTTP headers that are never secret-bearing
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "content-type",
+        "host",
+        "user-agent",
+        # env vars that are ordinary process configuration
+        "home",
+        "lang",
+        "lc_all",
+        "node_env",
+        "path",
+        "pythonpath",
+        "pythonunbuffered",
+        "shell",
+        "systemroot",
+        "temp",
+        "term",
+        "tmp",
+    }
 )
 
 
 def _redact_inline_json_secrets(text: object) -> object:
-    """Redact literal secrets inside a JSON config object, in serialized form.
+    """Redact everything not provably safe inside a JSON config object.
 
-    Modern rows hold only ``{{credential...}}`` templates here — references,
-    not secrets — and pass through untouched. Legacy rows stored raw keys
-    inline ("x-api-key": "abc"); those values are blanked while non-secret
-    config (content-type headers, plain paths) survives. Anything that is
-    not a JSON object at all is left as-is: the scrub redacts secrets, it
-    does not repair malformed config.
+    A value survives only when it is a ``{{credential...}}`` template —
+    a reference, not a secret — or its key is on the allowlist of names
+    that cannot carry credentials. Anything else is blanked, including
+    custom non-secret config; that is the intended cost direction. Values
+    that are not a JSON object at all pass through unchanged: the scrub
+    redacts secrets, it does not repair malformed config.
     """
     if not isinstance(text, str) or not text:
         return text
@@ -471,9 +507,9 @@ def _redact_inline_json_secrets(text: object) -> object:
     out = dict(data)
     changed = False
     for key, value in data.items():
-        if not _SECRET_FIELD_RE.search(str(key)):
-            continue
         if isinstance(value, str) and "{{" in value:
+            continue
+        if str(key).lower() in _SAFE_INLINE_CONFIG_NAMES:
             continue
         if value != "":
             changed = True
@@ -810,15 +846,21 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
             before = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
             try:
-                rows = conn.execute(f"SELECT {col_list} FROM imported.{table}").fetchall()
-                conn.executemany(
-                    f"INSERT OR IGNORE INTO {table} ({col_list}) VALUES ({placeholders})",
-                    rows,
-                )
+                # Bounded batches — messages/audit_records-scale tables
+                # materialized wholesale would recreate the exact memory
+                # spike the streaming upload was built to avoid.
+                source = conn.execute(f"SELECT {col_list} FROM imported.{table}")
+                seen = 0
+                while batch := source.fetchmany(1000):
+                    conn.executemany(
+                        f"INSERT OR IGNORE INTO {table} ({col_list}) VALUES ({placeholders})",
+                        batch,
+                    )
+                    seen += len(batch)
                 after = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                 added = after - before
                 imported_rows += added
-                skipped_rows += len(rows) - added
+                skipped_rows += seen - added
                 if added > 0:
                     tables_merged.append(f"{table} (+{added})")
             except sqlite3.Error as e:
