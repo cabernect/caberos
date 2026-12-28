@@ -685,7 +685,26 @@ function ServerDetail({
   const [showAll, setShowAll] = useState(false);
   const [oauthLoading, setOauthLoading] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [editingArgs, setEditingArgs] = useState(false);
+  const [argsDraft, setArgsDraft] = useState("");
+  const [savingArgs, setSavingArgs] = useState(false);
   const { toast } = useConfirm();
+
+  const saveArgs = async () => {
+    setSavingArgs(true);
+    try {
+      // Same space-separated convention as the create form.
+      const args = argsDraft.split(/\s+/).filter(Boolean);
+      await api.updateMcpServer(server.id, { args });
+      setEditingArgs(false);
+      onChanged();
+      toast("Arguments updated.");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Could not update arguments.");
+    } finally {
+      setSavingArgs(false);
+    }
+  };
 
   useEffect(() => {
     let live = true;
@@ -852,6 +871,39 @@ function ServerDetail({
             {server.command}
             {server.args && server.args.length > 0 ? " " + server.args.join(" ") : ""}
           </p>
+        )}
+        {server.transport === "stdio" && (
+          editingArgs ? (
+            <div className="mt-2 flex items-center gap-2">
+              <input
+                value={argsDraft}
+                onChange={(e) => setArgsDraft(e.target.value)}
+                placeholder="arguments, space-separated"
+                className="h-7 flex-1 rounded-md border border-line bg-surface px-2 font-mono text-[11px] text-ink outline-none focus:border-accent"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void saveArgs();
+                  if (e.key === "Escape") setEditingArgs(false);
+                }}
+              />
+              <Button size="xs" onClick={saveArgs} disabled={savingArgs}>
+                {savingArgs ? "Saving…" : "Save"}
+              </Button>
+              <Button size="xs" variant="ghost" onClick={() => setEditingArgs(false)}>
+                Cancel
+              </Button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setArgsDraft((server.args ?? []).join(" "));
+                setEditingArgs(true);
+              }}
+              className="mt-1 text-[11px] text-ink-muted underline-offset-2 hover:text-ink hover:underline"
+            >
+              {server.args && server.args.length > 0 ? "Edit arguments" : "Add arguments"}
+            </button>
+          )
         )}
         {server.url && (
           <p className="mt-1 truncate font-mono text-[11px] text-ink-faint" title={server.url}>

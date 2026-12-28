@@ -17,6 +17,7 @@ import sqlite3
 import tempfile
 import zipfile
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from ..config import settings
 from ._utils import check_db_integrity
@@ -563,6 +564,39 @@ def _redact_oauth_config_json(text: object) -> object:
     return _redact_inline_json_secrets(text, safe_names=_SAFE_OAUTH_CONFIG_NAMES)
 
 
+def _redact_url_credentials(text: object) -> object:
+    """Strip credential material from an MCP endpoint URL, structurally.
+
+    Hosted providers put keys in query strings (``?api_key=...``),
+    userinfo (``https://user:pass@host``), and fragments — all opaque
+    carriers the column otherwise stores verbatim. Query *values* are
+    blanked while names and bare flags survive (``?login`` is real
+    endpoint config); userinfo and fragments are dropped outright since
+    MCP auth never rides in them. The endpoint itself — scheme, host,
+    port, path — always survives, and the update API can re-point a
+    repaired URL after import.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return text
+
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+
+    query = parts.query
+    if query:
+        segments = []
+        for segment in query.split("&"):
+            name, sep, _value = segment.partition("=")
+            segments.append(f"{name}=" if sep else segment)
+        query = "&".join(segments)
+
+    rebuilt = urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+    return rebuilt if rebuilt != text else text
+
+
 MERGE_STRIP_REPLACEMENTS: dict[str, dict[str, object]] = {
     "providers": {"encrypted_key": None, "encrypted_credentials": None},
     "channel_configs": {
@@ -577,6 +611,7 @@ MERGE_STRIP_REPLACEMENTS: dict[str, dict[str, object]] = {
         "headers": _redact_inline_json_secrets,
         "env_template": _redact_inline_json_secrets,
         "oauth_config": _redact_oauth_config_json,
+        "url": _redact_url_credentials,
         # Stdio arguments are stored verbatim and rendered verbatim —
         # unlike headers/env they have no template mechanism, so there is
         # no provably-safe subset: an API key can sit in any position.

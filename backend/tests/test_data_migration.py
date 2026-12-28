@@ -1489,3 +1489,85 @@ class TestStdioArgsNeverMigrate:
         zf = zipfile.ZipFile(io.BytesIO(archive))
         db_bytes = zf.read("agentos.db")
         assert arg_secret.encode() not in db_bytes
+
+
+class TestUrlCredentialScrubbing:
+    """MCP endpoint URLs are opaque carriers too: hosted providers put
+    keys in query strings (?api_key=...), userinfo, and fragments. The
+    scrub blanks query values and strips userinfo/fragments while keeping
+    the endpoint structure — bare flags like ?login survive."""
+
+    def test_url_redaction_unit(self):
+        from agentos.services.migration import _redact_url_credentials
+
+        # query values blanked, names and bare flags kept
+        out = _redact_url_credentials(
+            "https://mcp.example.com/mcp?api_key=sk-secret&login&region=us"
+        )
+        assert out == "https://mcp.example.com/mcp?api_key=&login&region="
+
+        # userinfo stripped
+        out = _redact_url_credentials("https://user:pass@mcp.example.com/mcp")
+        assert out == "https://mcp.example.com/mcp"
+
+        # fragment dropped — never sent to servers, never functional
+        out = _redact_url_credentials("https://mcp.example.com/mcp#token=abc")
+        assert out == "https://mcp.example.com/mcp"
+
+        # port and path survive
+        out = _redact_url_credentials("https://mcp.example.com:8443/v1/mcp?key=x")
+        assert out == "https://mcp.example.com:8443/v1/mcp?key="
+
+        # clean urls untouched
+        clean = "https://mcp.example.com/mcp"
+        assert _redact_url_credentials(clean) == clean
+        clean2 = "https://mcp.example.com/mcp?login"
+        assert _redact_url_credentials(clean2) == clean2
+
+        # non-strings and unparseable-ish values pass through
+        assert _redact_url_credentials(None) is None
+        assert _redact_url_credentials(42) == 42
+
+    def test_url_secret_absent_from_archive_bytes(self, tmp_path, monkeypatch):
+        from agentos.config import settings
+        from agentos.services import migration as migration_svc
+
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        db_path = data_dir / "agentos.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute("INSERT INTO operators VALUES ('op-1', 'admin')")
+        conn.execute(
+            "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, transport TEXT,"
+            " command TEXT, args TEXT, url TEXT, headers TEXT, env_template TEXT,"
+            " oauth_config TEXT)"
+        )
+        url_secret = "urlq-secret-zxqw-vbnm"
+        conn.execute(
+            "INSERT INTO mcp_servers VALUES ('s-1', 'hosted', 'http', NULL, NULL, ?, NULL,"
+            " NULL, NULL)",
+            (f"https://mcp.example.com/mcp?api_key={url_secret}&login",),
+        )
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setattr(settings, "db_path", db_path)
+        monkeypatch.setattr(settings, "secret_key_path", data_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", data_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", data_dir / "workspaces")
+        (data_dir / "agents").mkdir()
+        (data_dir / "workspaces").mkdir()
+        (data_dir / "secret.key").write_bytes(b"k" * 44)
+
+        archive = migration_svc.export_archive_bytes()
+        zf = zipfile.ZipFile(io.BytesIO(archive))
+        db_bytes = zf.read("agentos.db")
+        assert url_secret.encode() not in db_bytes
+
+        probe = tmp_path / "probe.db"
+        probe.write_bytes(db_bytes)
+        conn = sqlite3.connect(str(probe))
+        row = conn.execute("SELECT url FROM mcp_servers").fetchone()
+        conn.close()
+        assert row[0] == "https://mcp.example.com/mcp?api_key=&login"

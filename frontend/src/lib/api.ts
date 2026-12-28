@@ -1834,6 +1834,8 @@ export const api = {
       enabled?: boolean;
       tool_filter?: string[] | null;
       auth?: "none" | "api_key" | "oauth";
+      url?: string;
+      args?: string[];
     },
   ) =>
     request<{
