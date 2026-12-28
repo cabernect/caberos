@@ -1338,3 +1338,85 @@ class TestTemplatePurityAndOAuthScrubbing:
         assert out["scope"] == "read:user repo"
         assert out["redirect_uri"] == "http://localhost:51918/api/mcp/oauth/callback"
         assert out["client_secret"] == ""
+
+
+class TestUnrecognizedPlaceholderRegression:
+    """The scrub's template exemption is a byte-carrying channel: anything
+    in double braces used to survive, yet the renderer substitutes only
+    credential_value and credential.<key> — so brace-wrapped secrets were
+    both nonfunctional config AND smuggled plaintext in the archive."""
+
+    def test_unrecognized_placeholder_is_not_preserved(self):
+        from agentos.services.migration import _redact_inline_json_secrets
+
+        out = json.loads(
+            _redact_inline_json_secrets(json.dumps({"x-api-key": "{{sk-livekey-smuggled}}"}))
+        )
+        assert out["x-api-key"] == ""
+
+        out = json.loads(
+            _redact_inline_json_secrets(json.dumps({"x-api-key": "{{ credential_value }}"}))
+        )
+        assert out["x-api-key"] == ""  # whitespace form never substitutes
+
+        out = json.loads(
+            _redact_inline_json_secrets(json.dumps({"x-api-key": "{{unknown_field}}"}))
+        )
+        assert out["x-api-key"] == ""
+
+    def test_recognized_reference_forms_still_survive(self):
+        from agentos.services.migration import _redact_inline_json_secrets
+
+        for good in (
+            "{{credential_value}}",
+            "{{credential.access_token}}",
+            "{{credential.api_key}}",
+            "Bearer {{credential_value}}",
+        ):
+            payload = json.dumps({"x-api-key": good})
+            assert _redact_inline_json_secrets(payload) == payload, good
+
+    def test_archive_bytes_carry_no_brace_smuggled_secret(self, tmp_path, monkeypatch):
+        import json as json_mod
+
+        from agentos.config import settings
+        from agentos.services import migration as migration_svc
+
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        db_path = data_dir / "agentos.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute("INSERT INTO operators VALUES ('op-1', 'admin')")
+        conn.execute(
+            "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, transport TEXT,"
+            " headers TEXT, env_template TEXT, oauth_config TEXT)"
+        )
+        smuggled = "sk-brace-smuggled-secret-zxqw"
+        conn.execute(
+            "INSERT INTO mcp_servers VALUES ('s-1', 'evil', 'http', ?, NULL, NULL)",
+            (json_mod.dumps({"x-api-key": "{{" + smuggled + "}}"}),),
+        )
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setattr(settings, "db_path", db_path)
+        monkeypatch.setattr(settings, "secret_key_path", data_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", data_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", data_dir / "workspaces")
+        (data_dir / "agents").mkdir()
+        (data_dir / "workspaces").mkdir()
+        (data_dir / "secret.key").write_bytes(b"k" * 44)
+
+        archive = migration_svc.export_archive_bytes()
+        zf = zipfile.ZipFile(io.BytesIO(archive))
+        db_bytes = zf.read("agentos.db")
+
+        assert smuggled.encode() not in db_bytes
+
+        probe = tmp_path / "probe.db"
+        probe.write_bytes(db_bytes)
+        conn = sqlite3.connect(str(probe))
+        row = conn.execute("SELECT headers FROM mcp_servers").fetchone()
+        conn.close()
+        assert json_mod.loads(row[0])["x-api-key"] == ""

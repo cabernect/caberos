@@ -505,7 +505,12 @@ _SAFE_OAUTH_CONFIG_NAMES = frozenset(
     }
 )
 
-_TEMPLATE_REF_RE = re.compile(r"\{\{[^{}]*\}\}")
+# Only the forms the renderer actually substitutes count as references —
+# see mcp/credentials.py inject_credential: {{credential_value}} and
+# {{credential.<key>}}. Anything else in double braces is never
+# interpolated at runtime, so preserving it saves nothing — while making
+# the template exemption a smuggling channel for brace-wrapped literals.
+_TEMPLATE_REF_RE = re.compile(r"\{\{credential_value\}\}|\{\{credential\.[A-Za-z0-9_]+\}\}")
 # After removing every template reference, a preserved value may contain
 # nothing but whitespace and an optional auth scheme word — the forms MCP
 # configs actually use ("{{credential_value}}", "Bearer {{credential_value}}",
