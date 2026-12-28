@@ -1420,3 +1420,72 @@ class TestUnrecognizedPlaceholderRegression:
         row = conn.execute("SELECT headers FROM mcp_servers").fetchone()
         conn.close()
         assert json_mod.loads(row[0])["x-api-key"] == ""
+
+
+class TestStdioArgsNeverMigrate:
+    """Stdio MCP arguments are opaque — no template mechanism, no field
+    names — so they can carry anything, including API keys. They never
+    migrate; the server row survives, the operator re-enters args."""
+
+    def test_scrub_nulls_args(self, tmp_path):
+        from agentos.services.migration import _scrub_export_copy
+
+        db = tmp_path / "copy.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, transport TEXT,"
+            " command TEXT, args TEXT, headers TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO mcp_servers VALUES ('s-1', 'fetch', 'stdio',"
+            ' \'uvx\', \'["mcp-server-fetch", "--api-key", "sk-arg-secret"]\', NULL)'
+        )
+        conn.commit()
+        conn.close()
+
+        _scrub_export_copy(db)
+
+        conn = sqlite3.connect(str(db))
+        row = conn.execute("SELECT command, args FROM mcp_servers").fetchone()
+        conn.close()
+        assert row[0] == "uvx"  # command itself is not a secret carrier
+        assert row[1] is None
+
+    def test_args_secret_absent_from_archive_bytes(self, tmp_path, monkeypatch):
+        import json as json_mod
+
+        from agentos.config import settings
+        from agentos.services import migration as migration_svc
+
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        db_path = data_dir / "agentos.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+        conn.execute("INSERT INTO operators VALUES ('op-1', 'admin')")
+        conn.execute(
+            "CREATE TABLE mcp_servers (id TEXT PRIMARY KEY, name TEXT, transport TEXT,"
+            " command TEXT, args TEXT, headers TEXT, env_template TEXT, oauth_config TEXT)"
+        )
+        arg_secret = "sk-arg-smuggle-qwerty"
+        args_json = json_mod.dumps(["run", "server.py", "--token", arg_secret])
+        conn.execute(
+            "INSERT INTO mcp_servers VALUES ('s-1', 'legacy', 'stdio', 'python', ?, NULL,"
+            " NULL, NULL)",
+            (args_json,),
+        )
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setattr(settings, "db_path", db_path)
+        monkeypatch.setattr(settings, "secret_key_path", data_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", data_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", data_dir / "workspaces")
+        (data_dir / "agents").mkdir()
+        (data_dir / "workspaces").mkdir()
+        (data_dir / "secret.key").write_bytes(b"k" * 44)
+
+        archive = migration_svc.export_archive_bytes()
+        zf = zipfile.ZipFile(io.BytesIO(archive))
+        db_bytes = zf.read("agentos.db")
+        assert arg_secret.encode() not in db_bytes

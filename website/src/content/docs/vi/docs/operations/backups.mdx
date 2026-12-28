@@ -7,7 +7,7 @@ Dùng data control trong **Settings** để export CaberOS backup. Backup gồm 
 
 ## Export hoạt động thế nào
 
-Export đóng gói `agentos.db`, agent home directory và workspace thành một ZIP archive. Secret key không bao giờ được kèm theo, và các cột credential (provider API key, channel bot token, MCP và OAuth secret, webhook secret) bị xoá khỏi bản copy database trước khi archive: một archive chứa cả secret mã hoá lẫn key decrypt thì thực chất là plaintext, mà backup lại chính là loại file hay bị đưa lên cloud sync hay email. Row và config vẫn nguyên vẹn — sau khi import, bạn nhập lại secret là provider hay channel hoạt động trở lại. Archive stream từ disk thay vì memory, nên installation lớn (hàng trăm MB) vẫn export ổn định — download sẽ lâu khi workspace nặng. Database được compact lúc export (bản copy `VACUUM INTO` — database đang chạy không bị động vào), nên dung lượng từng bị data cũ đã xoá chiếm giữ không làm archive phình to.
+Export đóng gói `agentos.db`, agent home directory và workspace thành một ZIP archive. Secret key không bao giờ được kèm theo, và các cột credential (provider API key, channel bot token, MCP và OAuth secret, webhook secret) và arguments của MCP server bị xoá khỏi bản copy database trước khi archive — arguments của stdio được lưu nguyên văn, không có cơ chế template, nên có thể chứa bất cứ gì và không bao giờ migrate: một archive chứa cả secret mã hoá lẫn key decrypt thì thực chất là plaintext, mà backup lại chính là loại file hay bị đưa lên cloud sync hay email. Row và config vẫn nguyên vẹn — sau khi import, bạn nhập lại secret là provider hay channel hoạt động trở lại. Archive stream từ disk thay vì memory, nên installation lớn (hàng trăm MB) vẫn export ổn định — download sẽ lâu khi workspace nặng. Database được compact lúc export (bản copy `VACUUM INTO` — database đang chạy không bị động vào), nên dung lượng từng bị data cũ đã xoá chiếm giữ không làm archive phình to.
 
 File về đâu tùy cách bạn chạy CaberOS:
 
@@ -29,6 +29,6 @@ Nếu export fail, database nguồn có thể không qua được integrity chec
 
 Tạo restore point trước migration hoặc replacement import rủi ro. Sau restore, xác nhận backup đúng và chạy database integrity check.
 
-Credential không bao giờ đi kèm migration archive. Sau khi import, nhập lại provider API key trong **Settings → Providers** và channel token trong **Settings → Channels**. Restore point trên cùng một máy là ngoại lệ: giữ nguyên mọi thứ kể cả secret key, vì không bao giờ rời khỏi máy.
+Credential không bao giờ đi kèm migration archive. Sau khi import, nhập lại provider API key trong **Settings → Providers**, channel token trong **Settings → Channels** và arguments của MCP server trong **Capabilities → MCPs**. Restore point trên cùng một máy là ngoại lệ: giữ nguyên mọi thứ kể cả secret key, vì không bao giờ rời khỏi máy.
 
 Không upload backup public. Archive không chứa credential, nhưng vẫn có conversation, memory và workspace file riêng tư.

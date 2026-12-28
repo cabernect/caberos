@@ -577,6 +577,13 @@ MERGE_STRIP_REPLACEMENTS: dict[str, dict[str, object]] = {
         "headers": _redact_inline_json_secrets,
         "env_template": _redact_inline_json_secrets,
         "oauth_config": _redact_oauth_config_json,
+        # Stdio arguments are stored verbatim and rendered verbatim —
+        # unlike headers/env they have no template mechanism, so there is
+        # no provably-safe subset: an API key can sit in any position.
+        # Opaque args therefore never migrate; the operator re-enters
+        # them, which is often necessary anyway since they typically
+        # embed machine-specific paths.
+        "args": None,
     },
 }
 

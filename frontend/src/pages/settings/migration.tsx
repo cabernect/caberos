@@ -214,7 +214,7 @@ export function MigrationTab() {
         message:
           importMode === "replace"
             ? "This will WIPE all current data (agents, providers, MCP, channels, sessions, memory) and restore everything from the archive. This cannot be undone."
-            : "This will add new data from the archive into the current instance. Existing data is kept. Credentials never migrate — you will need to re-enter provider keys and channel tokens afterwards.",
+            : "This will add new data from the archive into the current instance. Existing data is kept. Credentials never migrate — you will need to re-enter provider keys, channel tokens, and MCP server arguments afterwards.",
         confirmLabel: importMode === "replace" ? "Wipe & Restore" : "Merge",
         cancelLabel: "Cancel",
         danger: importMode === "replace",
@@ -378,8 +378,9 @@ export function MigrationTab() {
               ))}
             </ul>
             <p className="mt-3 text-[11px] leading-relaxed text-[var(--ink-3)]">
-              Credentials never travel: API keys, bot tokens and OAuth
-              secrets are stripped — you re-enter them after import.
+              Credentials never travel: API keys, bot tokens, OAuth
+              secrets and MCP server arguments are stripped — you
+              re-enter them after import.
             </p>
           </div>
         </div>
@@ -524,8 +525,8 @@ export function MigrationTab() {
                   >
                     <Info className="h-3.5 w-3.5 text-[var(--ink-3)]" />
                     <span className="text-[var(--ink-2)]">
-                      Credentials never migrate — re-enter keys and tokens
-                      after import
+                      Credentials never migrate — re-enter keys, tokens and
+                      MCP server arguments after import
                     </span>
                   </div>
 
