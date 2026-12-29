@@ -311,3 +311,31 @@ def test_every_keyed_catalog_entry_declares_runtime_injection():
                 entry.get("headers") if entry["transport"] == "http" else entry.get("env_template")
             )
             assert templates and "{{credential_value}}" in json.dumps(templates), entry["name"]
+
+
+async def test_update_server_args_roundtrip_and_clear(db):
+    """Migration scrubs stdio args as opaque credential carriers; this is
+    the re-entry path — set, replace, clear, and reject on http."""
+    server = McpServer(name="fetch", transport="stdio", command="uvx", enabled=False)
+    db.add(server)
+    await db.flush()
+
+    await update_server(
+        server.id,
+        UpdateServerRequest(args=["mcp-server-fetch", "--verbose"]),
+        operator=Operator(id="op"),
+        db=db,
+    )
+    assert json.loads(server.args) == ["mcp-server-fetch", "--verbose"]
+
+    await update_server(server.id, UpdateServerRequest(args=[]), operator=Operator(id="op"), db=db)
+    assert server.args is None
+
+    http_server = McpServer(name="web", transport="http", url="https://mcp.example.com")
+    db.add(http_server)
+    await db.flush()
+    with pytest.raises(HTTPException) as exc:
+        await update_server(
+            http_server.id, UpdateServerRequest(args=["x"]), operator=Operator(id="op"), db=db
+        )
+    assert exc.value.status_code == 422

@@ -302,6 +302,9 @@ class UpdateServerRequest(BaseModel):
     auth: str | None = None
     # Endpoint moves (e.g. Exa /mcp → /mcp?login for OAuth) are valid edits.
     url: str | None = None
+    # stdio arguments — the migration scrub nulls them (opaque args can
+    # carry credentials), so this is the re-entry path. [] clears.
+    args: list[str] | None = None
 
 
 @router.patch("/servers/{server_id}")
@@ -364,6 +367,14 @@ async def update_server(
                 raise HTTPException(status_code=422, detail="url must be non-empty")
             if new_url != row.url:
                 row.url = new_url
+                reconnect_needed = row.enabled
+
+        if req.args is not None:
+            if row.transport != "stdio":
+                raise HTTPException(status_code=422, detail="args only apply to stdio transport")
+            new_args = json.dumps(req.args) if req.args else None
+            if new_args != row.args:
+                row.args = new_args
                 reconnect_needed = row.enabled
 
         # tool_filter uses model_fields_set to distinguish three states:

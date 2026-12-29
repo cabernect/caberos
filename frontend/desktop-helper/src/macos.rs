@@ -67,7 +67,12 @@ fn err(code: &'static str, msg: impl Into<String>) -> HelperError {
 // ---------------------------------------------------------------- state ----
 
 fn protected_bundles() -> Vec<String> {
-    let mut set = vec!["com.caberos.desktop".to_string()];
+    let mut set = vec![
+        "com.caberos.desktop".to_string(),
+        // The development-identity build is an operator UI too — protection
+        // is not a property of which flavour is asking.
+        "com.caberos.dev".to_string(),
+    ];
     if let Ok(extra) = std::env::var("CABEROS_PROTECTED_BUNDLE_IDS") {
         set.extend(extra.split(':').filter(|s| !s.is_empty()).map(String::from));
     }

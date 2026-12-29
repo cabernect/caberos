@@ -20,10 +20,24 @@ vi.mock("@tauri-apps/api/webviewWindow", () => ({
   }),
 }));
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(async (_cmd: string, args: { path: string }) => ({
-    name: args.path.split("/").pop(),
-    bytes: Array.from(new TextEncoder().encode("zip-bytes")),
-  })),
+  invoke: vi.fn(async (cmd: string, args: { path: string }) => {
+    if (cmd === "read_dropped_file") {
+      return {
+        name: args.path.split("/").pop(),
+        bytes: Array.from(new TextEncoder().encode("zip-bytes")),
+      };
+    }
+    if (cmd === "upload_file") {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          status: "ok", tables: [], agent_files: 1, workspace_files: 0,
+          has_secret_key: false, secret_keys_match: null,
+        }),
+      };
+    }
+    return null;
+  }),
 }));
 
 vi.mock("@/lib/api", async (orig) => {
@@ -111,13 +125,10 @@ describe("Native Tauri drop", () => {
     );
   });
 
-  it("migration tab previews a native .zip drop without importing", async () => {
-    const fetchSpy = vi.fn<typeof fetch>(async () =>
-      new Response(JSON.stringify({
-        status: "ok", tables: [], agent_files: 1, workspace_files: 0,
-        has_secret_key: false, secret_keys_match: null,
-      }), { status: 200, headers: { "Content-Type": "application/json" } }),
-    );
+  it("migration tab previews a native .zip drop via shell streaming, without importing", async () => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const invokeMock = vi.mocked(invoke);
+    const fetchSpy = vi.fn<typeof fetch>(async () => new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetchSpy);
     render(
       <MemoryRouter initialEntries={["/settings?tab=migration"]}>
@@ -130,18 +141,31 @@ describe("Native Tauri drop", () => {
     );
     await waitFor(() => expect(nativeHandler).not.toBeNull());
     await dropEvent(["/tmp/agent.yaml.zip"]);
+    // Large archives must never cross the IPC bridge as byte arrays —
+    // the shell streams disk → backend directly.
     await waitFor(() =>
-      expect(fetchSpy).toHaveBeenCalledWith(
-        expect.stringContaining("/api/data/preview"),
-        expect.objectContaining({ method: "POST" }),
+      expect(invokeMock).toHaveBeenCalledWith(
+        "upload_file",
+        expect.objectContaining({
+          path: "/tmp/agent.yaml.zip",
+          field: "file",
+          url: expect.stringContaining("/api/data/preview"),
+        }),
       ),
     );
-    const urls = fetchSpy.mock.calls.map((c) => String(c[0]));
-    expect(urls.every((u) => !u.includes("/api/data/import"))).toBe(true);
-    const previewCall = fetchSpy.mock.calls.find((c) => String(c[0]).includes("/api/data/preview"));
-    const body = previewCall?.[1]?.body as FormData;
-    expect(body.get("file")).toBeInstanceOf(File);
-    expect((body.get("file") as File).name).toBe("agent.yaml.zip");
+    const calls = invokeMock.mock.calls;
+    expect(calls.every(([cmd]) => cmd !== "read_dropped_file")).toBe(true);
+    expect(
+      calls.every(
+        ([cmd, args]) =>
+          cmd !== "upload_file" ||
+          !String((args as { url?: string }).url ?? "").includes("/api/data/import"),
+      ),
+    ).toBe(true);
+    // the preview response renders — step advances past file selection
+    await waitFor(() =>
+      expect(document.body.textContent).not.toContain("Choose an archive to begin"),
+    );
   });
 
   it("migration tab rejects a non-zip native drop with a toast and no fetch", async () => {
@@ -162,5 +186,9 @@ describe("Native Tauri drop", () => {
     await new Promise((r) => setTimeout(r, 50));
     const previewCalls = fetchSpy.mock.calls.filter((c) => String(c[0]).includes("/api/data/"));
     expect(previewCalls).toHaveLength(0);
+    const { invoke } = await import("@tauri-apps/api/core");
+    expect(
+      vi.mocked(invoke).mock.calls.every(([cmd]) => cmd !== "upload_file"),
+    ).toBe(true);
   });
 });

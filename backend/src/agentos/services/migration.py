@@ -8,6 +8,7 @@ v0.1.3 Trust Bundle: atomic, integrity-checked migration with automatic backups.
 """
 
 import io
+import json
 import logging
 import os
 import re
@@ -16,6 +17,7 @@ import sqlite3
 import tempfile
 import zipfile
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from ..config import settings
 from ._utils import check_db_integrity
@@ -73,10 +75,11 @@ def collect_paths() -> list[tuple[Path, str]]:
     if db_path.exists():
         pairs.append((db_path, "agentos.db"))
 
-    # 2. Secret key (needed to decrypt provider keys, channel tokens, etc.)
-    key_path = Path(settings.secret_key_path)
-    if key_path.exists():
-        pairs.append((key_path, "secret.key"))
+    # 2. NO secret key and no credential material. An archive holding both
+    # the encrypted secrets and the key that decrypts them is plaintext in
+    # practice, and backup zips are exactly the files that end up in cloud
+    # sync or email. Rows and configuration travel; secrets never do.
+    # (Same-instance restore points via create_backup keep everything.)
 
     # 3. Agent home dirs (MEMORY.md, per-agent skills, etc.)
     agent_home = Path(settings.agent_home_root)
@@ -97,14 +100,42 @@ def collect_paths() -> list[tuple[Path, str]]:
     return pairs
 
 
-def export_archive_bytes() -> bytes:
-    """Build a ZIP archive of all CaberOS data in memory.
+def _compacted_db_copy(workdir: Path) -> Path | None:
+    """VACUUM INTO a compacted copy of the live database — or None.
 
-    Checkpoints the WAL file first so the main DB file has all recent
-    changes. Without this, SQLite WAL mode keeps recent writes in
-    agentos.db-wal and the exported agentos.db would be stale.
+    SQLite never shrinks files: deleted content leaves free pages inside
+    agentos.db, and a database that once held large payloads can be mostly
+    dead space. Archiving the compacted copy keeps exports honest-sized —
+    the uncompressed import size check counts what we actually ship.
+    Runs on a read-only connection: the source is never written, compacted
+    or otherwise — and any contention failure degrades to None, meaning the
+    caller falls back to the raw file rather than failing the export.
+    """
+    db_path = Path(settings.db_path)
+    if not db_path.exists():
+        return None
+    target = workdir / "agentos-compacted.db"
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            # VACUUM INTO takes a string literal, not a bound parameter —
+            # escape single quotes by doubling, per SQL.
+            safe = str(target).replace("'", "''")
+            conn.execute(f"VACUUM INTO '{safe}'")
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        log.warning("export compaction failed (%s) — archiving uncompacted copy", e)
+        target.unlink(missing_ok=True)
+        return None
+    return target
 
-    Raises if the source database fails integrity_check.
+
+def _collect_validated_export_paths() -> list[tuple[Path, str]]:
+    """Checkpoint + integrity-check the source, then collect export paths.
+
+    Shared by both export builders; raises on a corrupt source database
+    or an empty installation before any bytes are written.
     """
     db_path = Path(settings.db_path)
     if db_path.exists():
@@ -117,12 +148,125 @@ def export_archive_bytes() -> bytes:
     pairs = collect_paths()
     if not pairs:
         raise ValueError("No data found to export")
+    return pairs
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+
+def _scrub_export_copy(db_copy: Path) -> None:
+    """Strip credential material from the disposable database copy.
+
+    Rows and configuration survive — a provider keeps its name and type,
+    a channel keeps its platform binding — but every secret is removed:
+    Fernet columns are emptied, webhook secrets blanked, literal secrets
+    inside legacy inline MCP config redacted, and MCP credential rows
+    (which are nothing but secret envelopes) deleted. Emptied tokens fail
+    decryption loudly at runtime, which is the correct signal: the operator
+    re-enters them and the row becomes whole again.
+
+    Columns are introspected rather than assumed — archives made by older
+    versions predate columns like channel_configs.encrypted_app_token, and
+    the scrub must clean those databases too, not crash on them.
+    """
+    conn = sqlite3.connect(str(db_copy))
+    try:
+        tables = {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        for table, replacements in MERGE_STRIP_REPLACEMENTS.items():
+            if table not in tables:
+                continue
+            columns = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]  # noqa: S608 — table names are hardcoded constants
+            present = [column for column in replacements if column in columns]
+            if not present:
+                continue
+            select_list = ", ".join(["rowid", *present])
+            rows = conn.execute(f"SELECT {select_list} FROM {table}").fetchall()  # noqa: S608
+            assignments = ", ".join(f"{column} = ?" for column in present)
+            for row in rows:
+                rowid, values = row[0], list(row[1:])
+                new_values = []
+                dirty = False
+                for column, value in zip(present, values, strict=True):
+                    replacement = replacements[column]
+                    new_value = replacement(value) if callable(replacement) else replacement
+                    if new_value != value:
+                        dirty = True
+                    new_values.append(new_value)
+                if dirty:
+                    conn.execute(
+                        f"UPDATE {table} SET {assignments} WHERE rowid = ?",  # noqa: S608
+                        [*new_values, rowid],
+                    )
+        if "mcp_server_credentials" in tables:
+            conn.execute("DELETE FROM mcp_server_credentials")
+        conn.commit()
+        # SQL-level blanking is only half the contract. SQLite releases
+        # overwritten overflow chains and deleted rows into the freelist
+        # *with their original bytes intact*, and a zip of the file would
+        # carry those bytes to whoever holds the archive — the secret is
+        # gone from every query result yet present in the file. VACUUM
+        # rebuilds the database page by page from live data only, which
+        # is the sole mechanism that erases the remains. This is required,
+        # not best-effort: an export that cannot rebuild must fail loudly
+        # rather than ship a silent byte-level leak.
+        conn.execute("VACUUM")
+    finally:
+        conn.close()
+
+
+def _write_export_zip(zf: zipfile.ZipFile, workdir: Path) -> None:
+    """Write all export members into zf. The database is always archived
+    from a scrubbed disposable copy — compacted when VACUUM INTO succeeds,
+    a plain copy otherwise — never the live file: even the fallback must
+    not leak secrets, and scrubbing the source is obviously out."""
+    pairs = _collect_validated_export_paths()
+    db_copy = _compacted_db_copy(workdir)
+    if db_copy is None:
+        db_copy = workdir / "agentos-rawcopy.db"
+        shutil.copyfile(settings.db_path, db_copy)
+    try:
+        _scrub_export_copy(db_copy)
         for abs_path, arcname in pairs:
-            zf.write(abs_path, arcname)
+            if arcname == "agentos.db":
+                zf.write(db_copy, "agentos.db")
+            else:
+                zf.write(abs_path, arcname)
+    finally:
+        db_copy.unlink(missing_ok=True)
+
+
+def export_archive_bytes() -> bytes:
+    """Build a ZIP archive of all CaberOS data in memory.
+
+    Test/utility path — the export endpoint uses export_archive_file()
+    because real installations outgrow memory: a 500 MB workspace zipped
+    into BytesIO means the compressed archive is held whole in RAM on top
+    of the read working set.
+    """
+    buf = io.BytesIO()
+    with tempfile.TemporaryDirectory(prefix="caberos-export-") as workdir:
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            _write_export_zip(zf, Path(workdir))
     return buf.getvalue()
+
+
+def export_archive_file(dest_dir: Path | None = None) -> Path:
+    """Build the export ZIP as a temporary file ON DISK and return its path.
+
+    Memory stays flat at any data size: zipfile streams entries into the
+    file as it writes them. The caller owns the file — stream it out and
+    unlink it (see api/data.py for the unlink-after-open pattern).
+    """
+    fd, tmp_name = tempfile.mkstemp(prefix="caberos-export-", suffix=".zip", dir=dest_dir)
+    tmp_path = Path(tmp_name)
+    try:
+        with tempfile.TemporaryDirectory(prefix="caberos-export-") as workdir:
+            with os.fdopen(fd, "wb") as f:
+                with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as zf:
+                    _write_export_zip(zf, Path(workdir))
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return tmp_path
 
 
 def _checkpoint_wal(db_path: Path) -> None:
@@ -255,6 +399,12 @@ def do_replace_validated(zf: zipfile.ZipFile, names: list[str]) -> dict:
         tmp_db_path = Path(tmp.name)
 
     try:
+        # Credentials never migrate, in either mode. The replace path swaps
+        # the database wholesale, so without scrubbing here a legacy archive
+        # would clone every secret verbatim — the same plaintext-in-a-zip
+        # problem export stripping solved, one mode over.
+        _scrub_export_copy(Path(tmp_db_path))
+
         # Validate the extracted DB
         integrity = check_db_integrity(tmp_db_path)
         if integrity != "ok":
@@ -274,9 +424,11 @@ def do_replace_validated(zf: zipfile.ZipFile, names: list[str]) -> dict:
         tmp_db_path.unlink(missing_ok=True)
         raise
 
-    # Extract remaining files (secret key, agents, workspaces)
+    # Extract remaining files (agents, workspaces). secret.key is skipped
+    # even when present (legacy archives): the target keeps its own key,
+    # and nothing in the archive needs it anymore — see the scrub above.
     for name in names:
-        if name.endswith("/") or name == "agentos.db":
+        if name.endswith("/") or name in ("agentos.db", "secret.key"):
             continue
         target = _archive_target(name)
         if target is None:
@@ -296,14 +448,211 @@ def do_replace_validated(zf: zipfile.ZipFile, names: list[str]) -> dict:
     }
 
 
+# Credential material never migrates — not even from legacy archives that
+# still carry it. Export strips secrets; merge strips them again here as
+# defense in depth, so the rule has exactly one shape no matter how the
+# archive was made. Values are per-column replacements: providers blank to
+# NULL, non-nullable channel tokens to empty string (a loud decrypt failure
+# until the operator re-enters, which is the correct signal).
+# Header/env names provably incapable of carrying a credential. The scrub
+# keeps ONLY these (plus {{credential}} templates): a denylist of
+# secret-ish names can never enumerate every carrier — Cookie, x-session,
+# a vendor-specific x-acme-auth — so anything unknown is blanked instead.
+# The failure asymmetry is deliberate: overstripping costs the operator
+# some reconfiguration, understripping leaks a secret into a zip file.
+_SAFE_INLINE_CONFIG_NAMES = frozenset(
+    {
+        # HTTP headers that are never secret-bearing
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "content-type",
+        "host",
+        "user-agent",
+        # env vars that are ordinary process configuration
+        "home",
+        "lang",
+        "lc_all",
+        "node_env",
+        "path",
+        "pythonpath",
+        "pythonunbuffered",
+        "shell",
+        "systemroot",
+        "temp",
+        "term",
+        "tmp",
+    }
+)
+
+
+# OAuth metadata is public configuration, not credential material —
+# client_secret notably absent. scope in particular must survive: a blank
+# scope changes what the next authorization asks for, so stripping it
+# silently downgrades access on reauthorization.
+_SAFE_OAUTH_CONFIG_NAMES = frozenset(
+    {
+        "auth_url",
+        "authorization_endpoint",
+        "authorization_url",
+        "client_id",
+        "grant_type",
+        "redirect_uri",
+        "response_type",
+        "scope",
+        "token_endpoint",
+        "token_url",
+    }
+)
+
+# Only the forms the renderer actually substitutes count as references —
+# see mcp/credentials.py inject_credential: {{credential_value}} and
+# {{credential.<key>}}. Anything else in double braces is never
+# interpolated at runtime, so preserving it saves nothing — while making
+# the template exemption a smuggling channel for brace-wrapped literals.
+_TEMPLATE_REF_RE = re.compile(r"\{\{credential_value\}\}|\{\{credential\.[A-Za-z0-9_]+\}\}")
+# After removing every template reference, a preserved value may contain
+# nothing but whitespace and an optional auth scheme word — the forms MCP
+# configs actually use ("{{credential_value}}", "Bearer {{credential_value}}",
+# "token ..."). Any other surrounding text makes the whole value forfeit:
+# "literal-key {{credential_value}}" is still a literal key.
+_TEMPLATE_STATIC_RE = re.compile(r"^(\s*(bearer|token|basic))?\s*$", re.IGNORECASE)
+
+
+def _is_pure_template_value(value: object) -> bool:
+    if not isinstance(value, str) or "{{" not in value:
+        return False
+    remainder = _TEMPLATE_REF_RE.sub("", value)
+    return bool(_TEMPLATE_STATIC_RE.fullmatch(remainder))
+
+
+def _redact_inline_json_secrets(text: object, safe_names: frozenset = ()) -> object:
+    """Redact everything not provably safe inside a JSON config object.
+
+    A value survives only when it is wholly a credential template — pure
+    placeholder references plus at most an auth scheme word — or its key
+    is on the allowlist of names that cannot carry credentials. Anything
+    else is blanked, including custom non-secret config; that is the
+    intended cost direction. Values that are not a JSON object at all pass
+    through unchanged: the scrub redacts secrets, it does not repair
+    malformed config.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text
+    if not isinstance(data, dict):
+        return text
+    effective_names = safe_names or _SAFE_INLINE_CONFIG_NAMES
+    out = dict(data)
+    changed = False
+    for key, value in data.items():
+        if _is_pure_template_value(value):
+            continue
+        if str(key).lower() in effective_names:
+            continue
+        if value != "":
+            changed = True
+        out[key] = ""
+    return json.dumps(out) if changed else text
+
+
+def _redact_oauth_config_json(text: object) -> object:
+    return _redact_inline_json_secrets(text, safe_names=_SAFE_OAUTH_CONFIG_NAMES)
+
+
+def _redact_url_credentials(text: object) -> object:
+    """Strip credential material from an MCP endpoint URL, structurally.
+
+    Hosted providers put keys in query strings (``?api_key=...``),
+    userinfo (``https://user:pass@host``), and fragments — all opaque
+    carriers the column otherwise stores verbatim. Query *values* are
+    blanked while names and bare flags survive (``?login`` is real
+    endpoint config); userinfo and fragments are dropped outright since
+    MCP auth never rides in them. The endpoint itself — scheme, host,
+    port, path — always survives, and the update API can re-point a
+    repaired URL after import.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return text
+
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+
+    query = parts.query
+    if query:
+        segments = []
+        for segment in query.split("&"):
+            name, sep, _value = segment.partition("=")
+            segments.append(f"{name}=" if sep else segment)
+        query = "&".join(segments)
+
+    rebuilt = urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+    return rebuilt if rebuilt != text else text
+
+
+MERGE_STRIP_REPLACEMENTS: dict[str, dict[str, object]] = {
+    "providers": {"encrypted_key": None, "encrypted_credentials": None},
+    "channel_configs": {
+        "encrypted_bot_token": "",
+        "encrypted_app_token": None,
+        "webhook_secret": "",
+    },
+    # Legacy versions stored raw keys inline in the server row itself;
+    # values are redacted per-field so templates and non-secret config
+    # survive. Callables transform instead of replacing outright.
+    "mcp_servers": {
+        "headers": _redact_inline_json_secrets,
+        "env_template": _redact_inline_json_secrets,
+        "oauth_config": _redact_oauth_config_json,
+        "url": _redact_url_credentials,
+        # Stdio arguments are stored verbatim and rendered verbatim —
+        # unlike headers/env they have no template mechanism, so there is
+        # no provably-safe subset: an API key can sit in any position.
+        # Opaque args therefore never migrate; the operator re-enters
+        # them, which is often necessary anyway since they typically
+        # embed machine-specific paths.
+        "args": None,
+    },
+}
+
+
+def _strip_row_secrets(row: list, col_idx: dict, replacements: dict, stripped: list) -> None:
+    """Blank the secret columns of one imported row in place; count values
+    that actually held something so the operator warning is truthful.
+    Callable replacements transform the value and count only when the
+    redaction actually changed it."""
+    for column, replacement_value in replacements.items():
+        idx = col_idx.get(column)
+        if idx is None:
+            continue
+        if callable(replacement_value):
+            redacted = replacement_value(row[idx])
+            if redacted != row[idx]:
+                stripped.append(column)
+                row[idx] = redacted
+            continue
+        if row[idx]:
+            stripped.append(column)
+        row[idx] = replacement_value
+
+
 def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
     """Merge mode: copy rows from the imported DB into the existing one.
 
     - Database: INSERT OR IGNORE for each table (keeps existing rows, adds new)
-    - Secret key: NOT replaced (keep target's key)
+    - Secret key: NOT replaced (keep target's key) — and never needed,
+      since no credential material migrates
     - Agent home dirs: only add files that don't exist (MEMORY.md, etc.)
     - Workspaces: only add files that don't exist
-    - Credentials: copied as-is — will only decrypt if secret keys match
+    - Credentials: never migrated — stripped on the way in, uniformly,
+      whether the archive is modern (pre-stripped) or legacy
     """
     # Create a backup before merge
     create_backup(label="pre_merge")
@@ -329,6 +678,10 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
         # Attach the imported DB to the target DB and copy rows
         conn = sqlite3.connect(str(target_db_path))
         conn.execute("ATTACH DATABASE ? AS imported", (str(imported_db_path),))
+
+        # Credentials never migrate. Modern archives arrive pre-stripped;
+        # legacy ones are stripped here on the way in.
+        stripped_secrets: list[str] = []
 
         # Get actual tables in the imported DB
         imported_tables = {
@@ -356,33 +709,64 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
             ).fetchall()
             col_idx = {c: i for i, c in enumerate(cols)}
 
+            # A scrubbed URL is not a reliable identity: two servers on the
+            # same endpoint with different tenant query values collapse to
+            # the same stored URL. Exact source ids are identity, not
+            # heuristics — reserve ALL of them before any url/name fallback
+            # runs, so the result never depends on imported row order. A
+            # fallback then matches only when it resolves to exactly one
+            # unclaimed target row; anything else inserts a distinct server
+            # rather than guess and misattach tools.
+            claimed_server_ids: set[str] = set()
+            exact_id_matches: dict[str, str] = {}
             for row in imported_servers:
                 imp_id = row[col_idx["id"]]
+                hit = conn.execute("SELECT id FROM mcp_servers WHERE id = ?", (imp_id,)).fetchone()
+                if hit:
+                    exact_id_matches[imp_id] = hit[0]
+                    claimed_server_ids.add(hit[0])
+
+            for row in imported_servers:
+                imp_id = row[col_idx["id"]]
+                if imp_id in exact_id_matches:
+                    server_id_map[imp_id] = exact_id_matches[imp_id]
+                    skipped_rows += 1
+                    continue
+
                 url = row[col_idx["url"]] if "url" in col_idx else None
                 name = row[col_idx["name"]] if "name" in col_idx else None
                 command = row[col_idx["command"]] if "command" in col_idx else None
 
-                # Match by URL for HTTP servers, by name+command for stdio
                 if url:
-                    existing = conn.execute(
+                    matches = conn.execute(
                         "SELECT id FROM mcp_servers WHERE url = ?", (url,)
-                    ).fetchone()
+                    ).fetchall()
                 else:
-                    existing = conn.execute(  # noqa: S608
+                    matches = conn.execute(  # noqa: S608
                         "SELECT id FROM mcp_servers WHERE name = ? AND "
                         "(command = ? OR (command IS NULL AND ? IS NULL))",
                         (name, command, command),
-                    ).fetchone()
+                    ).fetchall()
+                unclaimed = [m for m in matches if m[0] not in claimed_server_ids]
 
-                if existing:
-                    server_id_map[imp_id] = existing[0]
+                if len(unclaimed) == 1:
+                    server_id_map[imp_id] = unclaimed[0][0]
+                    claimed_server_ids.add(unclaimed[0][0])
                     skipped_rows += 1
                 else:
+                    row_list = list(row)
+                    _strip_row_secrets(
+                        row_list,
+                        col_idx,
+                        MERGE_STRIP_REPLACEMENTS["mcp_servers"],
+                        stripped_secrets,
+                    )
                     conn.execute(
                         f"INSERT OR IGNORE INTO mcp_servers ({col_list}) VALUES ({placeholders})",
-                        row,
+                        row_list,
                     )
                     server_id_map[imp_id] = imp_id  # keeps same ID
+                    claimed_server_ids.add(imp_id)
                     imported_rows += 1
 
             after = conn.execute("SELECT COUNT(*) FROM mcp_servers").fetchone()[0]
@@ -445,27 +829,12 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
             col_idx = {c: i for i, c in enumerate(cols)}
 
             for row in imported_creds:
-                imp_server_id = row[col_idx["mcp_server_id"]]
-                cred_type = row[col_idx["credential_type"]]
-                target_server_id = server_id_map.get(imp_server_id, imp_server_id)
-
-                existing = conn.execute(  # noqa: S608
-                    "SELECT 1 FROM mcp_server_credentials "
-                    "WHERE mcp_server_id = ? AND credential_type = ?",
-                    (target_server_id, cred_type),
-                ).fetchone()
-                if existing:
-                    skipped_rows += 1
-                    continue
-
-                row_list = list(row)
-                row_list[col_idx["mcp_server_id"]] = target_server_id
-                conn.execute(  # noqa: S608
-                    f"INSERT OR IGNORE INTO mcp_server_credentials "
-                    f"({col_list}) VALUES ({placeholders})",
-                    row_list,
-                )
-                imported_rows += 1
+                # Credential rows are pure secret envelopes — never migrated.
+                # Not counted as skipped: nothing "already exists", the row
+                # is simply out of scope for migration by design.
+                if row[col_idx["encrypted_value"]]:
+                    stripped_secrets.append("mcp_server_credentials")
+                continue
 
             after = conn.execute("SELECT COUNT(*) FROM mcp_server_credentials").fetchone()[0]
             added = after - before
@@ -497,9 +866,16 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
                     skipped_rows += 1
                     continue
 
+                row_list = list(row)
+                _strip_row_secrets(
+                    row_list,
+                    col_idx,
+                    MERGE_STRIP_REPLACEMENTS["channel_configs"],
+                    stripped_secrets,
+                )
                 conn.execute(
                     f"INSERT OR IGNORE INTO channel_configs ({col_list}) VALUES ({placeholders})",
-                    row,
+                    row_list,
                 )
                 imported_rows += 1
 
@@ -532,9 +908,16 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
                     skipped_rows += 1
                     continue
 
+                row_list = list(row)
+                _strip_row_secrets(
+                    row_list,
+                    col_idx,
+                    MERGE_STRIP_REPLACEMENTS["providers"],
+                    stripped_secrets,
+                )
                 conn.execute(
                     f"INSERT OR IGNORE INTO providers ({col_list}) VALUES ({placeholders})",
-                    row,
+                    row_list,
                 )
                 imported_rows += 1
 
@@ -575,15 +958,21 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
             before = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
             try:
-                rows = conn.execute(f"SELECT {col_list} FROM imported.{table}").fetchall()
-                conn.executemany(
-                    f"INSERT OR IGNORE INTO {table} ({col_list}) VALUES ({placeholders})",
-                    rows,
-                )
+                # Bounded batches — messages/audit_records-scale tables
+                # materialized wholesale would recreate the exact memory
+                # spike the streaming upload was built to avoid.
+                source = conn.execute(f"SELECT {col_list} FROM imported.{table}")
+                seen = 0
+                while batch := source.fetchmany(1000):
+                    conn.executemany(
+                        f"INSERT OR IGNORE INTO {table} ({col_list}) VALUES ({placeholders})",
+                        batch,
+                    )
+                    seen += len(batch)
                 after = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
                 added = after - before
                 imported_rows += added
-                skipped_rows += len(rows) - added
+                skipped_rows += seen - added
                 if added > 0:
                     tables_merged.append(f"{table} (+{added})")
             except sqlite3.Error as e:
@@ -613,14 +1002,9 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
                 shutil.copyfileobj(src, dst)
             files_added += 1
 
-        # Check if secret keys match
-        key_match = True
-        if "secret.key" in names:
-            source_key = zf.read("secret.key")
-            target_key_path = Path(settings.secret_key_path)
-            if target_key_path.exists():
-                target_key = target_key_path.read_bytes()
-                key_match = source_key == target_key
+        # Keys are irrelevant to migration outcomes — credentials
+        # never travel, so nothing depends on them matching.
+        key_match = None
 
         log.info(
             "Merge import: %d rows added, %d rows skipped, %d files added",
@@ -630,10 +1014,16 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
         )
 
         warnings: list[str] = []
-        if not key_match:
+        # Warn whenever credential-bearing rows came across — whether legacy
+        # secrets were stripped on the way in, or the rows arrived already
+        # keyless (modern archives) and need re-entry regardless.
+        merged_cred_tables = any(
+            table.split(" ")[0] in {"providers", "channel_configs"} for table in tables_merged
+        )
+        if stripped_secrets or merged_cred_tables:
             warnings.append(
-                "Secret keys differ — imported encrypted credentials (provider keys, "
-                "channel tokens) won't decrypt. Re-enter them in the target instance."
+                "Credentials never migrate — re-enter provider keys and channel "
+                "tokens in this instance to reactivate them."
             )
 
         return {
@@ -730,7 +1120,12 @@ def preview_archive(content_buf: io.BytesIO) -> dict:
             # Entity-aware tables use natural keys (URL, tool_name, etc.),
             # not UUID primary keys. Match the actual merge logic.
             new_count = imported_count
-            if target_exists and imported_count > 0:
+            if table == "mcp_server_credentials":
+                # Merge never inserts credential rows — they are pure secret
+                # envelopes stripped on the way in. Report zero new honestly
+                # rather than promising rows the merge will drop.
+                new_count = 0
+            elif target_exists and imported_count > 0:
                 try:
                     if table == "mcp_servers":
                         # Match by URL (HTTP) or name+command (stdio)
@@ -752,16 +1147,6 @@ def preview_archive(content_buf: io.BytesIO) -> dict:
                             "  SELECT 1 FROM mcp_tools t "
                             "  WHERE t.mcp_server_id = i.mcp_server_id "
                             "    AND t.tool_name = i.tool_name"
-                            ")"
-                        ).fetchone()[0]
-                    elif table == "mcp_server_credentials":
-                        # Match by (mcp_server_id, credential_type)
-                        new_count = conn.execute(
-                            "SELECT COUNT(*) FROM imported.mcp_server_credentials i "
-                            "WHERE NOT EXISTS ("
-                            "  SELECT 1 FROM mcp_server_credentials t "
-                            "  WHERE t.mcp_server_id = i.mcp_server_id "
-                            "    AND t.credential_type = i.credential_type"
                             ")"
                         ).fetchone()[0]
                     elif table == "channel_configs":

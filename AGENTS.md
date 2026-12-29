@@ -306,6 +306,14 @@ Latest local v0.2.1 backend gate: 1,771 passed, 4 skipped. The four skipped case
 
 ## Gotchas
 
+- **Large file transfers never cross the IPC bridge as bytes.** A 100+ MB
+  archive as a JSON byte array is ~500 MB of serialization plus ~1 GB of
+  webview memory. Desktop shell: downloads stream backend → disk in Rust
+  (`download_to_file`, `.part`-then-rename, loopback-only); uploads stream
+  disk → backend (`upload_file`, multipart). `read_dropped_file`'s 25 MB
+  in-memory path is for small chat attachments only — backup import/export
+  and anything large must use the streaming commands. Browser shell keeps
+  blob/fetch paths.
 - **Never trust launch/port health without verifying WHICH binary serves it.**
   Packaged-app verification must `ps` the gateway process path. An old
   `/Applications` install or an orphaned dev gateway can hold the port and

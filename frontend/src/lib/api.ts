@@ -111,10 +111,10 @@ export interface PreviewBackend {
   pdfPage(page: number, source: PreviewSource): Promise<string>;
   /** Native editable PPTX rendered from the .deck.json spec — pinned to
    *  the exact previewed source hash. Absent → the surface can't export. */
-  exportDeckPptx?(source: PreviewSource, filename: string, sha256: string): Promise<void>;
+  exportDeckPptx?(source: PreviewSource, filename: string, sha256: string): Promise<boolean>;
   deckExportPlan?(source: PreviewSource, sha: string): Promise<{plan_hash: string; image_fallbacks: {slide: number; reason: string}[]; declared_motion?: boolean}>;
-  exportDeckWithFallback?(source: PreviewSource, filename: string, sha: string, planHash: string): Promise<void>;
-  exportDeckPdf?(source: PreviewSource, filename: string, sha: string): Promise<void>;
+  exportDeckWithFallback?(source: PreviewSource, filename: string, sha: string, planHash: string): Promise<boolean>;
+  exportDeckPdf?(source: PreviewSource, filename: string, sha: string): Promise<boolean>;
 }
 
 export class ApiError extends Error {
@@ -189,7 +189,19 @@ const baseReady =
           resolvedBase = url.replace(/\/$/, "");
           return resolvedBase;
         })
-        .catch(() => resolvedBase);
+        .catch(async () => {
+          // The shell command failing already means trouble, but the
+          // correct guess still depends on identity: the dev build binds
+          // its own gateway port (51918) so the two shells never compete.
+          try {
+            const { getIdentifier } = await import("@tauri-apps/api/app");
+            const port = (await getIdentifier()) === "com.caberos.dev" ? 51918 : 51718;
+            resolvedBase = `http://127.0.0.1:${port}`;
+          } catch {
+            /* keep the compile-time fallback */
+          }
+          return resolvedBase;
+        });
 
 const SESSION_TOKEN_KEY = "agentos_session_token";
 
@@ -232,19 +244,134 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   return resp.json() as Promise<T>;
 }
 
-async function downloadFile(path: string, filename: string): Promise<void> {
+export interface DownloadProgress {
+  written: number;
+  total: number | null;
+}
+
+/** Download a backend file. Returns false when the user cancelled the
+ * desktop save dialog — callers should stay quiet rather than toast
+ * success for a download that never happened. onProgress fires once per
+ * chunk in both shells; total is null when the server sends no length. */
+async function downloadFile(
+  path: string,
+  filename: string,
+  onProgress?: (p: DownloadProgress) => void,
+): Promise<boolean> {
   const base = await baseReady;
+  if (isDesktopShell) {
+    // WKWebView has no download manager — blob-anchor clicks silently
+    // no-op, and large archives don't belong in webview memory anyway.
+    // The native save dialog picks the destination; the shell streams
+    // bytes backend → disk itself. Cancelled dialog = no-op, not an error.
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const destination = await save({ defaultPath: filename });
+    if (!destination) return false;
+    let unlisten: (() => void) | undefined;
+    if (onProgress) {
+      const { listen } = await import("@tauri-apps/api/event");
+      unlisten = await listen<{ path: string; written: number; total: number | null }>(
+        "download-progress",
+        (event) => {
+          if (event.payload.path === destination) {
+            onProgress({ written: event.payload.written, total: event.payload.total });
+          }
+        },
+      );
+    }
+    try {
+      await invoke("download_to_file", {
+        url: `${base}${path}`,
+        path: destination,
+        token: getSessionToken(),
+      });
+    } finally {
+      unlisten?.();
+    }
+    return true;
+  }
+  // Chromium's File System Access API streams bytes straight to disk —
+  // the only bounded-memory download path a browser offers. The writable
+  // itself stages into a swap file, so a failed download never leaves a
+  // partial file behind. Firefox/Safari lack the API and keep the Blob
+  // fallback below.
+  const picker = (
+    window as unknown as {
+      showSaveFilePicker?: (opts: { suggestedName: string }) => Promise<{
+        createWritable: () => Promise<{
+          write: (chunk: Uint8Array) => Promise<void>;
+          close: () => Promise<void>;
+          abort: () => Promise<void>;
+        }>;
+      }>;
+    }
+  ).showSaveFilePicker;
+  if (picker) {
+    let handle;
+    try {
+      handle = await picker({ suggestedName: filename });
+    } catch (err) {
+      if ((err as Error).name === "AbortError") return false; // user cancelled
+      throw err;
+    }
+    const resp = await fetch(`${base}${path}`, {
+      credentials: "include",
+      headers: authHeaders(),
+    });
+    if (!resp.ok) throw await apiError(resp);
+    const total = Number(resp.headers.get("content-length")) || null;
+    const writable = await handle.createWritable();
+    try {
+      if (!resp.body) throw new Error("response has no body stream");
+      const reader = resp.body.getReader();
+      let written = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        await writable.write(value);
+        written += value.byteLength;
+        onProgress?.({ written, total });
+      }
+      await writable.close();
+    } catch (err) {
+      await writable.abort().catch(() => {});
+      throw err;
+    }
+    return true;
+  }
   const resp = await fetch(`${base}${path}`, {
     credentials: "include",
     headers: authHeaders(),
   });
   if (!resp.ok) throw await apiError(resp);
-  const url = URL.createObjectURL(await resp.blob());
+  const total = Number(resp.headers.get("content-length")) || null;
+  let blob: Blob;
+  if (onProgress && resp.body) {
+    // Stream with byte counting — resp.blob() is one silent black hole
+    // for minutes on large archives. Memory note: the chunks accumulate
+    // here because a Blob must be whole before the anchor click; this is
+    // the fallback path for browsers without the File System Access API.
+    const reader = resp.body.getReader();
+    const parts: BlobPart[] = [];
+    let written = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      written += value.byteLength;
+      onProgress({ written, total });
+    }
+    blob = new Blob(parts);
+  } else {
+    blob = await resp.blob();
+  }
+  const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
   a.click();
   URL.revokeObjectURL(url);
+  return true;
 }
 
 // Multipart upload → JSON. No Content-Type header: the browser must set the
@@ -458,6 +585,13 @@ export interface AgentActivityData {
 }
 
 export const api = {
+  downloadDataExport: (onProgress?: (p: DownloadProgress) => void) =>
+    downloadFile(
+      "/api/data/export",
+      `caberos-backup-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.zip`,
+      onProgress,
+    ),
+
   get baseURL() {
     return resolvedBase;
   },
@@ -1700,6 +1834,8 @@ export const api = {
       enabled?: boolean;
       tool_filter?: string[] | null;
       auth?: "none" | "api_key" | "oauth";
+      url?: string;
+      args?: string[];
     },
   ) =>
     request<{

@@ -269,7 +269,7 @@ function AddServerModal({
   const [name, setName] = useState("");
   const [transport, setTransport] = useState("stdio");
   const [command, setCommand] = useState("");
-  const [args, setArgs] = useState("");
+  const [args, setArgs] = useState<string[]>([]);
   const [url, setUrl] = useState("");
   const [envTemplate, setEnvTemplate] = useState("");
   const [jsonText, setJsonText] = useState("");
@@ -297,7 +297,7 @@ function AddServerModal({
       };
       if (transport === "stdio") {
         data.command = command;
-        if (args.trim()) data.args = args.split(/\s+/).filter(Boolean);
+        if (args.length > 0) data.args = args;
       } else {
         data.url = url;
       }
@@ -479,14 +479,35 @@ function AddServerModal({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block font-mono text-[11px] uppercase tracking-wider text-[var(--ink-3)]">Arguments (space-separated)</label>
-                  <input
-                    value={args}
-                    onChange={(e) => setArgs(e.target.value)}
-                    placeholder="e.g. --port 3000"
-                    className="w-full rounded-[5px] border px-3 py-2 font-mono text-[13px]"
-                    style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--ink)" }}
-                  />
+                  <label className="mb-1 block font-mono text-[11px] uppercase tracking-wider text-[var(--ink-3)]">Arguments</label>
+                  {args.map((arg, i) => (
+                    <div key={i} className="mb-1.5 flex items-center gap-2">
+                      <input
+                        value={arg}
+                        onChange={(e) =>
+                          setArgs((prev) => prev.map((a, j) => (j === i ? e.target.value : a)))
+                        }
+                        placeholder={`argument ${i + 1} — e.g. --port`}
+                        className="w-full rounded-[5px] border px-3 py-2 font-mono text-[13px]"
+                        style={{ borderColor: "var(--border)", background: "var(--surface)", color: "var(--ink)" }}
+                      />
+                      <button
+                        type="button"
+                        aria-label={`Remove argument ${i + 1}`}
+                        onClick={() => setArgs((prev) => prev.filter((_, j) => j !== i))}
+                        className="text-ink-faint transition-colors hover:text-danger"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setArgs((prev) => [...prev, ""])}
+                    className="text-[11px] text-ink-muted underline-offset-2 hover:text-ink hover:underline"
+                  >
+                    + Add argument
+                  </button>
                 </div>
               </>
             ) : (
@@ -685,7 +706,28 @@ function ServerDetail({
   const [showAll, setShowAll] = useState(false);
   const [oauthLoading, setOauthLoading] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [editingArgs, setEditingArgs] = useState(false);
+  const [argsDraft, setArgsDraft] = useState<string[]>([]);
+  const [savingArgs, setSavingArgs] = useState(false);
   const { toast } = useConfirm();
+
+  const saveArgs = async () => {
+    setSavingArgs(true);
+    try {
+      // One field per argument — joining to a string and re-splitting
+      // would destroy boundaries for values containing spaces, and
+      // trimming/filtering would alter arguments on a no-op save.
+      // Send the array verbatim; the Remove control deletes entries.
+      await api.updateMcpServer(server.id, { args: argsDraft });
+      setEditingArgs(false);
+      onChanged();
+      toast("Arguments updated.");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Could not update arguments.");
+    } finally {
+      setSavingArgs(false);
+    }
+  };
 
   useEffect(() => {
     let live = true;
@@ -852,6 +894,67 @@ function ServerDetail({
             {server.command}
             {server.args && server.args.length > 0 ? " " + server.args.join(" ") : ""}
           </p>
+        )}
+        {server.transport === "stdio" && (
+          editingArgs ? (
+            <div className="mt-2 space-y-1.5">
+              {argsDraft.map((arg, i) => (
+                <div key={i} className="flex items-center gap-2">
+                  <input
+                    value={arg}
+                    onChange={(e) =>
+                      setArgsDraft((prev) =>
+                        prev.map((a, j) => (j === i ? e.target.value : a)),
+                      )
+                    }
+                    placeholder={`argument ${i + 1}`}
+                    className="h-7 flex-1 rounded-md border border-line bg-surface px-2 font-mono text-[11px] text-ink outline-none focus:border-accent"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void saveArgs();
+                      if (e.key === "Escape") setEditingArgs(false);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    aria-label={`Remove argument ${i + 1}`}
+                    onClick={() =>
+                      setArgsDraft((prev) => prev.filter((_, j) => j !== i))
+                    }
+                    className="text-ink-faint transition-colors hover:text-danger"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+              <div className="flex items-center gap-2">
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onClick={() => setArgsDraft((prev) => [...prev, ""])}
+                >
+                  + Add argument
+                </Button>
+                <Button size="xs" onClick={saveArgs} disabled={savingArgs}>
+                  {savingArgs ? "Saving…" : "Save"}
+                </Button>
+                <Button size="xs" variant="ghost" onClick={() => setEditingArgs(false)}>
+                  Cancel
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                const initial = server.args && server.args.length > 0 ? [...server.args] : [];
+                setArgsDraft(initial);
+                setEditingArgs(true);
+              }}
+              className="mt-1 text-[11px] text-ink-muted underline-offset-2 hover:text-ink hover:underline"
+            >
+              {server.args && server.args.length > 0 ? "Edit arguments" : "Add arguments"}
+            </button>
+          )
         )}
         {server.url && (
           <p className="mt-1 truncate font-mono text-[11px] text-ink-faint" title={server.url}>

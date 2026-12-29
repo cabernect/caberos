@@ -14,7 +14,8 @@
     "desktop:build": "tauri build --bundles app; test -d src-tauri/target/release/bundle/macos/CaberOS.app || exit 1; bash ../scripts/sign-app.sh",
     "desktop:build:dmg": "npm run desktop:build && bash ../scripts/build-dmg.sh",
     "desktop:build:windows": "tauri build --bundles nsis",
-    "build:gateway": "node ../scripts/build-gateway.mjs"
+    "build:gateway": "node ../scripts/build-gateway.mjs",
+    "desktop:build:dev": "tauri build --bundles app --config src-tauri/tauri.dev.conf.json && test -d 'src-tauri/target/release/bundle/macos/CaberOS Dev.app' || exit 1; CABEROS_BUNDLE_IDENTIFIER=com.caberos.dev CABEROS_HELPER_BUNDLE_IDENTIFIER=com.caberos.dev-helper CABEROS_GATEWAY_BUNDLE_IDENTIFIER=com.caberos.dev-gateway bash ../scripts/sign-app.sh 'src-tauri/target/release/bundle/macos/CaberOS Dev.app'"
   },
   "dependencies": {
     "@base-ui/react": "^1.6.0",

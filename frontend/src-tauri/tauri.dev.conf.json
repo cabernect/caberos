@@ -1,0 +1,42 @@
+{
+  // Development-identity build: `npm run desktop:build:dev`.
+  // Exists so a packaged test build can live next to the installed release
+  // without colliding in TCC, the updater feed, or the dock.
+  "productName": "CaberOS Dev",
+  "identifier": "com.caberos.dev",
+  "bundle": {
+    // Dev builds never update — without this, tauri build tries to sign
+    // updater artifacts, fails on the missing private key, and exits
+    // nonzero even though the .app itself bundled fine.
+    "createUpdaterArtifacts": false
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "CaberOS Dev",
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "width": 1280,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true,
+        "fullscreen": false
+      }
+    ],
+    "security": {
+      // The dev gateway binds 51918, not 51718 — inheriting the release
+      // CSP wholesale would block every webview→gateway request and pin
+      // the shell on its startup screen. Overlay configs replace strings
+      // whole, so this is the full policy with the dev port substituted.
+      "csp": "default-src 'self'; connect-src 'self' http://tauri.localhost:51918 http://127.0.0.1:51918 http://localhost:51918 ws://localhost:5173 https://github.com https://api.github.com https://*.githubusercontent.com; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
+    }
+  },
+  "plugins": {
+    "updater": {
+      // A dev build must never "update" itself into a release binary.
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdGQ0ExQTZEMDQwMEI3MDQKUldRRXR3QUViUnJLZjVXU3M2dVF5VVhlVVVZNW9mYlJ3NEV1MHJxbVBpZ2hmdjI4WVkxRGl5UTkK",
+      "endpoints": ["https://dev-builds-do-not-update.invalid/"]
+    }
+  }
+}

@@ -18,6 +18,20 @@ use std::os::windows::process::CommandExt;
 use tauri::{AppHandle, Manager};
 
 pub const GATEWAY_PORT: u16 = 51718;
+/// The dev-identity build gets its own gateway port: separating app-data
+/// alone is not enough when both shells bind the same loopback port —
+/// whichever starts second would fail to boot its backend at all.
+pub const DEV_GATEWAY_PORT: u16 = 51918;
+pub const DEV_BUNDLE_IDENTIFIER: &str = "com.caberos.dev";
+
+pub fn gateway_port_for(identifier: &str) -> u16 {
+    if identifier == DEV_BUNDLE_IDENTIFIER {
+        DEV_GATEWAY_PORT
+    } else {
+        GATEWAY_PORT
+    }
+}
+
 const DEFAULT_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const DEFAULT_LOG_BACKUP_COUNT: usize = 3;
 
@@ -264,7 +278,7 @@ impl GatewayProcess {
             *error = None;
         }
 
-        let port = GATEWAY_PORT;
+        let port = gateway_port_for(&app.config().identifier);
 
         let data_dir = app
             .path()
@@ -527,11 +541,19 @@ fn gateway_executable(app: &AppHandle) -> Result<Option<PathBuf>, String> {
 mod tests {
     use std::{fs, time::SystemTime};
 
-    use super::{RotatingLog, GATEWAY_PORT};
+    use super::{gateway_port_for, RotatingLog, GATEWAY_PORT};
 
     #[test]
     fn uses_the_stable_oauth_callback_port() {
         assert_eq!(GATEWAY_PORT, 51718);
+    }
+
+    #[test]
+    fn dev_identity_binds_its_own_gateway_port() {
+        use super::{DEV_BUNDLE_IDENTIFIER, DEV_GATEWAY_PORT};
+        assert_eq!(gateway_port_for(DEV_BUNDLE_IDENTIFIER), DEV_GATEWAY_PORT);
+        assert_ne!(DEV_GATEWAY_PORT, GATEWAY_PORT);
+        assert_eq!(gateway_port_for("com.caberos.desktop"), GATEWAY_PORT);
     }
 
     #[cfg(unix)]

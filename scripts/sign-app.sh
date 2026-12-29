@@ -19,7 +19,9 @@
 set -euo pipefail
 
 APP="${1:-$(dirname "$0")/../frontend/src-tauri/target/release/bundle/macos/CaberOS.app}"
-IDENTIFIER="com.caberos.desktop"
+IDENTIFIER="${CABEROS_BUNDLE_IDENTIFIER:-com.caberos.desktop}"
+HELPER_IDENTIFIER="${CABEROS_HELPER_BUNDLE_IDENTIFIER:-com.caberos.desktop-helper}"
+GATEWAY_IDENTIFIER="${CABEROS_GATEWAY_BUNDLE_IDENTIFIER:-com.caberos.gateway}"
 IDENTITY="${CABEROS_SIGN_IDENTITY:-CaberOS Code Signing}"
 
 if [ ! -d "$APP" ]; then
@@ -45,8 +47,8 @@ sign_bin() {
 
 # Nested executables — inside-out. Resources live under Contents/Resources.
 RES="$APP/Contents/Resources"
-sign_bin "$RES/resources/helper/caberos-desktop-helper" com.caberos.desktop-helper
-sign_bin "$RES/resources/gateway/caberos-gateway/caberos-gateway" com.caberos.gateway
+sign_bin "$RES/resources/helper/caberos-desktop-helper" "$HELPER_IDENTIFIER"
+sign_bin "$RES/resources/gateway/caberos-gateway/caberos-gateway" "$GATEWAY_IDENTIFIER"
 
 # The bundle itself — its main binary is sealed by the bundle signature.
 if ! codesign --force "${SIGN_ARGS[@]}" --identifier "$IDENTIFIER" "$APP"; then
