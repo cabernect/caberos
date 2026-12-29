@@ -1361,24 +1361,29 @@ static SCREEN_RECORDING_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// macOS 27 removed self-service TCC prompts for Accessibility — the only
 /// path left is a manual add in System Settings, so the denial guidance
 /// must name that flow instead of claiming a request was shown.
-fn macos_major_version() -> isize {
-    static VERSION: OnceLock<isize> = OnceLock::new();
+fn macos_version() -> (isize, isize) {
+    static VERSION: OnceLock<(isize, isize)> = OnceLock::new();
     *VERSION.get_or_init(|| {
-        objc2_foundation::NSProcessInfo::processInfo()
-            .operatingSystemVersion()
-            .majorVersion
+        let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+        (v.majorVersion, v.minorVersion)
     })
 }
 
 /// macOS 27 removed self-service TCC prompts — `AXIsProcessTrustedWithOptions`
 /// returns without showing anything, so on 27+ the only honest guidance is a
-/// manual add in System Settings. Older releases keep the request-then-approve
-/// wording their prompt flow actually supports.
+/// manual add in System Settings. The pane was renamed again in 27.3, and
+/// older releases keep the request-then-approve wording their prompt flow
+/// actually supports.
 fn denial_guidance(pre_27_message: &'static str) -> &'static str {
-    if macos_major_version() >= 27 {
-        "macOS 27+ does not show permission prompts for this service — ask \
+    let (major, minor) = macos_version();
+    if major > 27 || (major == 27 && minor >= 3) {
+        "macOS 27.3+ does not show permission prompts for this service — ask \
          the user to add the responsible app manually in System Settings → \
-         Privacy & Security, then retry."
+         Privacy & Security → System & App Protection Override, then retry."
+    } else if major == 27 {
+        "macOS 27 does not show permission prompts for this service — ask \
+         the user to add the responsible app manually in System Settings → \
+         Privacy & Security → Device Control and Data Access, then retry."
     } else {
         pre_27_message
     }

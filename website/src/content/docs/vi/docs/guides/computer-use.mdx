@@ -35,9 +35,12 @@ vẫn trả `permission_denied` và không giữ input để thực thi muộn.
 
 **macOS 27 đã thay đổi luồng này:** ứng dụng không còn tự kích hoạt hộp
 thoại cấp quyền — `tccd` từ chối với "does not allow prompting" và không có
-gì hiện ra. Hãy thêm CaberOS thủ công: **System Settings → Privacy &
-Security → Device Control and Data Access** (trên các bản 27.x mới hơn
-tên là **System & App Protection Override**) → thêm CaberOS và bật quyền.
+gì hiện ra. Hãy thêm CaberOS thủ công. Trên **macOS 27.3+** vào **System
+Settings → Privacy & Security → System & App Protection Override**, thêm
+CaberOS bằng **+** (có thể nằm trong Recently Requested), rồi chọn **Choose
+Apps** để chỉ cho phép điều khiển các ứng dụng đích cụ thể hoặc **Override
+System Protections** để toàn quyền, và xác nhận các cảnh báo. Trên
+**macOS 27.0–27.2** pane này tên là **Device Control and Data Access**.
 Screen Recording nằm ở pane riêng và vẫn có thể tự hiện hộp thoại như cũ.
 
 Nếu macOS không hiện lại hộp thoại sau lần từ chối trước trên macOS 26 trở

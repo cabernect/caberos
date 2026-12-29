@@ -34,10 +34,13 @@ never prompt. Only you can grant access: pending approval still returns
 
 **macOS 27 changed this flow:** apps can no longer trigger the permission
 prompt — `tccd` refuses with "does not allow prompting" and nothing appears.
-Add CaberOS manually instead: **System Settings → Privacy & Security →
-Device Control and Data Access** (titled **System & App Protection
-Override** on newer 27.x releases) → add CaberOS and enable it. Screen
-Recording lives in its own pane and may still prompt normally.
+Add CaberOS manually instead. On **macOS 27.3+** go to **System Settings →
+Privacy & Security → System & App Protection Override**, add CaberOS with
+**+** (it may appear under Recently Requested), then choose **Choose Apps**
+to limit control to specific target apps or **Override System Protections**
+for full control, and confirm the warnings. On **macOS 27.0–27.2** the pane
+is titled **Device Control and Data Access**. Screen Recording lives in its
+own pane and may still prompt normally.
 
 If macOS suppresses a popup after a previous denial on macOS 26 or earlier,
 enable the permission in

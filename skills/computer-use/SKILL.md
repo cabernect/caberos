@@ -101,11 +101,15 @@ failure. Use the new refs from `observe_after` or a separate fresh read.
   access. On macOS 27 and later the app **cannot trigger the permission
   prompt itself** — `AXIsProcessTrustedWithOptions` returns without
   showing anything, so do not wait for a popup and do not retry in a
-  loop. Guide the operator to add CaberOS manually: System Settings →
-  Privacy & Security → **Device Control and Data Access** (called
-  **System & App Protection Override** on newer 27.x releases) → add
-  CaberOS and enable it. Screen Recording lives in its own pane and may
-  still prompt normally. On macOS 26 and earlier the helper requests
+  loop. Guide the operator to add CaberOS manually: on **macOS 27.3+**
+  System Settings → Privacy & Security → **System & App Protection
+  Override** → add CaberOS with **+** (it may appear under Recently
+  Requested), then choose **Choose Apps** to limit control to specific
+  target apps or **Override System Protections** for full control, and
+  confirm the warnings. On **macOS 27.0–27.2** the pane is **Device
+  Control and Data Access** instead. Screen Recording lives in its own
+  pane and may still prompt normally. On macOS 26 and earlier the helper
+  requests
   missing access automatically on first use — ask the operator to
   approve the app/process macOS actually identifies, then retry after
   approval. Do not assume an entry named "CaberOS" exists; if no
@@ -153,8 +157,8 @@ failure. Use the new refs from `observe_after` or a separate fresh read.
 2. macOS permissions for CaberOS — **Accessibility** and **Screen
    Recording**. On macOS 26 and earlier the system prompts on first
    use; on macOS 27+ no prompt appears and the operator must add
-   CaberOS manually under Privacy & Security → Device Control and Data
-   Access (System & App Protection Override on newer 27.x). Denial or a
+   CaberOS manually — under **System & App Protection Override** on
+   27.3+, **Device Control and Data Access** on 27.0–27.2. Denial or a
    missing grant produces `permission_denied` with setup guidance.
 3. Call `computer_apps(action="list")` to confirm the desktop is
    reachable before planning multi-step work.
