@@ -1814,3 +1814,47 @@ class TestMergePrefersExactIdOverAmbiguousUrl:
         by_server = {t[0]: t[1] for t in tools}
         assert by_server.get("srv-alpha") == "tool_alpha"
         assert by_server.get("srv-beta") == "tool_beta"
+
+
+class TestPreviewNeverPromisesCredentials:
+    """The preview must not report credential rows as incoming — merge
+    strips them by design, so promising +N would contradict the
+    credentials-never-migrate contract."""
+
+    def test_preview_reports_zero_new_credentials(self, tmp_path, monkeypatch):
+        from agentos.config import settings
+        from agentos.services import migration as migration_svc
+
+        def make_db(path: Path, prefix: str) -> None:
+            conn = sqlite3.connect(str(path))
+            conn.execute("CREATE TABLE operators (id TEXT PRIMARY KEY, username TEXT)")
+            conn.execute(
+                "CREATE TABLE mcp_server_credentials (id TEXT PRIMARY KEY,"
+                " mcp_server_id TEXT, credential_type TEXT, encrypted_value TEXT)"
+            )
+            for i, ctype in enumerate(("api_key", "token")):
+                conn.execute(
+                    "INSERT INTO mcp_server_credentials VALUES (?, ?, ?, ?)",
+                    (f"{prefix}-{i}", f"srv-{prefix}", ctype, "enc"),
+                )
+            conn.commit()
+            conn.close()
+
+        tgt_dir = tmp_path / "tgt"
+        tgt_dir.mkdir()
+        tgt_db = tgt_dir / "agentos.db"
+        make_db(tgt_db, "tgt")
+        src_db = tmp_path / "src.db"
+        make_db(src_db, "src")
+
+        monkeypatch.setattr(settings, "db_path", tgt_db)
+        monkeypatch.setattr(settings, "secret_key_path", tgt_dir / "secret.key")
+        monkeypatch.setattr(settings, "agent_home_root", tgt_dir / "agents")
+        monkeypatch.setattr(settings, "workspace_root", tgt_dir / "workspaces")
+
+        archive = _make_zip(db_bytes=src_db.read_bytes())
+        preview = migration_svc.preview_archive(io.BytesIO(archive))
+
+        cred = next(t for t in preview["tables"] if t["table"] == "mcp_server_credentials")
+        assert cred["imported_count"] == 2
+        assert cred["new_in_merge"] == 0

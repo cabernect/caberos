@@ -1120,7 +1120,12 @@ def preview_archive(content_buf: io.BytesIO) -> dict:
             # Entity-aware tables use natural keys (URL, tool_name, etc.),
             # not UUID primary keys. Match the actual merge logic.
             new_count = imported_count
-            if target_exists and imported_count > 0:
+            if table == "mcp_server_credentials":
+                # Merge never inserts credential rows — they are pure secret
+                # envelopes stripped on the way in. Report zero new honestly
+                # rather than promising rows the merge will drop.
+                new_count = 0
+            elif target_exists and imported_count > 0:
                 try:
                     if table == "mcp_servers":
                         # Match by URL (HTTP) or name+command (stdio)
@@ -1142,16 +1147,6 @@ def preview_archive(content_buf: io.BytesIO) -> dict:
                             "  SELECT 1 FROM mcp_tools t "
                             "  WHERE t.mcp_server_id = i.mcp_server_id "
                             "    AND t.tool_name = i.tool_name"
-                            ")"
-                        ).fetchone()[0]
-                    elif table == "mcp_server_credentials":
-                        # Match by (mcp_server_id, credential_type)
-                        new_count = conn.execute(
-                            "SELECT COUNT(*) FROM imported.mcp_server_credentials i "
-                            "WHERE NOT EXISTS ("
-                            "  SELECT 1 FROM mcp_server_credentials t "
-                            "  WHERE t.mcp_server_id = i.mcp_server_id "
-                            "    AND t.credential_type = i.credential_type"
                             ")"
                         ).fetchone()[0]
                     elif table == "channel_configs":
