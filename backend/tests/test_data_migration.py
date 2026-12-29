@@ -1792,3 +1792,25 @@ class TestMergePrefersExactIdOverAmbiguousUrl:
         by_server = {t[0]: t[1] for t in tools}
         assert by_server.get("srv-alpha") == "tool_alpha"
         assert by_server.get("srv-beta") == "tool_beta"
+
+    def test_url_fallback_cannot_steal_a_reserved_id_match(self, tmp_path, monkeypatch):
+        # Only Beta exists in the target; Alpha is processed first and its
+        # scrubbed url matches Beta's row. Beta's exact id must be reserved
+        # before any fallback runs, so Alpha inserts distinct instead.
+        target_db = self._fixture(tmp_path, monkeypatch, [("srv-beta", "beta")])
+        archive = _make_zip(db_bytes=(tmp_path / "source.db").read_bytes())
+        zf = zipfile.ZipFile(io.BytesIO(archive))
+
+        from agentos.services import migration as migration_svc
+
+        result = migration_svc.do_merge(zf, zf.namelist())
+        assert result["status"] == "ok"
+
+        conn = sqlite3.connect(str(target_db))
+        tools = conn.execute(
+            "SELECT mcp_server_id, tool_name FROM mcp_tools ORDER BY tool_name"
+        ).fetchall()
+        conn.close()
+        by_server = {t[0]: t[1] for t in tools}
+        assert by_server.get("srv-alpha") == "tool_alpha"
+        assert by_server.get("srv-beta") == "tool_beta"

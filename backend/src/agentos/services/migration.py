@@ -711,40 +711,47 @@ def do_merge(zf: zipfile.ZipFile, names: list[str]) -> dict:
 
             # A scrubbed URL is not a reliable identity: two servers on the
             # same endpoint with different tenant query values collapse to
-            # the same stored URL. Match order: (1) exact source id — merge
-            # keeps source ids, so a re-merge finds its own rows; (2) url
-            # (http) or name+command (stdio) only when it resolves to
-            # exactly one unclaimed target row — an ambiguous match must
-            # insert a distinct server rather than guess and misattach tools.
+            # the same stored URL. Exact source ids are identity, not
+            # heuristics — reserve ALL of them before any url/name fallback
+            # runs, so the result never depends on imported row order. A
+            # fallback then matches only when it resolves to exactly one
+            # unclaimed target row; anything else inserts a distinct server
+            # rather than guess and misattach tools.
             claimed_server_ids: set[str] = set()
+            exact_id_matches: dict[str, str] = {}
+            for row in imported_servers:
+                imp_id = row[col_idx["id"]]
+                hit = conn.execute("SELECT id FROM mcp_servers WHERE id = ?", (imp_id,)).fetchone()
+                if hit:
+                    exact_id_matches[imp_id] = hit[0]
+                    claimed_server_ids.add(hit[0])
 
             for row in imported_servers:
                 imp_id = row[col_idx["id"]]
+                if imp_id in exact_id_matches:
+                    server_id_map[imp_id] = exact_id_matches[imp_id]
+                    skipped_rows += 1
+                    continue
+
                 url = row[col_idx["url"]] if "url" in col_idx else None
                 name = row[col_idx["name"]] if "name" in col_idx else None
                 command = row[col_idx["command"]] if "command" in col_idx else None
 
-                existing: tuple | None = conn.execute(
-                    "SELECT id FROM mcp_servers WHERE id = ?", (imp_id,)
-                ).fetchone()
-                if existing is None:
-                    if url:
-                        matches = conn.execute(
-                            "SELECT id FROM mcp_servers WHERE url = ?", (url,)
-                        ).fetchall()
-                    else:
-                        matches = conn.execute(  # noqa: S608
-                            "SELECT id FROM mcp_servers WHERE name = ? AND "
-                            "(command = ? OR (command IS NULL AND ? IS NULL))",
-                            (name, command, command),
-                        ).fetchall()
-                    unclaimed = [m for m in matches if m[0] not in claimed_server_ids]
-                    if len(unclaimed) == 1:
-                        existing = unclaimed[0]
+                if url:
+                    matches = conn.execute(
+                        "SELECT id FROM mcp_servers WHERE url = ?", (url,)
+                    ).fetchall()
+                else:
+                    matches = conn.execute(  # noqa: S608
+                        "SELECT id FROM mcp_servers WHERE name = ? AND "
+                        "(command = ? OR (command IS NULL AND ? IS NULL))",
+                        (name, command, command),
+                    ).fetchall()
+                unclaimed = [m for m in matches if m[0] not in claimed_server_ids]
 
-                if existing:
-                    server_id_map[imp_id] = existing[0]
-                    claimed_server_ids.add(existing[0])
+                if len(unclaimed) == 1:
+                    server_id_map[imp_id] = unclaimed[0][0]
+                    claimed_server_ids.add(unclaimed[0][0])
                     skipped_rows += 1
                 else:
                     row_list = list(row)
