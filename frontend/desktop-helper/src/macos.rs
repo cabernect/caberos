@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use accessibility::ui_element::AXUIElement;
@@ -1358,6 +1358,32 @@ fn permissions() -> Result<Value> {
 static ACCESSIBILITY_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SCREEN_RECORDING_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+/// macOS 27 removed self-service TCC prompts for Accessibility — the only
+/// path left is a manual add in System Settings, so the denial guidance
+/// must name that flow instead of claiming a request was shown.
+fn macos_major_version() -> isize {
+    static VERSION: OnceLock<isize> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        objc2_foundation::NSProcessInfo::processInfo()
+            .operatingSystemVersion()
+            .majorVersion
+    })
+}
+
+/// macOS 27 removed self-service TCC prompts — `AXIsProcessTrustedWithOptions`
+/// returns without showing anything, so on 27+ the only honest guidance is a
+/// manual add in System Settings. Older releases keep the request-then-approve
+/// wording their prompt flow actually supports.
+fn denial_guidance(pre_27_message: &'static str) -> &'static str {
+    if macos_major_version() >= 27 {
+        "macOS 27+ does not show permission prompts for this service — ask \
+         the user to add the responsible app manually in System Settings → \
+         Privacy & Security, then retry."
+    } else {
+        pre_27_message
+    }
+}
+
 // Prompt on first use, not status reads. Never queue input behind human consent:
 // a denied/pending grant returns to the caller, which must explicitly retry.
 fn permission_granted(
@@ -1388,9 +1414,11 @@ fn require_accessibility() -> Result<()> {
     } else {
         Err(err(
             ERR_PERMISSION,
-            "Accessibility access was requested from macOS but is not granted yet. \
-             Ask the user to approve the responsible app/process, then retry. \
-             If no popup appears, use System Settings → Privacy & Security → Accessibility.",
+            denial_guidance(
+                "Accessibility access was requested from macOS but is not granted yet. \
+                 Ask the user to approve the responsible app/process, then retry. \
+                 If no popup appears, use System Settings → Privacy & Security → Accessibility.",
+            ),
         ))
     }
 }
@@ -1408,9 +1436,11 @@ fn require_screen_recording() -> Result<()> {
     } else {
         Err(err(
             ERR_PERMISSION,
-            "Screen Recording access was requested from macOS but is not granted yet. \
-             Ask the user to approve the responsible app/process, then retry. \
-             If no popup appears, use System Settings → Privacy & Security → Screen Recording.",
+            denial_guidance(
+                "Screen Recording access was requested from macOS but is not granted yet. \
+                 Ask the user to approve the responsible app/process, then retry. \
+                 If no popup appears, use System Settings → Privacy & Security → Screen Recording.",
+            ),
         ))
     }
 }

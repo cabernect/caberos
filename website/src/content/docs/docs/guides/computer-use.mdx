@@ -26,13 +26,21 @@ target validation. macOS Accessibility and Screen Recording permissions
 must be granted to the responsible development process/app.
 
 The first tool call needing missing Accessibility or Screen Recording access
-automatically requests it from macOS. Approve the responsible app/process
-shown by macOS, then retry the tool/task. Permission requests are limited to
-once per permission per helper session; status checks never prompt. Only you
-can grant access: pending approval still returns `permission_denied`, and no
-input is held to execute later.
+automatically requests it from macOS on macOS 26 and earlier. Approve the
+responsible app/process shown by macOS, then retry the tool/task. Permission
+requests are limited to once per permission per helper session; status checks
+never prompt. Only you can grant access: pending approval still returns
+`permission_denied`, and no input is held to execute later.
 
-If macOS suppresses a popup after a previous denial, enable the permission in
+**macOS 27 changed this flow:** apps can no longer trigger the permission
+prompt — `tccd` refuses with "does not allow prompting" and nothing appears.
+Add CaberOS manually instead: **System Settings → Privacy & Security →
+Device Control and Data Access** (titled **System & App Protection
+Override** on newer 27.x releases) → add CaberOS and enable it. Screen
+Recording lives in its own pane and may still prompt normally.
+
+If macOS suppresses a popup after a previous denial on macOS 26 or earlier,
+enable the permission in
 **System Settings → Privacy & Security → Accessibility / Screen Recording**.
 Quit and reopen the responsible app/backend if macOS requires it. A
 terminal-launched permission check does not prove an app-launched helper has

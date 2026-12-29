@@ -24,3 +24,4 @@ core-foundation = "0.10.1"
 core-graphics = { version = "0.25.0", features = ["highsierra"] }
 foreign-types = "0.5"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSRunningApplication", "NSWorkspace"] }
+objc2-foundation = "0.3"

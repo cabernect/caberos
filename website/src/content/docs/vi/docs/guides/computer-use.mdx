@@ -27,13 +27,21 @@ Cần cấp Accessibility và Screen Recording cho tiến trình/ứng dụng de
 mà macOS xác định là chịu trách nhiệm.
 
 Lần gọi công cụ đầu tiên cần Accessibility hoặc Screen Recording còn thiếu
-sẽ tự yêu cầu macOS cấp quyền. Hãy duyệt ứng dụng/tiến trình macOS hiển thị,
-rồi thử lại công cụ/tác vụ. Mỗi loại quyền chỉ được yêu cầu một lần trong
-mỗi phiên helper; kiểm tra trạng thái không hiện hộp thoại. Chỉ bạn mới có
-thể cấp quyền: trong lúc chờ duyệt, công cụ vẫn trả `permission_denied` và
-không giữ input để thực thi muộn.
+sẽ tự yêu cầu macOS cấp quyền trên macOS 26 trở xuống. Hãy duyệt ứng
+dụng/tiến trình macOS hiển thị, rồi thử lại công cụ/tác vụ. Mỗi loại quyền
+chỉ được yêu cầu một lần trong mỗi phiên helper; kiểm tra trạng thái không
+hiện hộp thoại. Chỉ bạn mới có thể cấp quyền: trong lúc chờ duyệt, công cụ
+vẫn trả `permission_denied` và không giữ input để thực thi muộn.
 
-Nếu macOS không hiện lại hộp thoại sau lần từ chối trước, cấp quyền tại
+**macOS 27 đã thay đổi luồng này:** ứng dụng không còn tự kích hoạt hộp
+thoại cấp quyền — `tccd` từ chối với "does not allow prompting" và không có
+gì hiện ra. Hãy thêm CaberOS thủ công: **System Settings → Privacy &
+Security → Device Control and Data Access** (trên các bản 27.x mới hơn
+tên là **System & App Protection Override**) → thêm CaberOS và bật quyền.
+Screen Recording nằm ở pane riêng và vẫn có thể tự hiện hộp thoại như cũ.
+
+Nếu macOS không hiện lại hộp thoại sau lần từ chối trước trên macOS 26 trở
+xuống, cấp quyền tại
 **System Settings → Privacy & Security → Accessibility / Screen Recording**.
 Thoát và mở lại ứng dụng/backend chịu trách nhiệm nếu macOS yêu cầu.
 Kiểm tra từ terminal không chứng minh helper do ứng dụng mở đã có quyền;

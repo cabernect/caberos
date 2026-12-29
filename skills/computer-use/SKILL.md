@@ -97,12 +97,19 @@ failure. Use the new refs from `observe_after` or a separate fresh read.
   `computer_observe` again and use the fresh refs.
 - **Ambiguous target:** re-observe with a narrower `app`/`window_id` or
   larger `max_depth`; do not act on a guess.
-- **`permission_denied`:** the native helper requests missing macOS access
-  automatically on first use. Ask the operator to approve the app/process
-  macOS actually identifies, then retry after approval. Do not assume an
-  entry named "CaberOS" exists. If macOS suppresses the popup, Privacy &
-  Security is a fallback only when the corresponding entry is available.
-  If no matching entry or settings pane exists, report setup as incomplete
+- **`permission_denied`:** macOS denied or has not granted the required
+  access. On macOS 27 and later the app **cannot trigger the permission
+  prompt itself** — `AXIsProcessTrustedWithOptions` returns without
+  showing anything, so do not wait for a popup and do not retry in a
+  loop. Guide the operator to add CaberOS manually: System Settings →
+  Privacy & Security → **Device Control and Data Access** (called
+  **System & App Protection Override** on newer 27.x releases) → add
+  CaberOS and enable it. Screen Recording lives in its own pane and may
+  still prompt normally. On macOS 26 and earlier the helper requests
+  missing access automatically on first use — ask the operator to
+  approve the app/process macOS actually identifies, then retry after
+  approval. Do not assume an entry named "CaberOS" exists; if no
+  matching entry or settings pane exists, report setup as incomplete
   instead of telling the operator to toggle a nonexistent item. Do not
   repeatedly retry or bypass OS consent with another input tool.
 - **`ownership_conflict`:** another run holds the desktop — wait or ask
@@ -143,8 +150,11 @@ failure. Use the new refs from `observe_after` or a separate fresh read.
 
 1. Operator grants the agent the computer-use capabilities in agent
    settings — the grant is explicit and per-agent.
-2. macOS will prompt for **Accessibility** and **Screen Recording**
-   permissions for CaberOS — the operator approves them in System
-   Settings. Denial produces `permission_denied` with setup guidance.
+2. macOS permissions for CaberOS — **Accessibility** and **Screen
+   Recording**. On macOS 26 and earlier the system prompts on first
+   use; on macOS 27+ no prompt appears and the operator must add
+   CaberOS manually under Privacy & Security → Device Control and Data
+   Access (System & App Protection Override on newer 27.x). Denial or a
+   missing grant produces `permission_denied` with setup guidance.
 3. Call `computer_apps(action="list")` to confirm the desktop is
    reachable before planning multi-step work.
