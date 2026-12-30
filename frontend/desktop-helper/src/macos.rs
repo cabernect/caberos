@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use accessibility::ui_element::AXUIElement;
@@ -1358,6 +1358,28 @@ fn permissions() -> Result<Value> {
 static ACCESSIBILITY_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SCREEN_RECORDING_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+fn accessibility_denial_guidance() -> &'static str {
+    static VERSION: OnceLock<(isize, isize)> = OnceLock::new();
+    let version = *VERSION.get_or_init(|| {
+        let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+        (v.majorVersion, v.minorVersion)
+    });
+
+    if version >= (27, 3) {
+        "Accessibility access is not granted. On macOS 27.3+, a request can appear \
+         in System Settings without a popup. Go to System Settings → Privacy & Security → \
+         System & App Protection Override, click +, and pick CaberOS (or CaberOS Dev) \
+         under Recently Requested, or use Choose App if it is not listed. \
+         Use Choose Apps to grant access only to the target app, then retry."
+    } else if version >= (27, 0) {
+        "Accessibility access is not granted. Approve the responsible app/process in \
+         System Settings → Privacy & Security → Device Control and Data Access, then retry."
+    } else {
+        "Accessibility access is not granted. Approve the responsible app/process in \
+         System Settings → Privacy & Security → Accessibility, then retry."
+    }
+}
+
 // Prompt on first use, not status reads. Never queue input behind human consent:
 // a denied/pending grant returns to the caller, which must explicitly retry.
 fn permission_granted(
@@ -1386,12 +1408,7 @@ fn require_accessibility() -> Result<()> {
     ) {
         Ok(())
     } else {
-        Err(err(
-            ERR_PERMISSION,
-            "Accessibility access was requested from macOS but is not granted yet. \
-             Ask the user to approve the responsible app/process, then retry. \
-             If no popup appears, use System Settings → Privacy & Security → Accessibility.",
-        ))
+        Err(err(ERR_PERMISSION, accessibility_denial_guidance()))
     }
 }
 
@@ -1408,9 +1425,8 @@ fn require_screen_recording() -> Result<()> {
     } else {
         Err(err(
             ERR_PERMISSION,
-            "Screen Recording access was requested from macOS but is not granted yet. \
-             Ask the user to approve the responsible app/process, then retry. \
-             If no popup appears, use System Settings → Privacy & Security → Screen Recording.",
+            "Screen Recording access is not granted. Approve the responsible app/process in \
+             System Settings → Privacy & Security → Screen Recording, then retry.",
         ))
     }
 }

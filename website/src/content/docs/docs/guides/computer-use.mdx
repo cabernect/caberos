@@ -25,15 +25,23 @@ crate, then restart the backend.
 target validation. macOS Accessibility and Screen Recording permissions
 must be granted to the responsible development process/app.
 
-The first tool call needing missing Accessibility or Screen Recording access
-automatically requests it from macOS. Approve the responsible app/process
-shown by macOS, then retry the tool/task. Permission requests are limited to
-once per permission per helper session; status checks never prompt. Only you
-can grant access: pending approval still returns `permission_denied`, and no
-input is held to execute later.
+The first tool call that needs missing Accessibility or Screen Recording
+access requests it from macOS. Requests are limited to once per permission
+per helper session; status checks never prompt. Only you can grant access:
+pending approval still returns `permission_denied`, and no input is held
+to execute later.
 
-If macOS suppresses a popup after a previous denial, enable the permission in
-**System Settings → Privacy & Security → Accessibility / Screen Recording**.
+**macOS 27.3 and later:** An Accessibility request can appear in Settings
+without a popup. Open **System Settings → Privacy & Security → System &
+App Protection Override**, click **+**, and select **CaberOS** (or
+**CaberOS Dev**) under **Recently Requested**. If it isn't listed, use
+**Choose App** to find it. Then use **Choose Apps** to limit access to the
+apps you want CaberOS to control.
+
+On **macOS 27.0–27.2**, the app-control pane is **Device Control and Data
+Access**. On **macOS 26 and earlier**, it is **Accessibility**. Screen
+Recording is a separate permission in its own pane. After granting access
+to the app or process macOS identifies, retry the tool.
 Quit and reopen the responsible app/backend if macOS requires it. A
 terminal-launched permission check does not prove an app-launched helper has
 access; macOS may attribute dev and packaged processes differently.

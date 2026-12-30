@@ -26,15 +26,24 @@ protocol 2; binary cũ sẽ bị từ chối để tránh mất kiểm tra đíc
 Cần cấp Accessibility và Screen Recording cho tiến trình/ứng dụng dev
 mà macOS xác định là chịu trách nhiệm.
 
-Lần gọi công cụ đầu tiên cần Accessibility hoặc Screen Recording còn thiếu
-sẽ tự yêu cầu macOS cấp quyền. Hãy duyệt ứng dụng/tiến trình macOS hiển thị,
-rồi thử lại công cụ/tác vụ. Mỗi loại quyền chỉ được yêu cầu một lần trong
-mỗi phiên helper; kiểm tra trạng thái không hiện hộp thoại. Chỉ bạn mới có
-thể cấp quyền: trong lúc chờ duyệt, công cụ vẫn trả `permission_denied` và
-không giữ input để thực thi muộn.
+Lần gọi công cụ đầu tiên cần quyền Accessibility hoặc Screen Recording
+sẽ gửi yêu cầu đến macOS nếu chưa có quyền. Mỗi loại quyền chỉ được yêu
+cầu một lần trong mỗi phiên helper; việc kiểm tra trạng thái không hiện
+hộp thoại. Chỉ bạn mới có thể cấp quyền: trong lúc chờ duyệt, công cụ vẫn
+trả `permission_denied` và không giữ thao tác để thực hiện sau.
 
-Nếu macOS không hiện lại hộp thoại sau lần từ chối trước, cấp quyền tại
-**System Settings → Privacy & Security → Accessibility / Screen Recording**.
+**macOS 27.3 trở lên:** Yêu cầu Accessibility có thể xuất hiện trong
+Cài đặt mà không có hộp thoại. Vào **System Settings → Privacy & Security
+→ System & App Protection Override**, bấm **+**, rồi chọn **CaberOS**
+(hoặc **CaberOS Dev**) trong **Recently Requested**. Nếu không thấy ứng
+dụng, dùng **Choose App** để tìm. Sau đó dùng **Choose Apps** để chỉ cấp
+quyền điều khiển những ứng dụng bạn muốn CaberOS thao tác.
+
+Trên **macOS 27.0–27.2**, mục cấp quyền điều khiển ứng dụng tên là
+**Device Control and Data Access**. Trên **macOS 26 trở xuống**, mục này
+tên là **Accessibility**. Screen Recording là quyền riêng và có mục cài
+đặt riêng. Hãy thử lại công cụ sau khi cấp quyền cho ứng dụng hoặc tiến
+trình mà macOS xác định.
 Thoát và mở lại ứng dụng/backend chịu trách nhiệm nếu macOS yêu cầu.
 Kiểm tra từ terminal không chứng minh helper do ứng dụng mở đã có quyền;
 macOS có thể quy trách nhiệm khác nhau cho bản dev và bản đóng gói.
