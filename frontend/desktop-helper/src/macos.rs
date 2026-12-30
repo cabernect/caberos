@@ -1358,34 +1358,25 @@ fn permissions() -> Result<Value> {
 static ACCESSIBILITY_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SCREEN_RECORDING_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-/// macOS 27 removed self-service TCC prompts for Accessibility — the only
-/// path left is a manual add in System Settings, so the denial guidance
-/// must name that flow instead of claiming a request was shown.
-fn macos_version() -> (isize, isize) {
+fn accessibility_denial_guidance() -> &'static str {
     static VERSION: OnceLock<(isize, isize)> = OnceLock::new();
-    *VERSION.get_or_init(|| {
+    let version = *VERSION.get_or_init(|| {
         let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
         (v.majorVersion, v.minorVersion)
-    })
-}
+    });
 
-/// macOS 27 removed self-service TCC prompts — `AXIsProcessTrustedWithOptions`
-/// returns without showing anything, so on 27+ the only honest guidance is a
-/// manual add in System Settings. The pane was renamed again in 27.3, and
-/// older releases keep the request-then-approve wording their prompt flow
-/// actually supports.
-fn denial_guidance(pre_27_message: &'static str) -> &'static str {
-    let (major, minor) = macos_version();
-    if major > 27 || (major == 27 && minor >= 3) {
-        "macOS 27.3+ does not show permission prompts for this service — ask \
-         the user to add the responsible app manually in System Settings → \
-         Privacy & Security → System & App Protection Override, then retry."
-    } else if major == 27 {
-        "macOS 27 does not show permission prompts for this service — ask \
-         the user to add the responsible app manually in System Settings → \
-         Privacy & Security → Device Control and Data Access, then retry."
+    if version >= (27, 3) {
+        "Accessibility access is not granted. On macOS 27.3+, a request can appear \
+         in System Settings without a popup. Go to System Settings → Privacy & Security → \
+         System & App Protection Override, click +, and pick CaberOS (or CaberOS Dev) \
+         under Recently Requested, or use Choose App if it is not listed. \
+         Use Choose Apps to grant access only to the target app, then retry."
+    } else if version >= (27, 0) {
+        "Accessibility access is not granted. Approve the responsible app/process in \
+         System Settings → Privacy & Security → Device Control and Data Access, then retry."
     } else {
-        pre_27_message
+        "Accessibility access is not granted. Approve the responsible app/process in \
+         System Settings → Privacy & Security → Accessibility, then retry."
     }
 }
 
@@ -1417,14 +1408,7 @@ fn require_accessibility() -> Result<()> {
     ) {
         Ok(())
     } else {
-        Err(err(
-            ERR_PERMISSION,
-            denial_guidance(
-                "Accessibility access was requested from macOS but is not granted yet. \
-                 Ask the user to approve the responsible app/process, then retry. \
-                 If no popup appears, use System Settings → Privacy & Security → Accessibility.",
-            ),
-        ))
+        Err(err(ERR_PERMISSION, accessibility_denial_guidance()))
     }
 }
 
@@ -1441,11 +1425,8 @@ fn require_screen_recording() -> Result<()> {
     } else {
         Err(err(
             ERR_PERMISSION,
-            denial_guidance(
-                "Screen Recording access was requested from macOS but is not granted yet. \
-                 Ask the user to approve the responsible app/process, then retry. \
-                 If no popup appears, use System Settings → Privacy & Security → Screen Recording.",
-            ),
+            "Screen Recording access is not granted. Approve the responsible app/process in \
+             System Settings → Privacy & Security → Screen Recording, then retry.",
         ))
     }
 }
