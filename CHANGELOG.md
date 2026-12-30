@@ -11,6 +11,44 @@ versions.
 
 ## [Unreleased] — 0.2.10 in progress
 
+### Added
+
+- Reviewed agent creation: the AgentBuilder can discover configured models,
+  capabilities and skills, produce a normalized proposal, and create an agent
+  only after explicit operator approval of that exact configuration.
+- Discord Gateway ingress for normal human messages, native threads,
+  attachments and file replies, with durable admission, replay-safe recovery
+  and live status reporting. Legacy Discord webhook/polling configurations
+  remain visible as unsupported migration states.
+- Slack Socket Mode ingress for mentions, thread replies, DMs and files, with
+  durable ACK/admission ordering, thread isolation and receipts for external
+  uploads.
+- Accessibility-first computer use on macOS: mediated `computer_apps`,
+  `computer_observe`, `computer_act` and `computer_release` tools, run-bound
+  ownership, a visible control indicator, protected consent surfaces and a
+  governed computer-use skill. Screenshots remain transient and are sent to
+  the configured model only when vision is supported.
+- Workspace files and folders can be dragged from the Workspace panel into
+  chat as validated path references.
+- Safer, streaming CaberOS data migration: exports and imports no longer
+  buffer large archives in memory, migration archives strip credential
+  material, and stdio MCP arguments are not carried across instances.
+- Dependency security updates for pypdf, Vite, postcss-selector-parser,
+  parse5 and the related HTML parser packages.
+
+### Changed
+
+- Run-budget accounting now uses the model-call ledger for settled spend,
+  including media, compaction and lifecycle-attributed calls. Shared in-flight
+  reservations prevent parallel billable work from passing the same remaining
+  budget; unknown-price calls are disclosed rather than treated as free.
+- Session-close learning persists bounded retry state, reports failure and
+  next eligible retry in session details, and allows an explicit operator
+  retry without starving other sessions.
+- Settings deep links resynchronize while mounted, failed update checks have
+  an explicit retry path, and update prompts expose accessible progress/status
+  feedback.
+
 ### Fixed
 
 - Syscall tabs in run traces now list records in wall-clock order. Audit ids
@@ -29,6 +67,9 @@ versions.
   the exception class), `close_session` re-enters closed-but-learning-failed
   sessions to run only the learning phase, and memory extraction tolerates
   markdown-fenced JSON instead of dying on ```json wrappers.
+- On macOS 27.3+, computer-use permission guidance now points to
+  **System & App Protection Override → + → Recently Requested** and the
+  scoped **Choose Apps** flow, including the separate Screen Recording pane.
 
 ## [0.2.9] — 2026-12-14 "Hotfix"
 
