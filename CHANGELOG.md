@@ -9,7 +9,7 @@ Each GitHub release attaches the same desktop artifacts: a macOS Apple Silicon
 and `latest.json` — the manifest the in-app updater polls to discover new
 versions.
 
-## [Unreleased] — 0.2.10 in progress
+## [0.2.10] — 2026-12-30
 
 ### Added
 
